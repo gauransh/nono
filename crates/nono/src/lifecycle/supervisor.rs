@@ -2391,7 +2391,9 @@ impl Supervisor {
     /// pass that drained the master — so everything the program wrote is
     /// already queued in front of it.
     fn announce_end(&mut self) {
-        if !self.is_terminal() {
+        // A full outbound queue stopped the preceding pump before its next
+        // read. Let the client make room and drain the master on the next pass.
+        if !self.is_terminal() || !self.terminal_has_room() {
             return;
         }
         let end = TerminalEnd::new(self.state(), self.exit());
@@ -3477,6 +3479,95 @@ mod tests {
         drop(pty.slave);
         terminal.ended = true;
         terminal
+    }
+
+    #[test]
+    fn the_terminal_tail_precedes_the_end_after_backpressure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let store = SessionStore::open(&dir.path().join("store"))?;
+        let caps = crate::CapabilitySet::new().allow_path("/", crate::AccessMode::Read)?;
+        let plan = super::super::SandboxPlan::new("/usr/bin/true")
+            .capabilities(caps)
+            .validate()?;
+        let (mut prepared, handle) = store.prepare(plan)?;
+        let session_id = prepared.session_id();
+        let mut activated = prepared.activate(&handle)?;
+        activated.wait()?;
+        let record = store.recover(session_id)?.record().clone();
+        let session = Arc::new(SessionHandle::attached(
+            Arc::clone(store.inner()),
+            record,
+            None,
+        ));
+
+        let pty = open_pty()?;
+        set_nonblocking(pty.master.as_raw_fd())?;
+        let mut slave = std::fs::File::from(pty.slave);
+        slave.write_all(b"last bytes")?;
+        let mut channel = AttachChannel::new();
+        channel.queue_output(&vec![b'x'; outbound_bound()]);
+        let mut expected: Vec<u8> = channel.outbound.iter().copied().collect();
+        let (stream, viewer) = UnixStream::pair()?;
+        stream.set_nonblocking(true)?;
+        viewer.set_nonblocking(true)?;
+        let (reader, writer) = open_channel()?;
+        let mut supervisor = Supervisor {
+            session_id,
+            generation: prepared.generation(),
+            session,
+            prepared,
+            activated: Some(activated),
+            store,
+            client: Some(Client {
+                stream,
+                greeted: true,
+                attached: Some(channel),
+            }),
+            serving_client: false,
+            listener: UnixListener::bind(dir.path().join("socket"))?,
+            signals: SignalPipe {
+                reader,
+                _writer: writer,
+            },
+            terminal: Some(Terminal::new(pty.master)),
+            idle_since: None,
+        };
+
+        // The first service pass has no room to read the queued PTY tail.
+        supervisor.service_terminal();
+        assert!(
+            supervisor
+                .attached()
+                .is_some_and(|channel| !channel.announced),
+            "SessionEnded was queued ahead of the unread PTY tail"
+        );
+
+        // Leave the slave open to model a descendant which inherited it.
+        // Once the backlog is read, the final write and one end frame must follow.
+        encode_frame(AttachTag::Output, b"last bytes", &mut expected)?;
+        let end = TerminalEnd::new(supervisor.state(), supervisor.exit());
+        encode_frame(
+            AttachTag::SessionEnded,
+            &serde_json::to_vec(&end)?,
+            &mut expected,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        let mut chunk = [0; TERMINAL_READ_CHUNK];
+        while seen.len() < expected.len() && Instant::now() < deadline {
+            supervisor.service_terminal();
+            while let ReadOutcome::Read(n) = read_nonblocking(viewer.as_raw_fd(), &mut chunk) {
+                seen.extend_from_slice(&chunk[..n]);
+            }
+        }
+        assert_eq!(seen.len(), expected.len());
+        assert!(
+            seen == expected,
+            "the output and end frames arrived out of order"
+        );
+        Ok(())
     }
 
     #[test]

@@ -168,6 +168,10 @@ fn main() {
             an_interactive_session_outlives_the_process_that_prepared_it,
         ),
         (
+            "an_attached_run_delivers_all_its_output_before_the_end_frame",
+            an_attached_run_delivers_all_its_output_before_the_end_frame,
+        ),
+        (
             "a_run_that_ended_while_detached_yields_its_tail_and_then_its_end",
             a_run_that_ended_while_detached_yields_its_tail_and_then_its_end,
         ),
@@ -1881,6 +1885,48 @@ fn an_interactive_session_outlives_the_process_that_prepared_it() {
         panic!("the run must be stoppable: {err}");
     }
     session.detach();
+}
+
+fn an_attached_run_delivers_all_its_output_before_the_end_frame() {
+    let store_dir = TempStore::new();
+    let store = store_dir.open();
+    let source = store_dir.path().join("output");
+    let mut expected = b"0123456789abcdef".repeat(65_536);
+    expected.extend_from_slice(b"last bytes");
+    if let Err(err) = std::fs::write(&source, &expected) {
+        panic!("the fixture file must be writable: {err}");
+    }
+    let mut terminal = interactive_attached(
+        &store,
+        store_dir.path(),
+        "/bin/sh",
+        &[
+            "-c",
+            r#"stty -echo && printf ready && IFS= read -r start && exec /bin/cat "$1""#,
+            "sh",
+            &source.to_string_lossy(),
+        ],
+        WindowSize::new(24, 80),
+    );
+
+    // Activation briefly returns to control framing. Release the producer only
+    // after reattaching, so this tests the live stream beyond the scrollback limit.
+    read_until(&mut terminal, "ready", PATIENCE);
+    if let Err(err) = terminal.write_input(b"go\n") {
+        panic!("the viewer must be able to release the producer: {err}");
+    }
+    let seen = read_bytes(&mut terminal, expected.len(), PATIENCE);
+    assert!(
+        seen == expected,
+        "the full fixture must arrive byte for byte"
+    );
+    match terminal.read_event(Instant::now() + PATIENCE) {
+        Ok(TerminalEvent::Ended(end)) => assert_eq!(
+            end.exit().map(nono::lifecycle::SandboxExit::outcome),
+            Some(ExitOutcome::Exited { code: 0 })
+        ),
+        other => panic!("the run must end immediately after its last byte: {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
