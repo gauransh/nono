@@ -6,7 +6,9 @@
 use crate::package;
 use crate::profile;
 use nono::{AccessMode, CapabilitySet, CapabilitySource, FsCapability, NonoError, Result};
-use serde::Deserialize;
+#[cfg(target_os = "macos")]
+use nono::{SocketScope, UnixSocketCapability};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
@@ -36,7 +38,7 @@ pub struct PolicyMeta {
 }
 
 /// A named group of rules
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Group {
     #[allow(dead_code)]
     pub description: String,
@@ -58,7 +60,7 @@ pub struct Group {
 }
 
 /// Allow operations nested under `allow`
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct AllowOps {
     /// Paths granted read access
     #[serde(
@@ -81,7 +83,7 @@ pub struct AllowOps {
 }
 
 /// Deny operations nested under `deny`
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct DenyOps {
     /// Paths denied all content access (read+write; metadata still allowed)
     #[serde(
@@ -123,8 +125,7 @@ pub struct ProfileDef {
     pub filesystem: profile::FilesystemConfig,
     #[serde(default)]
     pub network: profile::NetworkConfig,
-    /// ALIAS(canonical="env_credentials", introduced="v0.0.0", remove_by="indefinite", issue="#143")
-    #[serde(default, alias = "secrets")]
+    #[serde(default)]
     pub env_credentials: profile::SecretsConfig,
     #[serde(default)]
     pub command_policies: Option<crate::command_policy::CommandPoliciesConfig>,
@@ -132,17 +133,16 @@ pub struct ProfileDef {
     pub workdir: profile::WorkdirConfig,
     #[serde(default)]
     pub hooks: profile::HooksConfig,
-    /// ALIAS(canonical="rollback", introduced="v0.0.0", remove_by="indefinite", issue="#124")
-    #[serde(default, alias = "undo")]
+    #[serde(default)]
     pub rollback: profile::RollbackConfig,
+    #[serde(default)]
+    pub show_approval_view: Option<bool>,
     #[serde(default)]
     pub open_urls: Option<profile::OpenUrlConfig>,
     #[serde(default)]
     pub allow_launch_services: Option<bool>,
     #[serde(default)]
     pub allow_gpu: Option<bool>,
-    #[serde(default)]
-    pub interactive: bool,
     #[serde(default)]
     pub packs: Vec<String>,
     #[serde(default)]
@@ -179,11 +179,12 @@ impl ProfileDef {
             hooks: self.hooks.clone(),
             session_hooks: profile::SessionHooks::default(),
             rollback: self.rollback.clone(),
+            session_recording: None,
+            show_approval_view: self.show_approval_view,
             open_urls: self.open_urls.clone(),
             allow_launch_services: self.allow_launch_services,
             allow_gpu: self.allow_gpu,
             allow_parent_of_protected: None,
-            interactive: self.interactive,
             skipdirs: Vec::new(),
             packs: self.packs.clone(),
             binary: None,
@@ -341,8 +342,8 @@ pub(crate) fn expand_glob_path(pattern: &str) -> Result<Vec<PathBuf>> {
     let (matches, _escaped) = expand_glob_path_impl(pattern)?;
     if matches.is_empty() {
         warn!(
-            "Glob pattern {pattern:?} matched no existing paths; \
-             the rule will have no effect until matching files are created"
+            "Glob pattern {pattern:?} matched no existing paths; allow globs are \
+             evaluated once at sandbox start, so files created later will NOT be granted access"
         );
     }
     Ok(matches)
@@ -362,12 +363,7 @@ pub(crate) fn expand_glob_path(pattern: &str) -> Result<Vec<PathBuf>> {
 /// returned path and denies both forms.
 pub(crate) fn expand_glob_deny_paths(pattern: &str) -> Result<Vec<PathBuf>> {
     let (mut matches, escaped) = expand_glob_path_impl(pattern)?;
-    if matches.is_empty() && escaped.is_empty() {
-        warn!(
-            "Glob pattern {pattern:?} matched no existing paths; \
-             the rule will have no effect until matching files are created"
-        );
-    }
+    // No warning on an empty match here — the caller logs platform-appropriately.
     matches.extend(escaped);
     matches.sort();
     matches.dedup();
@@ -680,8 +676,9 @@ fn push_glob_as_seatbelt_regex(glob: &str, out: &mut String) -> Result<()> {
                     i += 2;
                     if i < chars.len() && chars[i] == '/' {
                         // **/ → optional path prefix so **/foo matches both
-                        // foo and subdir/foo at any depth.
-                        out.push_str("(?:.*/)?");
+                        // foo and subdir/foo at any depth. Must be a capturing
+                        // group: Seatbelt's regex matcher silently ignores `(?:...)`.
+                        out.push_str("(.*/)?");
                         i += 1;
                     } else {
                         // ** at end or before a non-slash: match anything
@@ -1005,15 +1002,26 @@ fn resolve_parent_symlinks(path: &Path) -> Result<Option<PathBuf>> {
 /// sandbox start are covered at the kernel level. The literal path prefix is
 /// canonicalized before generating the regex so it matches the kernel's view.
 ///
-/// On Linux, emits a debug-level note that coverage is build-time only.
+/// On Linux, always warns that coverage is build-time only (Landlock has no
+/// deny semantics, so matches created after sandbox start are never covered —
+/// this holds regardless of whether other matches already existed at start).
 pub(crate) fn add_glob_deny_rules(
     pattern: &str,
     caps: &mut CapabilitySet,
     deny_paths: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    for path in expand_glob_deny_paths(pattern)? {
+    let expanded = expand_glob_deny_paths(pattern)?;
+    for path in expanded {
         add_deny_access_rules(path_to_utf8(&path)?, caps, deny_paths)?;
     }
+
+    #[cfg(target_os = "linux")]
+    warn!(
+        "Glob deny {pattern:?}: Landlock has no deny semantics, so this pattern is only \
+         enforced against paths that existed at sandbox start — files matching it created \
+         afterward will NOT be denied. Scope deny globs to paths that already exist, or \
+         enable capability_elevation for runtime enforcement."
+    );
 
     #[cfg(target_os = "macos")]
     {
@@ -1037,17 +1045,12 @@ pub(crate) fn add_glob_deny_rules(
         let re = glob_to_seatbelt_regex_with_literal_prefix(&prefix_str, glob_suffix)?;
         caps.add_platform_rule(format!("(allow file-read-metadata (regex #\"{re}\"))"))?;
         caps.add_platform_rule(format!("(deny file-read-data (regex #\"{re}\"))"))?;
+        caps.add_platform_rule(format!("(deny process-exec* (regex #\"{re}\"))"))?;
+        caps.add_platform_rule(format!("(deny file-map-executable (regex #\"{re}\"))"))?;
         caps.add_platform_rule(format!("(deny file-write* (regex #\"{re}\"))"))?;
         // Unix socket connect(2) is mediated as network-outbound, not file I/O.
         caps.add_platform_rule(format!("(deny network-outbound (regex #\"{re}\"))"))?;
     }
-
-    #[cfg(target_os = "linux")]
-    debug!(
-        "Glob deny {pattern:?}: pattern is expanded at sandbox start — files created \
-         after the sandbox is applied are not covered. Enable capability_elevation \
-         for runtime enforcement."
-    );
 
     Ok(())
 }
@@ -1058,7 +1061,8 @@ pub(crate) fn add_glob_deny_rules(
 /// - `(allow file-read-metadata ...)` — programs can stat/check existence
 /// - `(deny file-read-data ...)` — deny reading content
 /// - `(deny file-write* ...)` — deny writing
-/// - `(deny network-outbound (path ...))` — blocks Unix socket connections
+/// - `(deny network-outbound ...)` — blocks Unix socket connections, recursively
+///   when the denied target is a directory
 ///
 /// On Linux, deny paths are collected for overlap validation only —
 /// Landlock has no deny semantics so platform rules would be ignored.
@@ -1120,40 +1124,15 @@ pub(crate) fn add_deny_access_rules(
         deny_paths.push(resolved.clone());
     }
 
-    // Seatbelt deny rules only apply on macOS
+    // Seatbelt deny rules only apply on macOS.
     if cfg!(target_os = "macos") {
-        // Helper: emit metadata-allow + read-deny + write-deny + network-deny for a single path
-        let emit_deny_rules = |p: &Path, caps: &mut CapabilitySet| -> Result<()> {
-            let escaped = escape_seatbelt_path(path_to_utf8(p)?)?;
-            let filter = if p.exists() && p.is_file() {
-                format!("literal \"{}\"", escaped)
-            } else {
-                format!("subpath \"{}\"", escaped)
-            };
-            caps.add_platform_rule(format!("(allow file-read-metadata ({}))", filter))?;
-            caps.add_platform_rule(format!("(deny file-read-data ({}))", filter))?;
-            caps.add_platform_rule(format!("(deny file-write* ({}))", filter))?;
-            // SECURITY: connect(2) on a Unix domain socket is enforced by Seatbelt as
-            // network-outbound, not as a file operation. File deny rules above have no
-            // effect on socket connections. Emit an exact-path network-outbound deny so
-            // that connecting to this path (e.g. a Docker daemon socket) is blocked even
-            // if the socket is created after the sandbox is applied. This rule is
-            // evaluated at syscall time, not at sandbox_init time, so it covers sockets
-            // that do not yet exist. For non-socket paths the rule is a harmless no-op.
-            // Use (path ...) not (subpath ...) — socket connections match on the exact
-            // path, not a prefix. Both symlink and canonical paths are covered because
-            // emit_deny_rules is called for each form by the caller.
-            caps.add_platform_rule(format!("(deny network-outbound (path \"{}\"))", escaped))?;
-            Ok(())
-        };
-
         // Emit deny rules for the original path
-        emit_deny_rules(&path, caps)?;
+        emit_macos_deny_rules_for_path(&path, caps)?;
 
         // Emit deny rules for the canonical path too (covers parent symlinks on existing paths)
         if let Some(ref canonical) = canonical
             && *canonical != path
-            && let Err(e) = emit_deny_rules(canonical, caps)
+            && let Err(e) = emit_macos_deny_rules_for_path(canonical, caps)
         {
             warn!(
                 "Skipping canonical deny rules for {}: {}",
@@ -1165,7 +1144,7 @@ pub(crate) fn add_deny_access_rules(
         // Emit deny rules for the parent-resolved path (covers non-existent paths
         // whose parents contain symlinks, e.g. /var/run/future.sock -> /private/var/run/future.sock)
         if let Some(ref resolved) = parent_resolved
-            && let Err(e) = emit_deny_rules(resolved, caps)
+            && let Err(e) = emit_macos_deny_rules_for_path(resolved, caps)
         {
             warn!(
                 "Skipping parent-resolved deny rules for {}: {}",
@@ -1178,42 +1157,345 @@ pub(crate) fn add_deny_access_rules(
     Ok(())
 }
 
-/// Add a narrow macOS exception for explicit keychain DB file grants.
+/// Emit macOS Seatbelt denials for file operations and Unix-socket connects.
+///
+/// Seatbelt treats `connect(2)` to an AF_UNIX pathname as `network-outbound`,
+/// not file I/O. Directory filesystem denials are recursive, so the matching
+/// network denial must also use `subpath`; an exact `path` rule on the
+/// directory does not cover sockets below it. Non-existent targets retain the
+/// existing fail-secure directory interpretation. Existing non-directories,
+/// including socket nodes, use exact file and network paths.
+pub(crate) fn emit_macos_deny_rules_for_path(path: &Path, caps: &mut CapabilitySet) -> Result<()> {
+    let escaped = escape_seatbelt_path(path_to_utf8(path)?)?;
+    let is_existing_leaf = path.exists() && !path.is_dir();
+    let file_filter = if is_existing_leaf {
+        format!("literal \"{}\"", escaped)
+    } else {
+        format!("subpath \"{}\"", escaped)
+    };
+    let network_filter = if is_existing_leaf {
+        format!("path \"{}\"", escaped)
+    } else {
+        format!("subpath \"{}\"", escaped)
+    };
+
+    caps.add_platform_rule(format!("(allow file-read-metadata ({}))", file_filter))?;
+    caps.add_platform_rule(format!("(deny file-read-data ({}))", file_filter))?;
+    // A denied read must not stay executable or mappable.
+    caps.add_platform_rule(format!("(deny process-exec* ({}))", file_filter))?;
+    caps.add_platform_rule(format!("(deny file-map-executable ({}))", file_filter))?;
+    caps.add_platform_rule(format!("(deny file-write* ({}))", file_filter))?;
+    caps.add_platform_rule(format!("(deny network-outbound ({}))", network_filter))?;
+    Ok(())
+}
+
+/// Resolved deny paths together with the `filesystem.bypass_protection` paths
+/// that punch through them.
+///
+/// SECURITY: a filesystem grant supplies access but never defeats a covering
+/// deny; only a bypass covering the same path does. The surviving deny list
+/// read without these bypasses reports a bypassed path as denied while the
+/// sandbox allows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppliedBypass {
+    pub path: PathBuf,
+    pub access: AccessMode,
+    /// Whether Seatbelt reopened a literal file rather than a subtree.
+    #[serde(default = "AppliedBypass::literal_by_default")]
+    pub is_file: bool,
+    /// Deny rules removed from bookkeeping by this bypass. Seatbelt still
+    /// enforces them for access modes the bypass did not reopen.
+    pub removed_denies: Vec<PathBuf>,
+}
+
+impl AppliedBypass {
+    // Older state files do not record filter shape. Never infer a subtree
+    // exception from the filesystem's current (potentially changed) type.
+    fn literal_by_default() -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectiveDenyPolicy {
+    deny_paths: Vec<PathBuf>,
+    bypass_paths: Vec<PathBuf>,
+    bypasses: Vec<AppliedBypass>,
+}
+
+impl EffectiveDenyPolicy {
+    /// Snapshot the outer keychain filesystem restrictions for mediated children.
+    ///
+    /// These are denies with mode-specific holes, never new grants. Consequently
+    /// a broad command grant cannot defeat them, and a bypass cannot give a
+    /// command access it did not request. Unrelated delegated credentials remain
+    /// governed by the command policy. Build once at runtime preparation, not
+    /// after an untrusted child has had an opportunity to change symlinks.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn keychain_child_deny_rules(&self) -> Result<Vec<String>> {
+        let mut roots = Vec::new();
+        for root in [
+            expand_path("~/Library/Keychains")?,
+            PathBuf::from("/Library/Keychains"),
+        ] {
+            if let Some(resolved) = resolve_parent_symlinks(&root)? {
+                roots.push(resolved);
+            }
+            roots.push(root);
+        }
+
+        let filter = |path: &Path, is_file: bool| -> Result<String> {
+            let kind = if is_file { "literal" } else { "subpath" };
+            Ok(format!(
+                "({kind} \"{}\")",
+                escape_seatbelt_path(path_to_utf8(path)?)?
+            ))
+        };
+
+        let mut protected_paths = Vec::new();
+        for deny in &self.deny_paths {
+            for root in &roots {
+                // Intersect an outer deny with the keychain subtree, so a deny
+                // on HOME does not suppress unrelated command-only grants.
+                let path = if deny.starts_with(root) {
+                    deny
+                } else if root.starts_with(deny) {
+                    root
+                } else {
+                    continue;
+                };
+                protected_paths.push(path.clone());
+                // An explicitly denied DB may itself be a symlink outside the
+                // keychain directory. Carry its already-denied target too.
+                if let Some(resolved) = resolve_parent_symlinks(path)?
+                    && self
+                        .deny_paths
+                        .iter()
+                        .any(|deny| resolved.starts_with(deny))
+                {
+                    protected_paths.push(resolved);
+                }
+            }
+        }
+        protected_paths.sort_unstable();
+        protected_paths.dedup();
+        let mut rules = Vec::new();
+        for path in &protected_paths {
+            for (access, operation) in [
+                (AccessMode::Read, "file-read-data"),
+                (AccessMode::Write, "file-write*"),
+            ] {
+                let mut conditions = vec![filter(path, false)?];
+                for bypass in &self.bypasses {
+                    if bypass.access.contains(access)
+                        && (bypass.path.starts_with(path) || path.starts_with(&bypass.path))
+                    {
+                        conditions.push(format!(
+                            "(require-not {})",
+                            filter(&bypass.path, bypass.is_file)?
+                        ));
+                    }
+                }
+                rules.push(format!(
+                    "(deny {operation} (require-all {}))",
+                    conditions.join(" ")
+                ));
+            }
+        }
+        rules.sort_unstable();
+        rules.dedup();
+        Ok(rules)
+    }
+
+    /// Build from deny paths left standing after `apply_deny_overrides` and the
+    /// bypass paths that were applied to them.
+    ///
+    /// `apply_deny_overrides` already records both the given and resolved forms
+    /// of each bypass. Do not resolve them again: a symlink may have changed
+    /// since launch, and that must not create new bypass authority.
+    ///
+    /// Deny paths are stored exactly as given, never resolved here: the caller's
+    /// list is authoritative. `add_deny_access_rules` already pushes every form
+    /// it emits a rule for, and deliberately omits the resolved form of a Nix
+    /// store target, so resolving here would report denies the sandbox does not
+    /// enforce.
+    #[must_use]
+    pub fn from_applied_bypasses(deny_paths: &[PathBuf], bypasses: &[AppliedBypass]) -> Self {
+        let mut deny_paths = deny_paths.to_vec();
+        if cfg!(target_os = "macos") {
+            deny_paths.extend(
+                bypasses
+                    .iter()
+                    .flat_map(|bypass| bypass.removed_denies.iter().cloned()),
+            );
+        }
+        deny_paths.sort_unstable();
+        deny_paths.dedup();
+
+        let mut bypass_paths: Vec<PathBuf> =
+            bypasses.iter().map(|bypass| bypass.path.clone()).collect();
+        bypass_paths.sort_unstable();
+        bypass_paths.dedup();
+
+        Self {
+            deny_paths,
+            bypass_paths,
+            bypasses: bypasses.to_vec(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new(deny_paths: &[PathBuf], bypass_paths: &[PathBuf]) -> Self {
+        let bypasses: Vec<AppliedBypass> = bypass_paths
+            .iter()
+            .flat_map(|path| {
+                [path.clone(), nono::try_canonicalize(path)]
+                    .into_iter()
+                    .map(|path| AppliedBypass {
+                        path: path.clone(),
+                        access: AccessMode::ReadWrite,
+                        is_file: path.is_file(),
+                        removed_denies: Vec::new(),
+                    })
+            })
+            .collect();
+        Self::from_applied_bypasses(deny_paths, &bypasses)
+    }
+
+    /// This policy with `extra` bypasses applied on top, for a mediated
+    /// command whose own policy lifts a deny the agent keeps. The deny paths
+    /// are unchanged, so `extra` reopens only the modes it records.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn with_additional_bypasses(&self, extra: &[AppliedBypass]) -> Self {
+        let mut bypasses = self.bypasses.clone();
+        bypasses.extend_from_slice(extra);
+        let mut bypass_paths = self.bypass_paths.clone();
+        bypass_paths.extend(extra.iter().map(|bypass| bypass.path.clone()));
+        bypass_paths.sort_unstable();
+        bypass_paths.dedup();
+        Self {
+            deny_paths: self.deny_paths.clone(),
+            bypass_paths,
+            bypasses,
+        }
+    }
+
+    /// The bypass paths, in both their given and their resolved forms.
+    #[must_use]
+    pub fn bypass_paths(&self) -> &[PathBuf] {
+        &self.bypass_paths
+    }
+
+    /// Whether `path` sits under a deny rule that no bypass reopens.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_effectively_denied(&self, path: &Path) -> bool {
+        self.matching_deny(path).is_some()
+    }
+
+    /// The most specific deny rule covering `path`, or `None` when no deny
+    /// covers it or a bypass reopens it.
+    ///
+    /// The path is matched in both its given and its resolved form, so a query
+    /// naming one side of a symlink meets the rule installed for the other;
+    /// resolution walks existing ancestors so a leaf that does not exist yet
+    /// (the create-file case) compares like the rules installed at launch.
+    /// Comparison is by path component (`Path::starts_with`), never by string
+    /// prefix, so a deny on `/home/user` does not cover `/home/username`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn matching_deny(&self, path: &Path) -> Option<&PathBuf> {
+        self.matching_deny_for_access(path, AccessMode::ReadWrite)
+    }
+
+    /// Match a deny unless the applied bypass grants every requested mode.
+    #[must_use]
+    pub fn matching_deny_for_access(&self, path: &Path, requested: AccessMode) -> Option<&PathBuf> {
+        let resolved = nono::try_canonicalize(path);
+        let covers = |rule: &Path| path.starts_with(rule) || resolved.starts_with(rule);
+
+        let bypass_has_read = self
+            .bypasses
+            .iter()
+            .any(|bypass| covers(&bypass.path) && bypass.access.contains(AccessMode::Read));
+        let bypass_has_write = self
+            .bypasses
+            .iter()
+            .any(|bypass| covers(&bypass.path) && bypass.access.contains(AccessMode::Write));
+        if (requested == AccessMode::Read || bypass_has_write)
+            && (requested == AccessMode::Write || bypass_has_read)
+        {
+            return None;
+        }
+        self.deny_paths
+            .iter()
+            .filter(|deny| covers(deny))
+            .max_by_key(|deny| deny.as_os_str().len())
+    }
+}
+
+/// Mach services that broker Keychain access. The library's macOS profile denies
+/// all of them unconditionally; an authorized grant re-allows them here.
+const KEYCHAIN_MACH_SERVICES: [&str; 5] = [
+    // Legacy keychain daemons (macOS < 13).
+    "com.apple.SecurityServer",
+    "com.apple.securityd",
+    // Modern keychain daemon (macOS 13 Ventura+); legacy SecKeychain APIs route here.
+    "com.apple.security.keychaind",
+    // Modern security daemon: SecItem ("Data Protection") and iCloud Keychain.
+    "com.apple.secd",
+    // Authorization-dialog agent, which can return a credential on the process's behalf.
+    "com.apple.security.agent",
+];
+
+/// The user's keychain DB files, derived from `$HOME`; empty when it is unset.
+pub(crate) fn macos_user_keychain_dbs() -> Vec<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(|home| {
+            vec![
+                Path::new(&home).join("Library/Keychains/login.keychain-db"),
+                Path::new(&home).join("Library/Keychains/metadata.keychain-db"),
+            ]
+        })
+        .unwrap_or_default()
+}
+
+/// The keychain DB files a keychain exception can authorize: the user's and
+/// the system's.
+fn macos_keychain_db_candidates() -> Vec<PathBuf> {
+    let mut dbs = macos_user_keychain_dbs();
+    dbs.extend([
+        PathBuf::from("/Library/Keychains/login.keychain-db"),
+        PathBuf::from("/Library/Keychains/metadata.keychain-db"),
+    ]);
+    dbs
+}
+
+/// Add a narrow macOS exception for authorized keychain DB grants.
 ///
 /// This keeps broad keychain deny groups active while allowing only the exact
 /// file capability intended by a profile or CLI flag, plus the backing
 /// SQLite/WAL/SHM files the Security framework actually touches under
-/// `~/Library/Keychains/<UUID>/...`.
-pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
+/// `~/Library/Keychains/<UUID>/...`, and the Mach services that broker keychain
+/// reads.
+///
+/// SECURITY: a grant alone is not authorization. These rules are emitted after
+/// the `deny_keychains_macos` rules and win under Seatbelt's last-matching-rule
+/// semantics, so emitting them for a bare `--read-file` would let a grant
+/// silently defeat a deny that `nono why` still reports as blocking. A covering
+/// deny must additionally be lifted by `filesystem.bypass_protection`.
+pub fn apply_macos_keychain_db_exception(
+    caps: &mut CapabilitySet,
+    deny_policy: &EffectiveDenyPolicy,
+) {
     if !cfg!(target_os = "macos") {
         return;
     }
 
-    let user_keychain_dbs = std::env::var("HOME").ok().map(|home| {
-        [
-            Path::new(&home).join("Library/Keychains/login.keychain-db"),
-            Path::new(&home).join("Library/Keychains/metadata.keychain-db"),
-        ]
-    });
-    let system_keychain_dbs = [
-        Path::new("/Library/Keychains/login.keychain-db").to_path_buf(),
-        Path::new("/Library/Keychains/metadata.keychain-db").to_path_buf(),
-    ];
-
-    let is_keychain_db = |path: &Path| -> bool {
-        if system_keychain_dbs
-            .iter()
-            .any(|candidate| path == candidate)
-        {
-            return true;
-        }
-        if let Some(ref user_keychain_dbs) = user_keychain_dbs
-            && user_keychain_dbs.iter().any(|candidate| path == candidate)
-        {
-            return true;
-        }
-        false
-    };
+    let all_keychain_dbs = macos_keychain_db_candidates();
+    let is_keychain_db = |path: &Path| -> bool { all_keychain_dbs.iter().any(|db| path == db) };
 
     let merge_access = |existing: &mut AccessMode, next: AccessMode| {
         *existing = match (*existing, next) {
@@ -1225,8 +1507,21 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
         };
     };
 
+    // A grant only authorizes the exception when no deny still covers it. Both
+    // the original and the resolved form must clear the check, so a symlink
+    // pointing at a denied keychain cannot launder the grant.
+    let authorized = |cap: &FsCapability| -> bool {
+        deny_policy
+            .matching_deny_for_access(&cap.resolved, cap.access)
+            .is_none()
+            && deny_policy
+                .matching_deny_for_access(&cap.original, cap.access)
+                .is_none()
+    };
+
     let mut explicit_paths: HashMap<PathBuf, AccessMode> = HashMap::new();
     let mut keychain_roots: HashMap<PathBuf, AccessMode> = HashMap::new();
+    let mut mach_authorized = false;
 
     // Only user-intent grants trigger the exception. Group-sourced caps must not
     // emit specific-op allows — they land after the deny_keychains_macos rules
@@ -1234,11 +1529,32 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
     for cap in caps
         .fs_capabilities()
         .iter()
-        .filter(|cap| cap.is_file && cap.source.is_user_intent())
+        .filter(|cap| cap.source.is_user_intent())
     {
-        if !is_keychain_db(&cap.resolved) {
+        if !cap.is_file {
+            // A directory grant covering a keychain DB (e.g. ~/Library/Keychains)
+            // gets its file rules from the ordinary allow emission; it only needs
+            // to be recognized here so the Mach services can be unlocked.
+            if all_keychain_dbs.iter().any(|db| {
+                (db.starts_with(&cap.resolved) || db.starts_with(&cap.original))
+                    && deny_policy
+                        .matching_deny_for_access(db, cap.access)
+                        .is_none()
+            }) {
+                mach_authorized = true;
+            }
             continue;
         }
+
+        if !is_keychain_db(&cap.resolved) && !is_keychain_db(&cap.original) {
+            continue;
+        }
+
+        if !authorized(cap) {
+            continue;
+        }
+
+        mach_authorized = true;
 
         explicit_paths
             .entry(cap.resolved.clone())
@@ -1254,6 +1570,16 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
     }
 
     let mut allow_rules = Vec::new();
+
+    // Mach IPC to the keychain daemons cannot be split by access mode — securityd
+    // brokers the whole keychain over one service — so an authorized grant unlocks
+    // the services regardless of the mode it requested. Without an authorized
+    // grant the library's unconditional denies stand.
+    if mach_authorized {
+        for service in KEYCHAIN_MACH_SERVICES {
+            allow_rules.push(format!("(allow mach-lookup (global-name \"{service}\"))"));
+        }
+    }
 
     for (path, access) in explicit_paths {
         let path_str = match path_to_utf8(&path) {
@@ -1300,7 +1626,42 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
                 allow_rules.push(format!("(allow file-write* ({}))", filter));
             }
         }
+
+        // The Security framework saves a keychain by writing
+        // `<db>.sb-XXXXXXXX-XXXXXX` and renaming it over the DB. Allow that
+        // temp file for a write grant, as a regular file only, so it cannot be
+        // a symlink or hard link renamed over the DB.
+        if access.contains(AccessMode::Write) {
+            let escaped_regex = match escape_seatbelt_regex_path(path_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        "Skipping keychain save exception for {}: {}",
+                        path.display(),
+                        e
+                    );
+                    continue;
+                }
+            };
+            let temp = format!(
+                r#"require-all (regex #"^{}\.sb-[0-9A-Za-z]+-[0-9A-Za-z]+$") (vnode-type REGULAR-FILE)"#,
+                escaped_regex
+            );
+            if access.contains(AccessMode::Read) {
+                allow_rules.push(format!("(allow file-read-data ({temp}))"));
+                allow_rules.push(format!("(allow file-read* ({temp}))"));
+            }
+            allow_rules.push(format!("(allow file-write-data ({temp}))"));
+            allow_rules.push(format!("(allow file-write* ({temp}))"));
+        }
     }
+
+    // SECURITY: a write grant on a keychain DB also permits unlinking it, so
+    // without these the process could put a symlink or hard link where the
+    // DB was (or alias the DB elsewhere) and redirect every later unsandboxed
+    // keychain save into a file it can read. Emitted after every allow so
+    // they win under last-matching-rule.
+    let mut hardening_rules = Vec::new();
 
     for (root, access) in keychain_roots {
         let root_str = match path_to_utf8(&root) {
@@ -1333,6 +1694,29 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
             ),
         ];
 
+        if access.contains(AccessMode::Write) {
+            match escape_seatbelt_path(root_str) {
+                Ok(escaped) => {
+                    hardening_rules.push(format!("(deny file-link (subpath \"{escaped}\"))"));
+                    hardening_rules.push(format!(
+                        "(deny file-write-create (require-all (subpath \"{escaped}\") \
+                         (require-not (vnode-type REGULAR-FILE))))"
+                    ));
+                }
+                Err(e) => {
+                    // The root is a prefix of a DB path that escaped above, so
+                    // this is unreachable in practice; still never emit a
+                    // root's write exception without its hardening.
+                    warn!(
+                        "Skipping keychain runtime exception for {}: {}",
+                        root.display(),
+                        e
+                    );
+                    continue;
+                }
+            }
+        }
+
         // See comment above: emit specific ops alongside wildcards so they override
         // the specific-op denies from deny_keychains_macos.
         for filter in filters {
@@ -1356,12 +1740,142 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
     }
 
     allow_rules.sort_unstable();
+    hardening_rules.sort_unstable();
+    hardening_rules.dedup();
 
-    for rule in allow_rules {
+    for rule in allow_rules.into_iter().chain(hardening_rules) {
         if let Err(e) = caps.add_platform_rule(rule) {
             warn!("Failed to add keychain DB exception rule: {}", e);
         }
     }
+}
+
+/// Reopen only the intersection of a bypass and explicit socket grants.
+#[cfg(target_os = "macos")]
+fn emit_macos_socket_bypass_rules(
+    caps: &mut CapabilitySet,
+    canonical: &Path,
+    expanded: &Path,
+    is_file: bool,
+) -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum Filter {
+        Path,
+        Children,
+        Subtree,
+    }
+
+    let socket_caps = caps.unix_socket_capabilities().to_vec();
+    for cap in socket_caps.iter().filter(|cap| cap.source.is_user_intent()) {
+        let Some((filter, mut paths)) =
+            socket_bypass_intersection(cap, canonical, expanded, is_file)
+        else {
+            continue;
+        };
+        paths.sort_unstable();
+        paths.dedup();
+
+        for path in paths {
+            let path = path_to_utf8(&path)?;
+            let filter = match filter {
+                Filter::Path => format!("path \"{}\"", escape_seatbelt_path(path)?),
+                Filter::Children => {
+                    format!("regex #\"^{}/[^/]+$\"", escape_seatbelt_regex_path(path)?)
+                }
+                Filter::Subtree => format!("subpath \"{}\"", escape_seatbelt_path(path)?),
+            };
+            caps.add_platform_rule(format!("(allow network-outbound ({}))", filter))?;
+            if cap.mode.permits_bind() {
+                caps.add_platform_rule(format!("(allow network-bind ({}))", filter))?;
+            }
+        }
+    }
+
+    fn socket_bypass_intersection(
+        cap: &UnixSocketCapability,
+        canonical: &Path,
+        expanded: &Path,
+        is_file: bool,
+    ) -> Option<(Filter, Vec<PathBuf>)> {
+        if is_file {
+            return cap.covers(canonical).then(|| {
+                (
+                    Filter::Path,
+                    vec![canonical.to_path_buf(), expanded.to_path_buf()],
+                )
+            });
+        }
+
+        match cap.scope {
+            SocketScope::File if cap.resolved.starts_with(canonical) => Some((
+                Filter::Path,
+                vec![cap.resolved.clone(), cap.original.clone()],
+            )),
+            SocketScope::DirChildren if cap.resolved.starts_with(canonical) => Some((
+                Filter::Children,
+                vec![cap.resolved.clone(), cap.original.clone()],
+            )),
+            SocketScope::DirSubtree if cap.resolved.starts_with(canonical) => Some((
+                Filter::Subtree,
+                vec![cap.resolved.clone(), cap.original.clone()],
+            )),
+            SocketScope::DirSubtree if canonical.starts_with(&cap.resolved) => Some((
+                Filter::Subtree,
+                vec![canonical.to_path_buf(), expanded.to_path_buf()],
+            )),
+            _ => None,
+        }
+    }
+
+    Ok(())
+}
+
+/// Seatbelt hole shape for one bypass path.
+///
+/// Non-directories stay exact: regular files, pathname sockets, and missing
+/// paths. `Path::is_file()` is false for sockets, so this uses `!is_dir()`.
+///
+/// A directory stays exact when a user-intent exact-file grant names that
+/// path and no directory grant names that same path. `allow_file` stores a
+/// directory used as a lock file with `is_file: true`. A directory grant of
+/// the bypass path itself still opens `subpath`. A parent directory grant
+/// does not widen an exact-file bypass. The grant may name either the
+/// canonical path or the expanded symlink path.
+fn bypass_hole_is_literal(caps: &CapabilitySet, canonical: &Path, expanded: &Path) -> bool {
+    if !canonical.is_dir() {
+        return true;
+    }
+    let mut saw_exact_file = false;
+    let mut saw_directory_grant = false;
+    for cap in caps.fs_capabilities() {
+        if !cap.source.is_user_intent() {
+            continue;
+        }
+        let names_bypass = cap.resolved == canonical
+            || cap.original == canonical
+            || cap.resolved == expanded
+            || cap.original == expanded;
+        if !names_bypass {
+            continue;
+        }
+        if cap.is_file {
+            saw_exact_file = true;
+        } else {
+            saw_directory_grant = true;
+        }
+    }
+    saw_exact_file && !saw_directory_grant
+}
+
+/// True when `deny` is covered by this bypass and should leave `deny_paths`.
+///
+/// A subtree hole covers the bypass path and its descendants. A literal hole
+/// covers only the bypass path, so a child `filesystem.deny` stays in force.
+fn bypass_removes_deny(deny: &Path, canonical: &Path, expanded: &Path, literal: bool) -> bool {
+    if literal {
+        return deny == canonical || deny == expanded;
+    }
+    deny.starts_with(canonical) || deny.starts_with(expanded)
 }
 
 /// Apply deny overrides for specific paths, punching targeted holes through deny groups.
@@ -1372,15 +1886,23 @@ pub fn apply_macos_keychain_db_exception(caps: &mut CapabilitySet) {
 /// 3. Removes the path from `deny_paths` so Linux `validate_deny_overlaps` passes
 /// 4. Warns to stderr for each override applied (security relaxation must be visible)
 ///
-/// The override path must also be explicitly granted via `--allow`, `--read`, or `--write`.
+/// The override path must also have an explicit filesystem or Unix socket grant.
 /// `--bypass-protection` only removes the deny; it does not implicitly grant access.
+///
+/// Returns every applied path form (canonical and, when it differs, the
+/// expanded symlink path), its permitted access mode, and any deny entries
+/// removed from bookkeeping. Callers need these alongside the surviving
+/// `deny_paths`: a child bypass leaves a parent deny standing, while an exact
+/// bypass removes its deny entry even though Seatbelt still enforces the
+/// unbypassed access modes — see [`EffectiveDenyPolicy`].
 pub fn apply_deny_overrides(
     overrides: &[std::path::PathBuf],
     deny_paths: &mut Vec<PathBuf>,
     caps: &mut CapabilitySet,
-) -> Result<()> {
+) -> Result<Vec<AppliedBypass>> {
+    let mut resolved_overrides = Vec::with_capacity(overrides.len());
     if overrides.is_empty() {
-        return Ok(());
+        return Ok(resolved_overrides);
     }
 
     for override_path in overrides {
@@ -1441,8 +1963,7 @@ pub fn apply_deny_overrides(
         if !grant_has_read && !grant_has_write {
             return Err(NonoError::SandboxInit(format!(
                 "bypass_protection '{}' has no matching grant. \
-                 Add a filesystem allow (--allow, --read, --write, or profile filesystem) \
-                 for this path.",
+                 Add a filesystem or Unix socket grant for this path.",
                 override_path.display(),
             )));
         }
@@ -1453,10 +1974,13 @@ pub fn apply_deny_overrides(
             canonical.display()
         );
 
+        let is_file = bypass_hole_is_literal(caps, &canonical, &expanded);
+
         // On macOS: emit Seatbelt allow rules to punch through deny.
         // Only emit rules matching the effective access mode from the union
         // of all covering grants to preserve least-privilege.
-        if cfg!(target_os = "macos") {
+        #[cfg(target_os = "macos")]
+        {
             // Emit allow rules for both the canonical path and the original
             // expanded path (if it differs, e.g. symlink). This mirrors
             // add_deny_access_rules which denies both the symlink and target.
@@ -1469,7 +1993,7 @@ pub fn apply_deny_overrides(
                 let path_utf8 = path_to_utf8(op)?;
                 let escaped = escape_seatbelt_path(path_utf8)?;
 
-                let filter = if op.exists() && op.is_file() {
+                let filter = if is_file {
                     format!("literal \"{}\"", escaped)
                 } else {
                     format!("subpath \"{}\"", escaped)
@@ -1477,22 +2001,58 @@ pub fn apply_deny_overrides(
 
                 if grant_has_read {
                     caps.add_platform_rule(format!("(allow file-read-data ({}))", filter))?;
+                    caps.add_platform_rule(format!("(allow process-exec* ({}))", filter))?;
+                    caps.add_platform_rule(format!("(allow file-map-executable ({}))", filter))?;
                 }
                 if grant_has_write {
                     caps.add_platform_rule(format!("(allow file-write* ({}))", filter))?;
                 }
             }
+
+            emit_macos_socket_bypass_rules(caps, &canonical, &expanded, is_file)?;
         }
 
-        // Remove deny entries that the override covers (equal or child of the override path).
-        // Check both the canonical and expanded (symlink) forms so that deny entries
-        // recorded for either the symlink or its target are removed.
-        // Do NOT remove broader deny entries when the override is a child — e.g.,
-        // overriding ~/.aws must not remove a deny on the entire home directory.
-        deny_paths.retain(|dp| !dp.starts_with(&canonical) && !dp.starts_with(&expanded));
+        // Remove deny entries that the override covers. Check both the
+        // canonical and expanded (symlink) forms so that deny entries recorded
+        // for either the symlink or its target are removed. A subtree hole
+        // also removes descendants. A literal hole removes only the bypass
+        // path, so a child deny stays. Do NOT remove a broader parent deny
+        // when the override is a child: overriding ~/.aws must not remove a
+        // deny on the entire home directory.
+        let mut removed_denies = Vec::new();
+        deny_paths.retain(|dp| {
+            if bypass_removes_deny(dp, &canonical, &expanded, is_file) {
+                removed_denies.push(dp.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        let access = if grant_has_read && grant_has_write {
+            AccessMode::ReadWrite
+        } else if grant_has_read {
+            AccessMode::Read
+        } else {
+            AccessMode::Write
+        };
+        resolved_overrides.push(AppliedBypass {
+            path: canonical.clone(),
+            access,
+            is_file,
+            removed_denies,
+        });
+        if expanded != canonical {
+            resolved_overrides.push(AppliedBypass {
+                path: expanded,
+                access,
+                is_file,
+                removed_denies: Vec::new(),
+            });
+        }
     }
 
-    Ok(())
+    Ok(resolved_overrides)
 }
 
 /// Apply unlink override rules for all writable paths in the capability set.
@@ -1850,11 +2410,25 @@ pub fn list_policy_profiles() -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Load the embedded policy and return the parsed Policy struct.
-///
-/// The policy JSON is embedded at compile time and never changes at runtime,
-/// so we parse it once and cache the result. This avoids re-parsing ~23 KB of
-/// JSON on every call (up to ~18 call sites per CLI invocation).
+pub(crate) fn delivered_policy(
+    groups: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<Policy> {
+    let mut policy = load_policy(crate::config::embedded::embedded_policy_json())?;
+    for (name, value) in groups {
+        if policy.groups.contains_key(name) {
+            return Err(NonoError::ProfileParse(format!(
+                "delivered group '{name}' collides with a built-in group"
+            )));
+        }
+        let group = serde_json::from_value::<Group>(value.clone()).map_err(|error| {
+            NonoError::ProfileParse(format!("invalid delivered group '{name}': {error}"))
+        })?;
+        policy.groups.insert(name.clone(), group);
+    }
+    Ok(policy)
+}
+
+/// Cache local policy independently of the policy delivered for any launch.
 pub fn load_embedded_policy() -> Result<Policy> {
     static CACHED: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
 
@@ -1875,42 +2449,77 @@ pub fn load_embedded_policy() -> Result<Policy> {
     Ok(policy)
 }
 
-pub fn load_package_groups(policy: &mut Policy) -> Result<()> {
-    // Tolerate missing config dir / lockfile — no packages installed means
-    // no groups to load. This is the common case in tests and fresh installs.
+pub(crate) fn package_group_documents()
+-> Result<std::collections::BTreeMap<String, serde_json::Value>> {
     let lockfile = match package::read_lockfile() {
-        Ok(lf) => lf,
-        Err(_) => return Ok(()),
+        Ok(lockfile) => lockfile,
+        Err(_) => return Ok(std::collections::BTreeMap::new()),
     };
+    let mut documents = std::collections::BTreeMap::new();
     for package_key in lockfile.packages.keys() {
-        let (namespace, name) = package_key.split_once('/').ok_or_else(|| {
-            NonoError::PackageInstall(format!("invalid lockfile package key '{package_key}'"))
-        })?;
-        let groups_path = package::package_groups_path(namespace, name)?;
-        if !groups_path.exists() {
-            continue;
-        }
-
-        let content = std::fs::read_to_string(&groups_path).map_err(|e| NonoError::ConfigRead {
-            path: groups_path.clone(),
-            source: e,
-        })?;
-
-        let groups: HashMap<String, Group> = serde_json::from_str(&content).map_err(|e| {
-            NonoError::ConfigParse(format!("failed to parse {}: {e}", groups_path.display()))
-        })?;
-
-        for (group_name, group) in groups {
-            if policy.groups.contains_key(&group_name) {
+        for (name, group) in read_package_groups(package_key)? {
+            if documents.insert(name.clone(), group).is_some() {
                 return Err(NonoError::PackageInstall(format!(
-                    "package group '{}' collides with an existing policy group",
-                    group_name
+                    "package group '{name}' collides with an existing policy group"
                 )));
             }
-            policy.groups.insert(group_name, group);
         }
     }
+    Ok(documents)
+}
 
+fn read_package_groups(key: &str) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+    let (namespace, name) = key
+        .split_once('/')
+        .ok_or_else(|| NonoError::PackageInstall(format!("invalid package key '{key}'")))?;
+    let path = package::package_groups_path(namespace, name)?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        Err(source) => return Err(NonoError::ConfigRead { path, source }),
+    };
+    serde_json::from_str(&content).map_err(|error| {
+        NonoError::ConfigParse(format!("failed to parse {}: {error}", path.display()))
+    })
+}
+
+/// Extend the verified policy with groups from the packs selected for this launch.
+/// An identical group can be shared by both layers without replacing the delivered one.
+pub(crate) fn advisory_policy(delivered: &Policy, packs: &[String]) -> Result<Policy> {
+    let mut policy = delivered.clone();
+    for key in packs {
+        for (name, value) in read_package_groups(key)? {
+            let group = serde_json::from_value::<Group>(value).map_err(|error| {
+                NonoError::ConfigParse(format!("invalid group '{name}' in pack '{key}': {error}"))
+            })?;
+            if let Some(existing) = policy.groups.get(&name) {
+                if existing != &group {
+                    return Err(NonoError::ProfileInheritance(format!(
+                        "group '{name}' in local pack '{key}' conflicts with another group"
+                    )));
+                }
+            } else {
+                policy.groups.insert(name, group);
+            }
+        }
+    }
+    Ok(policy)
+}
+
+pub fn load_package_groups(policy: &mut Policy) -> Result<()> {
+    for (name, value) in package_group_documents()? {
+        if policy.groups.contains_key(&name) {
+            return Err(NonoError::PackageInstall(format!(
+                "package group '{name}' collides with an existing policy group"
+            )));
+        }
+        let group = serde_json::from_value(value).map_err(|error| {
+            NonoError::ConfigParse(format!("invalid package group '{name}': {error}"))
+        })?;
+        policy.groups.insert(name, group);
+    }
     Ok(())
 }
 
@@ -2141,6 +2750,31 @@ mod tests {
     }
 
     #[test]
+    fn test_add_glob_deny_rules_unmatched_pattern_still_covers_future_files_on_macos() {
+        // #1735: an unmatched deny glob still enforces prospectively on macOS
+        // (Seatbelt regex rule), but not on Linux (Landlock is allow-list only).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pattern = format!("{}/**/.env", dir.path().display());
+
+        let mut caps = CapabilitySet::new();
+        let mut deny_paths = Vec::new();
+        add_glob_deny_rules(&pattern, &mut caps, &mut deny_paths).expect("add_glob_deny_rules");
+
+        // No existing file matched, so nothing was carved out of the allow-list.
+        assert!(deny_paths.is_empty());
+
+        if cfg!(target_os = "macos") {
+            // The regex-based rule still denies future-created matches.
+            let rules = caps.platform_rules().join("\n");
+            assert!(rules.contains("deny file-write*"));
+            assert!(rules.contains("deny file-read-data"));
+        } else {
+            // Landlock has no deny semantics; nothing to enforce prospectively.
+            assert!(caps.platform_rules().is_empty());
+        }
+    }
+
+    #[test]
     fn test_resolve_command_group() {
         let policy = load_policy(sample_policy_json()).expect("parse failed");
         let mut caps = CapabilitySet::new();
@@ -2343,15 +2977,89 @@ mod tests {
         if cfg!(target_os = "macos") {
             // On macOS, Seatbelt platform rules should be generated
             let rules = caps.platform_rules();
-            assert_eq!(rules.len(), 4);
+            assert_eq!(rules.len(), 6);
             assert!(rules[0].contains("allow file-read-metadata"));
             assert!(rules[1].contains("deny file-read-data"));
-            assert!(rules[2].contains("deny file-write*"));
-            assert!(rules[3].contains("deny network-outbound"));
+            assert!(rules[2].contains("deny process-exec*"));
+            assert!(rules[3].contains("deny file-map-executable"));
+            assert!(rules[4].contains("deny file-write*"));
+            assert!(
+                rules[5].contains("deny network-outbound")
+                    && rules[5].contains("subpath \"/nonexistent/test/deny\"")
+            );
         } else {
             // On Linux, no platform rules generated (Landlock has no deny semantics)
             assert!(caps.platform_rules().is_empty());
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn test_deny_access_directory_recursively_denies_unix_sockets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut caps = CapabilitySet::new();
+        let mut deny_paths = Vec::new();
+
+        add_deny_access_rules(
+            dir.path().to_str().expect("UTF-8 temp path"),
+            &mut caps,
+            &mut deny_paths,
+        )
+        .expect("add directory deny rules");
+
+        let expected = format!(
+            "(deny network-outbound (subpath \"{}\"))",
+            dir.path().display()
+        );
+        assert!(
+            caps.platform_rules().iter().any(|rule| rule == &expected),
+            "directory deny must recursively cover nested socket paths: {:?}",
+            caps.platform_rules()
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn test_deny_access_socket_uses_exact_file_and_network_paths() {
+        let dir = tempfile::Builder::new()
+            .prefix("nono-deny-sock-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let socket_path = dir.path().join("service.sock");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind test socket");
+        let mut caps = CapabilitySet::new();
+        let mut deny_paths = Vec::new();
+
+        add_deny_access_rules(
+            socket_path.to_str().expect("UTF-8 socket path"),
+            &mut caps,
+            &mut deny_paths,
+        )
+        .expect("add socket deny rules");
+
+        let expected_file = format!(
+            "(deny file-read-data (literal \"{}\"))",
+            socket_path.display()
+        );
+        let expected_network = format!(
+            "(deny network-outbound (path \"{}\"))",
+            socket_path.display()
+        );
+        assert!(
+            caps.platform_rules()
+                .iter()
+                .any(|rule| rule == &expected_file),
+            "socket file deny must be exact: {:?}",
+            caps.platform_rules()
+        );
+        assert!(
+            caps.platform_rules()
+                .iter()
+                .any(|rule| rule == &expected_network),
+            "socket network deny must be exact: {:?}",
+            caps.platform_rules()
+        );
     }
 
     #[test]
@@ -2532,9 +3240,13 @@ mod tests {
         );
 
         if cfg!(target_os = "macos") {
-            // Should have 8 rules: 4 for symlink path + 4 for resolved target
+            // Should have 12 rules: 6 for symlink path + 6 for resolved target
             let rules = caps.platform_rules();
-            assert_eq!(rules.len(), 8, "expected 8 Seatbelt rules for symlink deny");
+            assert_eq!(
+                rules.len(),
+                12,
+                "expected 12 Seatbelt rules for symlink deny"
+            );
         }
     }
 
@@ -2669,8 +3381,8 @@ mod tests {
                 let rules = caps.platform_rules();
                 assert_eq!(
                     rules.len(),
-                    8,
-                    "expected 8 Seatbelt rules (4 original + 4 resolved); got: {:?}",
+                    12,
+                    "expected 12 Seatbelt rules (6 original + 6 resolved); got: {:?}",
                     rules
                 );
             }
@@ -3255,7 +3967,7 @@ mod tests {
     }
 
     #[test]
-    fn test_system_read_linux_core_does_not_grant_bare_etc_or_proc() {
+    fn test_system_read_linux_core_has_narrow_etc_grants() {
         let policy = load_embedded_policy().expect("embedded policy must parse");
         let group = policy
             .groups
@@ -3267,6 +3979,14 @@ mod tests {
             .map(|a| a.read.as_slice())
             .unwrap_or(&[]);
 
+        assert!(
+            read_paths.iter().any(|p| p == "/etc/mime.types"),
+            "system_read_linux_core must grant read access to '/etc/mime.types'"
+        );
+        assert!(
+            read_paths.iter().any(|p| p == "/etc/debian_version"),
+            "system_read_linux_core must grant read access to '/etc/debian_version'"
+        );
         assert!(
             !read_paths.iter().any(|p| p == "/etc"),
             "system_read_linux_core must not grant bare '/etc'; use specific paths instead. Found: {:?}",
@@ -3446,6 +4166,46 @@ mod tests {
             "should use subpath for directory, got: {}",
             rules
         );
+        assert!(!rules.contains("allow network-outbound"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_apply_deny_overrides_reopens_explicit_unix_socket() {
+        let dir = tempfile::Builder::new()
+            .prefix("nono-bypass-sock-")
+            .tempdir_in("/tmp")
+            .expect("tempdir in /tmp");
+        let socket_path = dir.path().join("agent.sock");
+        let _listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind test socket");
+        let canonical = socket_path.canonicalize().expect("canonicalize socket");
+        let mut deny_paths = vec![dir.path().canonicalize().expect("canonicalize deny")];
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(
+            FsCapability::new_file(&socket_path, AccessMode::Read).expect("grant socket path"),
+        );
+        caps.add_unix_socket(
+            nono::UnixSocketCapability::new_file(&socket_path, nono::UnixSocketMode::Connect)
+                .expect("grant socket connect"),
+        );
+
+        apply_deny_overrides(
+            std::slice::from_ref(&socket_path),
+            &mut deny_paths,
+            &mut caps,
+        )
+        .expect("apply socket bypass");
+
+        let expected = format!(
+            "(allow network-outbound (path \"{}\"))",
+            canonical.display()
+        );
+        assert!(
+            caps.platform_rules().iter().any(|rule| rule == &expected),
+            "socket bypass must emit an exact network exception: {:?}",
+            caps.platform_rules()
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -3487,210 +4247,698 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn test_apply_macos_keychain_db_exception_adds_login_db_allow_rule() {
+    fn keychain_exception_rules(
+        cap: FsCapability,
+        deny_paths: &[PathBuf],
+        bypass_paths: &[PathBuf],
+    ) -> String {
         let mut caps = CapabilitySet::new();
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/test".to_string());
-        let login_db = PathBuf::from(home).join("Library/Keychains/login.keychain-db");
-        caps.add_fs(FsCapability {
-            original: login_db.clone(),
-            resolved: login_db.clone(),
-            access: AccessMode::ReadWrite,
-            is_file: true,
-            source: CapabilitySource::Profile,
-        });
-
-        apply_macos_keychain_db_exception(&mut caps);
-
-        let rules = caps.platform_rules().join("\n");
-        assert!(
-            rules.contains(&format!(
-                "(allow file-read* (literal \"{}\"))",
-                escape_seatbelt_path(login_db.to_str().expect("utf8 path")).expect("escaped path")
-            )),
-            "expected login keychain DB exception rule, got: {}",
-            rules
-        );
-        assert!(
-            rules.contains(&format!(
-                "(allow file-write* (literal \"{}\"))",
-                escape_seatbelt_path(login_db.to_str().expect("utf8 path")).expect("escaped path")
-            )),
-            "expected login keychain DB write rule, got: {}",
-            rules
-        );
-        // Specific-op rules must also be emitted so they override the specific-op
-        // deny from deny_keychains_macos: (deny file-read-data (subpath "...Keychains")).
-        // A file-read* wildcard allow does not override a file-read-data specific deny.
-        assert!(
-            rules.contains(&format!(
-                "(allow file-read-data (literal \"{}\"))",
-                escape_seatbelt_path(login_db.to_str().expect("utf8 path")).expect("escaped path")
-            )),
-            "expected login keychain DB file-read-data rule (to override specific deny), got: {}",
-            rules
-        );
-        assert!(
-            rules.contains(&format!(
-                "(allow file-write-data (literal \"{}\"))",
-                escape_seatbelt_path(login_db.to_str().expect("utf8 path")).expect("escaped path")
-            )),
-            "expected login keychain DB file-write-data rule (to override specific deny), got: {}",
-            rules
-        );
+        caps.add_fs(cap);
+        let deny_policy = EffectiveDenyPolicy::new(deny_paths, bypass_paths);
+        apply_macos_keychain_db_exception(&mut caps, &deny_policy);
+        caps.platform_rules().join("\n")
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn test_apply_macos_keychain_db_exception_adds_metadata_db_allow_rule() {
-        let mut caps = CapabilitySet::new();
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/test".to_string());
-        let metadata_db = PathBuf::from(home).join("Library/Keychains/metadata.keychain-db");
-        caps.add_fs(FsCapability {
-            original: metadata_db.clone(),
-            resolved: metadata_db.clone(),
-            access: AccessMode::ReadWrite,
-            is_file: true,
-            source: CapabilitySource::Profile,
-        });
-
-        apply_macos_keychain_db_exception(&mut caps);
-
-        let rules = caps.platform_rules().join("\n");
-        assert!(
-            rules.contains(&format!(
-                "(allow file-read* (literal \"{}\"))",
-                escape_seatbelt_path(metadata_db.to_str().expect("utf8 path"))
-                    .expect("escaped path")
-            )),
-            "expected metadata keychain DB exception rule, got: {}",
-            rules
-        );
-        assert!(
-            rules.contains(&format!(
-                "(allow file-write* (literal \"{}\"))",
-                escape_seatbelt_path(metadata_db.to_str().expect("utf8 path"))
-                    .expect("escaped path")
-            )),
-            "expected metadata keychain DB write rule, got: {}",
-            rules
-        );
-        assert!(
-            rules.contains(&format!(
-                "(allow file-read-data (literal \"{}\"))",
-                escape_seatbelt_path(metadata_db.to_str().expect("utf8 path"))
-                    .expect("escaped path")
-            )),
-            "expected metadata keychain DB file-read-data rule (to override specific deny), got: {}",
-            rules
-        );
-        assert!(
-            rules.contains(&format!(
-                "(allow file-write-data (literal \"{}\"))",
-                escape_seatbelt_path(metadata_db.to_str().expect("utf8 path"))
-                    .expect("escaped path")
-            )),
-            "expected metadata keychain DB file-write-data rule (to override specific deny), got: {}",
-            rules
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn test_apply_macos_keychain_db_exception_ignores_group_sourced_caps() {
-        // Group-sourced keychain caps must not trigger the exception.
-        let mut caps = CapabilitySet::new();
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/test".to_string());
-        let login_db = PathBuf::from(home).join("Library/Keychains/login.keychain-db");
-        caps.add_fs(FsCapability {
-            original: login_db.clone(),
-            resolved: login_db.clone(),
-            access: AccessMode::ReadWrite,
-            is_file: true,
-            source: CapabilitySource::Group("claude_code_macos".to_string()),
-        });
-
-        apply_macos_keychain_db_exception(&mut caps);
-
-        let rules = caps.platform_rules().join("\n");
-        assert!(
-            !rules.contains("file-read-data"),
-            "group-sourced cap must not generate file-read-data exception rule, got: {rules}"
-        );
-        assert!(
-            !rules.contains("file-write-data"),
-            "group-sourced cap must not generate file-write-data exception rule, got: {rules}"
-        );
+    fn assert_no_keychain_exception(rules: &str, context: &str) {
         assert!(
             rules.is_empty(),
-            "group-sourced cap must not generate any exception rules, got: {rules}"
+            "{context}: expected no keychain exception rules, got: {rules}"
+        );
+    }
+
+    /// Exception rules are keyed on the capability's resolved path, so a fixture
+    /// under a symlinked temp dir must expect the canonical spelling.
+    #[cfg(target_os = "macos")]
+    fn literal_rule(op: &str, path: &Path) -> String {
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        format!(
+            "(allow {op} (literal \"{}\"))",
+            escape_seatbelt_path(resolved.to_str().expect("utf8 path")).expect("escaped path")
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_write_grant_allows_regular_save_temp_and_denies_links() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
+        let db = fixture.login_db.canonicalize().expect("canonical db");
+        let root = db.parent().expect("keychain root");
+        let db_regex =
+            escape_seatbelt_regex_path(db.to_str().expect("utf8 path")).expect("escaped regex");
+        let root_escaped =
+            escape_seatbelt_path(root.to_str().expect("utf8 path")).expect("escaped root");
+
+        let temp = format!(
+            "(allow file-write* (require-all (regex #\"^{db_regex}\\.sb-[0-9A-Za-z]+-[0-9A-Za-z]+$\") (vnode-type REGULAR-FILE)))"
+        );
+        let deny_link = format!("(deny file-link (subpath \"{root_escaped}\"))");
+        let deny_create = format!(
+            "(deny file-write-create (require-all (subpath \"{root_escaped}\") (require-not (vnode-type REGULAR-FILE))))"
+        );
+        let lines: Vec<&str> = rules.lines().collect();
+        for expected in [&temp, &deny_link, &deny_create] {
+            assert!(
+                lines.contains(&expected.as_str()),
+                "missing {expected}, got: {rules}"
+            );
+        }
+        // The denies must follow every allow to win under last-matching-rule.
+        let last_allow = lines
+            .iter()
+            .rposition(|rule| rule.starts_with("(allow"))
+            .expect("allow rules");
+        let first_deny = lines
+            .iter()
+            .position(|rule| rule.starts_with("(deny"))
+            .expect("deny rules");
+        assert!(
+            first_deny > last_allow,
+            "hardening denies must come after the allows, got: {rules}"
         );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn test_apply_macos_keychain_db_exception_adds_runtime_keychain_rules() {
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let home = dir.path().join("home");
-        let keychains = home.join("Library/Keychains");
-        std::fs::create_dir_all(&keychains).expect("mkdir keychains");
-        std::fs::write(keychains.join("login.keychain-db"), "").expect("write login db");
-        std::fs::write(keychains.join("metadata.keychain-db"), "").expect("write metadata db");
+    fn test_keychain_read_grant_emits_no_save_temp_or_link_rules() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Read,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
 
-        let _env = crate::test_env::EnvVarGuard::set_all(&[(
-            "HOME",
-            home.to_str().expect("home path utf8"),
-        )]);
+        assert!(
+            rules.contains("file-read-data"),
+            "expected read rules, got: {rules}"
+        );
+        assert!(
+            !rules.contains(".sb-"),
+            "read must not open the save temp file: {rules}"
+        );
+        assert!(
+            !rules.contains("(deny"),
+            "read needs no write hardening: {rules}"
+        );
+    }
 
-        let login_db = keychains.join("login.keychain-db");
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_read_file_grant_without_bypass_emits_no_exception() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Read,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            &[],
+        );
+
+        assert_no_keychain_exception(&rules, "read_file grant without bypass");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_write_file_grant_without_bypass_emits_no_exception() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Write,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            &[],
+        );
+
+        assert_no_keychain_exception(&rules, "write_file grant without bypass");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_allow_file_grant_without_bypass_emits_no_exception() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            &[],
+        );
+
+        assert_no_keychain_exception(&rules, "allow_file grant without bypass");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_read_file_grant_with_bypass_emits_only_read() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Read,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
+
+        for op in ["file-read-data", "file-read*"] {
+            assert!(
+                rules.contains(&literal_rule(op, &fixture.login_db)),
+                "expected {op} exception for bypassed read grant, got: {rules}"
+            );
+        }
+        assert!(
+            !rules.contains("file-write"),
+            "read-only grant must not emit write rules, got: {rules}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_write_file_grant_with_bypass_emits_only_write() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Write,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
+
+        for op in ["file-write-data", "file-write*"] {
+            assert!(
+                rules.contains(&literal_rule(op, &fixture.login_db)),
+                "expected {op} exception for bypassed write grant, got: {rules}"
+            );
+        }
+        assert!(
+            !rules.contains("file-read"),
+            "write-only grant must not emit read rules, got: {rules}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_allow_file_grant_with_bypass_emits_read_and_write() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
+
+        for op in [
+            "file-read-data",
+            "file-read*",
+            "file-write-data",
+            "file-write*",
+        ] {
+            assert!(
+                rules.contains(&literal_rule(op, &fixture.login_db)),
+                "expected {op} exception for bypassed read+write grant, got: {rules}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_metadata_db_grant_with_bypass_is_authorized() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.metadata_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.metadata_db),
+        );
+
+        assert!(
+            rules.contains(&literal_rule("file-read-data", &fixture.metadata_db)),
+            "expected metadata keychain DB exception, got: {rules}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_sibling_bypass_does_not_authorize_grant() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Read,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.metadata_db),
+        );
+
+        assert_no_keychain_exception(&rules, "sibling bypass");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_unrelated_bypass_does_not_authorize_grant() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Read,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            &[fixture.home.join("Documents")],
+        );
+
+        assert_no_keychain_exception(&rules, "unrelated bypass");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_child_bypass_under_broader_deny_is_authorized() {
+        // The deny covers all of ~/Library; only login.keychain-db is bypassed.
+        // The broader deny survives `apply_deny_overrides`, so the exception has
+        // to consult the bypass list rather than the surviving denies alone.
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Read,
+                CapabilitySource::Profile,
+            ),
+            &[fixture.home.join("Library")],
+            std::slice::from_ref(&fixture.login_db),
+        );
+
+        assert!(
+            rules.contains(&literal_rule("file-read-data", &fixture.login_db)),
+            "narrow child bypass under a broader deny must authorize, got: {rules}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_symlinked_home_grant_honors_canonical_deny() {
+        // $HOME is a symlink; the deny is recorded against the canonical path
+        // only. Checking just the grant's `original` would miss it.
+        let fixture = crate::test_env::KeychainFixture::with_home(|root| {
+            let link = root.join("home-link");
+            std::os::unix::fs::symlink(root.join("home"), &link).expect("symlink home");
+            link
+        });
+        let canonical_keychains = fixture
+            .keychains
+            .canonicalize()
+            .expect("canonicalize keychains");
+        assert_ne!(canonical_keychains, fixture.keychains);
+
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Read,
+                CapabilitySource::Profile,
+            ),
+            &[canonical_keychains],
+            &[],
+        );
+
+        assert_no_keychain_exception(&rules, "symlinked home with canonical deny");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_symlinked_home_bypass_matches_canonical_deny() {
+        let fixture = crate::test_env::KeychainFixture::with_home(|root| {
+            let link = root.join("home-link");
+            std::os::unix::fs::symlink(root.join("home"), &link).expect("symlink home");
+            link
+        });
+        let canonical_keychains = fixture
+            .keychains
+            .canonicalize()
+            .expect("canonicalize keychains");
+
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::Read,
+                CapabilitySource::Profile,
+            ),
+            &[canonical_keychains],
+            std::slice::from_ref(&fixture.login_db),
+        );
+
+        assert!(
+            rules.contains("file-read-data"),
+            "a bypass on the symlinked path must lift a deny on its target, got: {rules}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_group_sourced_grant_never_authorizes() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Group("claude_code_macos".to_string()),
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
+
+        assert_no_keychain_exception(&rules, "group-sourced grant");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_system_sourced_grant_never_authorizes() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::System,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
+
+        assert_no_keychain_exception(&rules, "system-sourced grant");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_mach_services_denied_without_bypass() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            &[],
+        );
+
+        assert!(
+            !rules.contains("mach-lookup"),
+            "a grant alone must not re-allow the keychain mach services, got: {rules}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_mach_services_allowed_when_authorized() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let rules = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
+
+        for service in KEYCHAIN_MACH_SERVICES {
+            assert!(
+                rules.contains(&format!("(allow mach-lookup (global-name \"{service}\"))")),
+                "expected mach allow for {service}, got: {rules}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_directory_grant_without_bypass_does_not_unlock_mach() {
+        let fixture = crate::test_env::KeychainFixture::new();
         let mut caps = CapabilitySet::new();
         caps.add_fs(FsCapability {
-            original: login_db.clone(),
-            resolved: login_db,
-            access: AccessMode::ReadWrite,
-            is_file: true,
+            original: fixture.keychains.clone(),
+            resolved: fixture.keychains.clone(),
+            access: AccessMode::Read,
+            is_file: false,
             source: CapabilitySource::Profile,
         });
+        let deny_policy = EffectiveDenyPolicy::new(&fixture.keychain_denies(), &[]);
 
-        apply_macos_keychain_db_exception(&mut caps);
+        apply_macos_keychain_db_exception(&mut caps, &deny_policy);
 
-        let escaped_root =
-            escape_seatbelt_regex_path(keychains.to_str().expect("keychains path utf8"))
-                .expect("escaped regex path");
+        assert_no_keychain_exception(&caps.platform_rules().join("\n"), "directory grant");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_directory_grant_with_bypass_unlocks_mach_only() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability {
+            original: fixture.keychains.clone(),
+            resolved: fixture.keychains.clone(),
+            access: AccessMode::Read,
+            is_file: false,
+            source: CapabilitySource::Profile,
+        });
+        let deny_policy = EffectiveDenyPolicy::new(
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.keychains),
+        );
+
+        apply_macos_keychain_db_exception(&mut caps, &deny_policy);
+
         let rules = caps.platform_rules().join("\n");
+        assert!(
+            rules.contains("(allow mach-lookup (global-name \"com.apple.securityd\"))"),
+            "a bypassed directory grant must unlock the keychain mach services, got: {rules}"
+        );
+        assert!(
+            !rules.contains("file-read"),
+            "directory grant must not emit file exceptions, got: {rules}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_runtime_file_rules_require_bypass() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let canonical_keychains = fixture
+            .keychains
+            .canonicalize()
+            .expect("canonicalize keychains");
+        let escaped_root =
+            escape_seatbelt_regex_path(canonical_keychains.to_str().expect("keychains path utf8"))
+                .expect("escaped regex path");
+        let fl_rule = format!(
+            "(allow file-read* (regex #\"^{}/\\.fl[0-9A-Fa-f]+$\"))",
+            escaped_root
+        );
+        let db_rule = format!(
+            "(allow file-read* (regex #\"^{}/[^/]+/(?:[^/]+\\.db(?:-(?:wal|shm))?|user\\.kb)$\"))",
+            escaped_root
+        );
+
+        let denied = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            &[],
+        );
+        assert!(
+            !denied.contains("regex"),
+            "runtime keychain files must stay denied without a bypass, got: {denied}"
+        );
+
+        let authorized = keychain_exception_rules(
+            crate::test_env::keychain_file_cap(
+                &fixture.login_db,
+                AccessMode::ReadWrite,
+                CapabilitySource::Profile,
+            ),
+            &fixture.keychain_denies(),
+            std::slice::from_ref(&fixture.login_db),
+        );
+        for rule in [&fl_rule, &db_rule] {
+            assert!(
+                authorized.contains(rule.as_str()),
+                "expected runtime keychain rule {rule}, got: {authorized}"
+            );
+        }
+        for rule in [
+            fl_rule.replace("file-read*", "file-write*"),
+            db_rule.replace("file-read*", "file-write*"),
+        ] {
+            assert!(
+                authorized.contains(rule.as_str()),
+                "expected writable runtime keychain rule {rule}, got: {authorized}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_keychain_bypass_without_grant_is_rejected() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let mut caps = CapabilitySet::new();
+        let mut deny_paths = fixture.keychain_denies();
+
+        let result = apply_deny_overrides(
+            std::slice::from_ref(&fixture.login_db),
+            &mut deny_paths,
+            &mut caps,
+        );
 
         assert!(
-            rules.contains(&format!(
-                "(allow file-read* (regex #\"^{}/\\.fl[0-9A-Fa-f]+$\"))",
-                escaped_root
-            )),
-            "expected root .fl keychain rule, got: {}",
-            rules
+            result.is_err(),
+            "bypass_protection without a matching grant must be rejected"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_only_bypass_keeps_removed_deny_for_write_queries() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(crate::test_env::keychain_file_cap(
+            &fixture.login_db,
+            AccessMode::Read,
+            CapabilitySource::Profile,
+        ));
+        let mut denies = vec![fixture.login_db.clone()];
+        let bypasses = apply_deny_overrides(
+            std::slice::from_ref(&fixture.login_db),
+            &mut denies,
+            &mut caps,
+        )
+        .expect("apply bypass");
+        assert!(denies.is_empty(), "the bookkeeping deny is removed");
+
+        let policy = EffectiveDenyPolicy::from_applied_bypasses(&denies, &bypasses);
+        assert!(
+            policy
+                .matching_deny_for_access(&fixture.login_db, AccessMode::Read)
+                .is_none()
         );
         assert!(
-            rules.contains(&format!(
-                "(allow file-write* (regex #\"^{}/\\.fl[0-9A-Fa-f]+$\"))",
-                escaped_root
-            )),
-            "expected writable root .fl keychain rule, got: {}",
-            rules
+            policy
+                .matching_deny_for_access(&fixture.login_db, AccessMode::Write)
+                .is_some(),
+            "Seatbelt's write deny remains active"
         );
+        let rules = caps.platform_rules().join("\n");
+        assert!(rules.contains("(allow file-read-data"));
+        assert!(!rules.contains("(allow file-write"));
+    }
+
+    #[test]
+    fn test_effective_deny_policy_uses_path_components_not_string_prefix() {
+        let policy = EffectiveDenyPolicy::new(&[PathBuf::from("/home/user")], &[]);
+
+        assert!(policy.is_effectively_denied(Path::new("/home/user/secret")));
+        assert!(!policy.is_effectively_denied(Path::new("/home/username/secret")));
+    }
+
+    #[test]
+    fn test_effective_deny_policy_child_bypass_survives_parent_deny() {
+        let policy = EffectiveDenyPolicy::new(
+            &[PathBuf::from("/home/user/Library")],
+            &[PathBuf::from(
+                "/home/user/Library/Keychains/login.keychain-db",
+            )],
+        );
+
         assert!(
-            rules.contains(&format!(
-                "(allow file-read* (regex #\"^{}/[^/]+/(?:[^/]+\\.db(?:-(?:wal|shm))?|user\\.kb)$\"))",
-                escaped_root
-            )),
-            "expected runtime DB read rule, got: {}",
-            rules
+            !policy
+                .is_effectively_denied(Path::new("/home/user/Library/Keychains/login.keychain-db"))
         );
-        assert!(
-            rules.contains(&format!(
-                "(allow file-write* (regex #\"^{}/[^/]+/(?:[^/]+\\.db(?:-(?:wal|shm))?|user\\.kb)$\"))",
-                escaped_root
-            )),
-            "expected runtime DB write rule, got: {}",
-            rules
+        assert!(policy.is_effectively_denied(Path::new(
+            "/home/user/Library/Keychains/metadata.keychain-db"
+        )));
+    }
+
+    #[test]
+    fn test_effective_deny_policy_without_deny_is_never_denied() {
+        let policy = EffectiveDenyPolicy::new(&[], &[]);
+
+        assert!(!policy.is_effectively_denied(Path::new("/home/user/Library")));
+    }
+
+    #[test]
+    fn test_effective_deny_policy_reports_most_specific_deny() {
+        let policy = EffectiveDenyPolicy::new(
+            &[
+                PathBuf::from("/home/user"),
+                PathBuf::from("/home/user/Library/Keychains"),
+            ],
+            &[],
         );
+
+        assert_eq!(
+            policy.matching_deny(Path::new("/home/user/Library/Keychains/login.keychain-db")),
+            Some(&PathBuf::from("/home/user/Library/Keychains"))
+        );
+    }
+
+    #[test]
+    fn test_effective_deny_policy_matches_query_named_through_symlink() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).expect("mkdir");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let resolved_target = target.canonicalize().expect("canonicalize target");
+
+        let policy = EffectiveDenyPolicy::new(std::slice::from_ref(&resolved_target), &[]);
+
+        assert!(policy.is_effectively_denied(&link.join("secret")));
+        assert!(!policy.is_effectively_denied(&dir.path().join("elsewhere")));
+    }
+
+    #[test]
+    fn test_effective_deny_policy_bypass_named_through_symlink_reopens_deny() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).expect("mkdir");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let resolved_target = target.canonicalize().expect("canonicalize target");
+
+        let policy = EffectiveDenyPolicy::new(
+            std::slice::from_ref(&resolved_target),
+            std::slice::from_ref(&link),
+        );
+
+        assert!(!policy.is_effectively_denied(&resolved_target.join("secret")));
     }
 
     #[cfg(target_os = "macos")]
@@ -3804,6 +5052,212 @@ mod tests {
     }
 
     #[test]
+    fn test_exact_file_directory_bypass_stays_literal_and_keeps_child_denies() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let lock_dir = dir.path().join("claude.lock");
+        std::fs::create_dir_all(&lock_dir).expect("mkdir lock dir");
+        let child = lock_dir.join("secret");
+        std::fs::write(&child, "hidden").expect("write child");
+
+        let lock_canonical = lock_dir.canonicalize().expect("canonicalize lock dir");
+        let child_canonical = child.canonicalize().expect("canonicalize child");
+        let parent_canonical = dir.path().canonicalize().expect("canonicalize parent");
+
+        let mut deny_paths = vec![
+            parent_canonical.clone(),
+            lock_canonical.clone(),
+            child_canonical.clone(),
+        ];
+        let mut caps = CapabilitySet::new();
+        // Parent directory grant must not widen the exact-file hole.
+        caps.add_fs(
+            FsCapability::new_dir(dir.path(), AccessMode::ReadWrite).expect("parent grant"),
+        );
+        caps.add_fs(FsCapability {
+            original: lock_dir.clone(),
+            resolved: lock_canonical.clone(),
+            access: AccessMode::ReadWrite,
+            is_file: true,
+            source: CapabilitySource::Profile,
+        });
+
+        let bypasses =
+            apply_deny_overrides(std::slice::from_ref(&lock_dir), &mut deny_paths, &mut caps)
+                .expect("exact-file directory bypass");
+
+        assert!(
+            bypasses
+                .iter()
+                .any(|bypass| bypass.path == lock_canonical && bypass.is_file),
+            "exact-file directory bypass must stay literal, got: {bypasses:?}"
+        );
+        assert!(
+            deny_paths.contains(&child_canonical),
+            "child deny must survive a literal bypass, remaining: {deny_paths:?}"
+        );
+        assert!(
+            !deny_paths.contains(&lock_canonical),
+            "the bypass path itself is removed, remaining: {deny_paths:?}"
+        );
+        assert!(
+            deny_paths.contains(&parent_canonical),
+            "parent deny must survive, remaining: {deny_paths:?}"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let rules = caps.platform_rules().join("\n");
+            assert!(
+                rules.contains("literal"),
+                "Seatbelt hole must be a literal path, got: {rules}"
+            );
+            assert!(
+                !rules.contains("subpath"),
+                "exact-file directory bypass must not emit subpath, got: {rules}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_exact_file_symlink_form_stays_literal() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let real = dir.path().join("claude.lock");
+        std::fs::create_dir_all(&real).expect("mkdir lock");
+        let child = real.join("secret");
+        std::fs::write(&child, "hidden").expect("write child");
+        let link = dir.path().join("link.lock");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let real_canonical = real.canonicalize().expect("canonicalize lock");
+        let child_canonical = child.canonicalize().expect("canonicalize child");
+        assert_ne!(
+            link, real_canonical,
+            "the symlink form must differ from the canonical path"
+        );
+
+        let mut deny_paths = vec![real_canonical.clone(), child_canonical.clone()];
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(
+            FsCapability::new_dir(dir.path(), AccessMode::ReadWrite).expect("parent grant"),
+        );
+        caps.add_fs(FsCapability {
+            original: link.clone(),
+            resolved: link.clone(),
+            access: AccessMode::ReadWrite,
+            is_file: true,
+            source: CapabilitySource::Profile,
+        });
+
+        let bypasses =
+            apply_deny_overrides(std::slice::from_ref(&link), &mut deny_paths, &mut caps)
+                .expect("symlink-form exact-file bypass");
+
+        assert!(
+            bypasses.iter().any(|bypass| bypass.is_file),
+            "an exact-file grant stored as the symlink must stay literal, got: {bypasses:?}"
+        );
+        assert!(
+            deny_paths.contains(&child_canonical),
+            "child deny must survive a literal bypass, remaining: {deny_paths:?}"
+        );
+        assert!(
+            !deny_paths.contains(&real_canonical),
+            "the bypass path itself is removed, remaining: {deny_paths:?}"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let rules = caps.platform_rules().join("\n");
+            assert!(
+                rules.contains("literal"),
+                "Seatbelt hole must be a literal path, got: {rules}"
+            );
+            assert!(
+                !rules.contains("subpath"),
+                "symlink-form exact-file bypass must not emit subpath, got: {rules}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_directory_grant_symlink_form_still_opens_subtree() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let real = dir.path().join("aws");
+        std::fs::create_dir_all(&real).expect("mkdir aws");
+        let child = real.join("credentials");
+        std::fs::write(&child, "secret").expect("write credentials");
+        let link = dir.path().join("aws-link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let real_canonical = real.canonicalize().expect("canonicalize aws");
+        let child_canonical = child.canonicalize().expect("canonicalize child");
+        let mut deny_paths = vec![real_canonical.clone(), child_canonical.clone()];
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(
+            FsCapability::new_dir(dir.path(), AccessMode::ReadWrite).expect("parent grant"),
+        );
+        caps.add_fs(FsCapability {
+            original: link.clone(),
+            resolved: link.clone(),
+            access: AccessMode::ReadWrite,
+            is_file: false,
+            source: CapabilitySource::Profile,
+        });
+
+        let bypasses =
+            apply_deny_overrides(std::slice::from_ref(&link), &mut deny_paths, &mut caps)
+                .expect("symlink-form directory bypass");
+
+        assert!(
+            bypasses.iter().any(|bypass| !bypass.is_file),
+            "a directory grant stored as the symlink stays a subtree, got: {bypasses:?}"
+        );
+        assert!(
+            deny_paths.is_empty(),
+            "subtree bypass removes the directory and its child denies, remaining: {deny_paths:?}"
+        );
+    }
+
+    #[test]
+    fn test_directory_grant_bypass_still_opens_subtree() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let granted = dir.path().join("aws");
+        std::fs::create_dir_all(&granted).expect("mkdir aws");
+        let child = granted.join("credentials");
+        std::fs::write(&child, "secret").expect("write credentials");
+
+        let granted_canonical = granted.canonicalize().expect("canonicalize grant");
+        let child_canonical = child.canonicalize().expect("canonicalize child");
+        let mut deny_paths = vec![granted_canonical.clone(), child_canonical.clone()];
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(FsCapability::new_dir(&granted, AccessMode::ReadWrite).expect("dir grant"));
+
+        let bypasses =
+            apply_deny_overrides(std::slice::from_ref(&granted), &mut deny_paths, &mut caps)
+                .expect("directory bypass");
+
+        assert!(
+            bypasses
+                .iter()
+                .any(|bypass| bypass.path == granted_canonical && !bypass.is_file),
+            "a directory grant bypass stays a subtree, got: {bypasses:?}"
+        );
+        assert!(
+            deny_paths.is_empty(),
+            "subtree bypass removes the directory and its child denies, remaining: {deny_paths:?}"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let rules = caps.platform_rules().join("\n");
+            assert!(
+                rules.contains("subpath"),
+                "directory grant bypass must emit subpath, got: {rules}"
+            );
+        }
+    }
+
+    #[test]
     fn test_apply_deny_overrides_rejects_missing_grant() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let denied = dir.path().join("denied");
@@ -3914,7 +5368,7 @@ mod tests {
     }
 
     #[test]
-    fn test_nix_runtime_group_includes_nix_store() {
+    fn test_nix_runtime_group_includes_expected_paths() {
         let json = crate::config::embedded::embedded_policy_json();
         let policy = load_policy(json).expect("parse policy.json");
         let group = policy
@@ -3930,6 +5384,74 @@ mod tests {
             read_paths.contains(&"/nix/store".to_string()),
             "nix_runtime group must include /nix/store for NixOS compatibility"
         );
+        assert!(
+            read_paths.contains(&"~/.local/share/nix".to_string()),
+            "nix_runtime group must include ~/.local/share/nix (trusted-settings.json, chroot-store roots)"
+        );
+    }
+
+    #[test]
+    fn test_nix_profile_state_write_group_includes_profile_state_path() {
+        let json = crate::config::embedded::embedded_policy_json();
+        let policy = load_policy(json).expect("parse policy.json");
+        let group = policy
+            .groups
+            .get("nix_profile_state_write")
+            .expect("nix_profile_state_write group must exist");
+        let allow = group
+            .allow
+            .as_ref()
+            .expect("nix_profile_state_write must have allow block");
+        let write_paths = &allow.write;
+        assert!(
+            write_paths.contains(&"~/.local/state/nix/profiles".to_string()),
+            "nix_profile_state_write must grant write on ~/.local/state/nix/profiles \
+             for Nix profile mutation"
+        );
+        assert!(
+            allow.read.is_empty(),
+            "nix_profile_state_write is write-only: read access stays in nix_runtime"
+        );
+    }
+
+    #[test]
+    fn test_rtk_state_group_grants_history_data_dir() {
+        let json = crate::config::embedded::embedded_policy_json();
+        let policy = load_policy(json).expect("parse policy.json");
+        let group = policy
+            .groups
+            .get("rtk_state")
+            .expect("rtk_state group must exist");
+        let allow = group
+            .allow
+            .as_ref()
+            .expect("rtk_state must have allow block");
+        assert!(
+            allow.readwrite.contains(&"~/.local/share/rtk".to_string()),
+            "rtk_state must grant read-write access to ~/.local/share/rtk \
+             so rtk can update history.db"
+        );
+        assert!(
+            allow.read.is_empty() && allow.write.is_empty(),
+            "rtk_state grants read-write only: history.db needs both to persist"
+        );
+    }
+
+    #[test]
+    fn test_snap_linux_group_includes_snap_mount_paths() {
+        let json = crate::config::embedded::embedded_policy_json();
+        let policy = load_policy(json).expect("parse policy.json");
+        let group = policy
+            .groups
+            .get("snap_linux")
+            .expect("snap_linux group must exist");
+        let read_paths = &group
+            .allow
+            .as_ref()
+            .expect("snap_linux must have allow block")
+            .read;
+        assert!(read_paths.contains(&"/snap".to_string()));
+        assert!(read_paths.contains(&"/var/lib/snapd/snap".to_string()));
     }
 
     #[test]
@@ -4019,13 +5541,13 @@ mod tests {
         #[test]
         fn test_glob_regex_double_star_slash_prefix() {
             let re = glob_to_seatbelt_regex("**/appsettings.json").expect("ok");
-            assert_eq!(re, r"^(?:.*/)?appsettings\.json$");
+            assert_eq!(re, r"^(.*/)?appsettings\.json$");
         }
 
         #[test]
         fn test_glob_regex_double_star_mid_pattern() {
             let re = glob_to_seatbelt_regex("/repo/**/appsettings.json").expect("ok");
-            assert_eq!(re, r"^/repo/(?:.*/)?appsettings\.json$");
+            assert_eq!(re, r"^/repo/(.*/)?appsettings\.json$");
         }
 
         #[test]
@@ -4050,13 +5572,13 @@ mod tests {
         #[test]
         fn test_glob_regex_double_star_with_prefix_wildcard() {
             let re = glob_to_seatbelt_regex("/repo/**/appsettings*.json").expect("ok");
-            assert_eq!(re, r"^/repo/(?:.*/)?appsettings[^/]*\.json$");
+            assert_eq!(re, r"^/repo/(.*/)?appsettings[^/]*\.json$");
         }
 
         #[test]
         fn test_glob_regex_dot_env_wildcard() {
             let re = glob_to_seatbelt_regex("**/.env.*").expect("ok");
-            assert_eq!(re, r"^(?:.*/)?\.env\.[^/]*$");
+            assert_eq!(re, r"^(.*/)?\.env\.[^/]*$");
         }
 
         #[test]
@@ -4301,5 +5823,161 @@ mod tests {
         let result = expand_glob_path(&pattern).expect("ok");
 
         assert_eq!(result, vec![root.join("weird{name}.json")]);
+    }
+
+    #[test]
+    fn test_system_read_macos_does_not_grant_plain_volumes() {
+        // Regression for the overbroad grant reported in discussion #1482:
+        // `/Volumes` is where external drives, disk images, and network
+        // shares mount, and unlike `/System/Volumes` (needed only to match
+        // APFS firmlink-resolved paths, see docs/cli/internals/seatbelt.mdx),
+        // no executable needs it to function. Granting it by default handed
+        // every sandboxed process read access to the contents of any mounted
+        // volume, regardless of what the invocation actually touches.
+        let policy = load_embedded_policy().expect("load embedded policy");
+        let group = policy
+            .groups
+            .get("system_read_macos")
+            .expect("system_read_macos group must exist");
+        let read_paths = &group.allow.as_ref().expect("allow ops").read;
+
+        assert!(
+            !read_paths.iter().any(|p| p == "/Volumes"),
+            "system_read_macos must not grant plain /Volumes: {read_paths:?}"
+        );
+        assert!(
+            read_paths.iter().any(|p| p == "/System/Volumes"),
+            "system_read_macos should still grant /System/Volumes for firmlink resolution: {read_paths:?}"
+        );
+        // Exec is scoped to the read set, so platform helper dirs must be readable.
+        assert!(
+            read_paths.iter().any(|p| p == "/usr/libexec"),
+            "system_read_macos must grant /usr/libexec: {read_paths:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_deny_rules_also_deny_exec_and_map_executable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("bin");
+        std::fs::write(&file, b"x").expect("write");
+        let mut caps = CapabilitySet::new();
+        emit_macos_deny_rules_for_path(&file, &mut caps).expect("emit");
+        let rules = caps.platform_rules();
+        assert!(rules.iter().any(|r| r.contains("deny file-read-data")));
+        assert!(rules.iter().any(|r| r.contains("deny file-map-executable")));
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.contains("deny process-exec*") && r.contains("literal"))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn child_keychain_denies_preserve_bypass_modes_and_filter_shape() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let mut caps = CapabilitySet::new();
+        caps.add_fs(crate::test_env::keychain_file_cap(
+            &fixture.login_db,
+            AccessMode::Read,
+            CapabilitySource::User,
+        ));
+        let mut denies = fixture.keychain_denies();
+        let bypasses = apply_deny_overrides(
+            std::slice::from_ref(&fixture.login_db),
+            &mut denies,
+            &mut caps,
+        )
+        .expect("bypass");
+        let policy = EffectiveDenyPolicy::from_applied_bypasses(&denies, &bypasses);
+        // A file-to-directory replacement must not widen the recorded bypass.
+        std::fs::remove_file(&fixture.login_db).expect("remove file");
+        std::fs::create_dir(&fixture.login_db).expect("replace with directory");
+        let rules = policy.keychain_child_deny_rules().expect("rules");
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.starts_with("(deny file-read-data")
+                    && rule.contains("(require-not (literal ")
+                    && rule.contains("login.keychain-db"))
+        );
+        assert!(
+            rules
+                .iter()
+                .filter(|rule| rule.starts_with("(deny file-write*"))
+                .all(|rule| !rule.contains("require-not"))
+        );
+        for rule in rules {
+            caps.add_platform_rule(rule).expect("valid platform rule");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn child_keychain_denies_limit_parent_denies_to_keychains() {
+        let fixture = crate::test_env::KeychainFixture::with_home(|root| {
+            let link = root.join("linked-home");
+            std::os::unix::fs::symlink(root.join("home"), &link).expect("symlink");
+            link
+        });
+        let policy = EffectiveDenyPolicy::from_applied_bypasses(
+            &[
+                fixture.home.clone(),
+                fixture.home.canonicalize().expect("canonical home"),
+            ],
+            &[],
+        );
+        let rules = policy.keychain_child_deny_rules().expect("rules");
+        assert!(!rules.is_empty());
+        assert!(rules.iter().all(|rule| rule.contains("/Library/Keychains")));
+        let canonical = fixture
+            .keychains
+            .canonicalize()
+            .expect("canonical keychains");
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.contains(canonical.to_str().expect("utf8")))
+        );
+        let unrelated =
+            EffectiveDenyPolicy::from_applied_bypasses(&[fixture.home.join(".aws")], &[]);
+        assert!(
+            unrelated
+                .keychain_child_deny_rules()
+                .expect("rules")
+                .is_empty()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn child_keychain_denies_include_explicitly_denied_symlink_targets() {
+        let fixture = crate::test_env::KeychainFixture::new();
+        let target = fixture.home.join("external-db");
+        std::fs::write(&target, "synthetic").expect("target");
+        std::fs::remove_file(&fixture.login_db).expect("remove db");
+        std::os::unix::fs::symlink(&target, &fixture.login_db).expect("symlink db");
+        let mut caps = CapabilitySet::new();
+        let mut denies = Vec::new();
+        add_deny_access_rules(
+            fixture.login_db.to_str().expect("utf8"),
+            &mut caps,
+            &mut denies,
+        )
+        .expect("outer deny");
+        let rules = EffectiveDenyPolicy::from_applied_bypasses(&denies, &[])
+            .keychain_child_deny_rules()
+            .expect("child rules");
+        let target = target.canonicalize().expect("canonical target");
+        for operation in ["file-read-data", "file-write*"] {
+            assert!(
+                rules
+                    .iter()
+                    .any(|rule| rule.starts_with(&format!("(deny {operation}"))
+                        && rule.contains(target.to_str().expect("utf8 target")))
+            );
+        }
     }
 }

@@ -8,12 +8,15 @@
 use crate::supervisor::{AuditEntry, UrlOpenRequest};
 use crate::trust;
 use crate::undo::{
-    AuditAttestationSummary, AuditIntegritySummary, ContentHash, NetworkAuditEvent, SessionMetadata,
+    AuditAttestationSummary, AuditIntegritySummary, COMMAND_POLICY_SUMMARY_MAX_COMMANDS,
+    CommandPolicyCommandSummary, CommandPolicyOutcome, CommandPolicySummary, ContentHash,
+    NetworkAuditEvent, SessionMetadata,
 };
 use crate::{NonoError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sigstore_verify::types::bundle::SignatureContent;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -88,11 +91,29 @@ pub enum AuditEventPayload {
         /// Sandbox runtime event emitted when execution starts.
         event: SandboxRuntimeAuditEvent,
     },
-    /// Tool sandbox command policy decision.
+    /// Command policy decision.
     CommandPolicy {
         /// Command policy decision event.
         event: Box<CommandPolicyAuditEvent>,
     },
+    /// A payload type this build does not know: written by a newer nono, or
+    /// an extension event recorded with
+    /// [`AuditRecorder::record_extension_event`].
+    ///
+    /// Readers keep these records so that such logs still verify: the record's leaf hash covers its stored `event_json` bytes, so
+    /// its integrity is checked without understanding its content. Known types
+    /// with malformed fields still fail to parse. This variant is never
+    /// serialized, so the recorder cannot write one.
+    #[serde(other, skip_serializing)]
+    Unrecognized,
+}
+
+impl AuditEventPayload {
+    /// Whether this payload is a type this build does not know.
+    #[must_use]
+    pub fn is_unrecognized(&self) -> bool {
+        matches!(self, Self::Unrecognized)
+    }
 }
 
 /// Sandbox runtime metadata captured in the audit log.
@@ -108,11 +129,11 @@ pub struct SandboxRuntimeAuditEvent {
     /// Whether Landlock execute restrictions were enforced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landlock_execute_enforced: Option<bool>,
-    /// Whether tool sandbox command mediation was active.
+    /// Whether command mediation was active.
     pub tool_sandbox_active: bool,
 }
 
-/// Tool sandbox command policy decision captured in the audit log.
+/// Command policy decision captured in the audit log.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CommandPolicyAuditEvent {
     /// RFC3339 timestamp.
@@ -262,6 +283,10 @@ struct SessionDigestPayload<'a> {
     audit_event_count: u64,
     audit_integrity: &'a Option<AuditIntegritySummary>,
     audit_attestation: &'a Option<AuditAttestationSummary>,
+    // Skipped when absent so that sessions written before the summary existed
+    // still hash to the digest they were committed to the ledger under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command_policy_summary: &'a Option<CommandPolicySummary>,
 }
 
 #[derive(Serialize)]
@@ -405,6 +430,10 @@ pub struct AuditRecorder {
     previous_chain: Option<ContentHash>,
     leaf_hashes: Vec<ContentHash>,
     redaction_policy: crate::ScrubPolicy,
+    command_policy_summary: CommandPolicySummaryBuilder,
+    /// Set once `session_ended` is recorded; later appends are refused so the
+    /// log cannot grow past the integrity summary computed at session end.
+    ended: bool,
 }
 
 impl AuditRecorder {
@@ -435,6 +464,8 @@ impl AuditRecorder {
             previous_chain: None,
             leaf_hashes: Vec::new(),
             redaction_policy,
+            command_policy_summary: CommandPolicySummaryBuilder::new(),
+            ended: false,
         })
     }
 
@@ -451,8 +482,12 @@ impl AuditRecorder {
     }
 
     /// Record a session end event.
+    ///
+    /// The recorder accepts no further events afterwards.
     pub fn record_session_ended(&mut self, ended: String, exit_code: i32) -> Result<()> {
-        self.append_event(AuditEventPayload::SessionEnded { ended, exit_code })
+        self.append_event(AuditEventPayload::SessionEnded { ended, exit_code })?;
+        self.ended = true;
+        Ok(())
     }
 
     /// Record a capability approval decision.
@@ -484,15 +519,89 @@ impl AuditRecorder {
     /// Record sandbox runtime metadata.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn record_sandbox_runtime_event(&mut self, event: SandboxRuntimeAuditEvent) -> Result<()> {
-        self.append_event(AuditEventPayload::SandboxRuntime { event })
+        let mediation_active = event.tool_sandbox_active;
+        self.append_event(AuditEventPayload::SandboxRuntime { event })?;
+        if mediation_active {
+            self.command_policy_summary.observe_mediation_active();
+        }
+        Ok(())
     }
 
-    /// Record a tool sandbox command policy decision.
+    /// Record a command-policy decision.
+    ///
+    /// `outcome` is how the event's `decision` folds into the session rollup;
+    /// the caller owns that vocabulary and so owns the classification.
+    ///
+    /// The rollup is folded only after the record reaches the log: a failed
+    /// append refuses one command but leaves the session alive to finalize, so
+    /// folding first would commit a `session.json` rollup claiming events the
+    /// log does not hold.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn record_command_policy_event(&mut self, event: CommandPolicyAuditEvent) -> Result<()> {
+    pub fn record_command_policy_event(
+        &mut self,
+        event: CommandPolicyAuditEvent,
+        outcome: CommandPolicyOutcome,
+    ) -> Result<()> {
+        let event = Box::new(event);
         self.append_event(AuditEventPayload::CommandPolicy {
-            event: Box::new(event),
+            event: event.clone(),
+        })?;
+        self.command_policy_summary.observe(&event, outcome);
+        Ok(())
+    }
+
+    /// Rollup of the command policy events recorded so far.
+    #[must_use]
+    pub fn command_policy_summary(&self) -> Option<CommandPolicySummary> {
+        self.command_policy_summary.clone().finish()
+    }
+
+    /// Record an event whose payload type the caller defines.
+    ///
+    /// The event is written as `{"type": event_type, ...payload fields}`, hash
+    /// linked like every other record, and read back by this library as
+    /// [`AuditEventPayload::Unrecognized`]: the chain verifies it without
+    /// interpreting it, and the caller parses its own type from the record's
+    /// `event_json`.
+    ///
+    /// `event_type` must be a lowercase `snake_case` name that this library
+    /// does not itself define, so an extension can never be taken for one of
+    /// the library's own events (such as `session_ended`). A type the library
+    /// adds later would make older extension records of that name
+    /// ambiguous, so the library must not add a type an extension uses.
+    /// `payload` must serialize to a JSON object without a `type` field.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name or payload is not allowed, or if the
+    /// event cannot be written.
+    pub fn record_extension_event<T: Serialize>(
+        &mut self,
+        event_type: &str,
+        payload: &T,
+    ) -> Result<()> {
+        validate_extension_event_type(event_type)?;
+        let fields = serde_json::to_value(payload).map_err(|e| {
+            NonoError::Snapshot(format!("Failed to serialize audit extension event: {e}"))
+        })?;
+        match fields.as_object() {
+            Some(object) if !object.contains_key("type") => {}
+            _ => {
+                return Err(NonoError::Snapshot(format!(
+                    "Audit extension event '{event_type}' must be a JSON object without a `type` field"
+                )));
+            }
+        }
+        self.append_serialized(&ExtensionEvent {
+            event_type,
+            payload,
         })
+    }
+
+    /// Sequence number the next appended record will receive.
+    #[must_use]
+    pub fn next_sequence(&self) -> u64 {
+        self.next_sequence
     }
 
     /// Number of events appended by this recorder.
@@ -515,20 +624,32 @@ impl AuditRecorder {
     }
 
     fn append_event(&mut self, event: AuditEventPayload) -> Result<()> {
-        let event_bytes = serde_json::to_vec(&event)
+        self.append_serialized(&event)
+    }
+
+    /// Append one record for `event`, which serializes to the canonical event
+    /// JSON. The record line has the same shape as [`AuditEventRecord`].
+    fn append_serialized<E: Serialize>(&mut self, event: &E) -> Result<()> {
+        if self.ended {
+            return Err(NonoError::Snapshot(
+                "Audit log is closed: session already ended".to_string(),
+            ));
+        }
+        let event_bytes = serde_json::to_vec(event)
             .map_err(|e| NonoError::Snapshot(format!("Failed to serialize audit event: {e}")))?;
         let leaf_hash = hash_event(&event_bytes);
         let chain_hash = hash_chain(self.previous_chain.as_ref(), &leaf_hash);
-        let record = AuditEventRecord {
+        let event_json = String::from_utf8(event_bytes).map_err(|e| {
+            NonoError::Snapshot(format!(
+                "Failed to encode canonical audit event JSON as UTF-8: {e}"
+            ))
+        })?;
+        let record = RecordLine {
             sequence: self.next_sequence,
             prev_chain: self.previous_chain,
             leaf_hash,
             chain_hash,
-            event_json: Some(String::from_utf8(event_bytes.clone()).map_err(|e| {
-                NonoError::Snapshot(format!(
-                    "Failed to encode canonical audit event JSON as UTF-8: {e}"
-                ))
-            })?),
+            event_json: &event_json,
             event,
         };
         let line = serde_json::to_vec(&record)
@@ -542,6 +663,137 @@ impl AuditRecorder {
         self.previous_chain = Some(chain_hash);
         self.leaf_hashes.push(leaf_hash);
         Ok(())
+    }
+}
+
+/// The serialized form of an [`AuditEventRecord`], borrowing its event so
+/// library and extension events share one writer.
+#[derive(Serialize)]
+struct RecordLine<'a, E: Serialize> {
+    sequence: u64,
+    prev_chain: Option<ContentHash>,
+    leaf_hash: ContentHash,
+    chain_hash: ContentHash,
+    event_json: &'a str,
+    event: &'a E,
+}
+
+/// An extension event: its type first, then the payload's fields, the same
+/// layout the library's own internally tagged events have.
+#[derive(Serialize)]
+struct ExtensionEvent<'a, T: Serialize> {
+    #[serde(rename = "type")]
+    event_type: &'a str,
+    #[serde(flatten)]
+    payload: &'a T,
+}
+
+/// Longest extension event type name.
+const EXTENSION_EVENT_TYPE_MAX_LEN: usize = 64;
+
+/// An extension event type must be a `snake_case` name the library does not
+/// define. Whether the library defines it is decided by the library's own
+/// parser, so every current and future library type is refused.
+fn validate_extension_event_type(event_type: &str) -> Result<()> {
+    let well_formed = !event_type.is_empty()
+        && event_type.len() <= EXTENSION_EVENT_TYPE_MAX_LEN
+        && event_type.starts_with(|c: char| c.is_ascii_lowercase())
+        && event_type
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if !well_formed {
+        return Err(NonoError::Snapshot(format!(
+            "Invalid audit extension event type '{event_type}'"
+        )));
+    }
+    let probe = serde_json::json!({ "type": event_type });
+    match serde_json::from_value::<AuditEventPayload>(probe) {
+        Ok(payload) if payload.is_unrecognized() => Ok(()),
+        _ => Err(NonoError::Snapshot(format!(
+            "Audit extension event type '{event_type}' is reserved by the audit log"
+        ))),
+    }
+}
+
+/// Running rollup of command policy events, folded one event at a time.
+///
+/// Memory is bounded by the number of distinct mediated commands rather than by
+/// the number of events, so an endlessly mediating session stays fixed-size.
+#[derive(Debug, Default, Clone)]
+pub struct CommandPolicySummaryBuilder {
+    mediation_active: bool,
+    event_count: u64,
+    invocation_count: u64,
+    commands: BTreeMap<String, CommandPolicyCommandSummary>,
+    truncated: bool,
+}
+
+impl CommandPolicySummaryBuilder {
+    /// Create an empty builder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Note that command mediation was configured for this session.
+    ///
+    /// Separate from [`Self::observe`] because a session can configure mediation
+    /// without ever invoking a command, and the two must not read alike.
+    pub fn observe_mediation_active(&mut self) {
+        self.mediation_active = true;
+    }
+
+    /// Fold one command policy event into the rollup.
+    ///
+    /// The caller classifies: the `decision` vocabulary is authored by whoever
+    /// writes the events, so only they can say which strings are terminal.
+    pub fn observe(&mut self, event: &CommandPolicyAuditEvent, outcome: CommandPolicyOutcome) {
+        self.event_count = self.event_count.saturating_add(1);
+
+        if outcome == CommandPolicyOutcome::Pending {
+            return;
+        }
+        self.invocation_count = self.invocation_count.saturating_add(1);
+
+        let entry = match self.commands.get_mut(&event.command) {
+            Some(entry) => entry,
+            None => {
+                if self.commands.len() >= COMMAND_POLICY_SUMMARY_MAX_COMMANDS {
+                    self.truncated = true;
+                    return;
+                }
+                self.commands
+                    .entry(event.command.clone())
+                    .or_insert(CommandPolicyCommandSummary {
+                        command: event.command.clone(),
+                        allowed: 0,
+                        denied: 0,
+                        other: 0,
+                    })
+            }
+        };
+        match outcome {
+            CommandPolicyOutcome::Allowed => entry.allowed = entry.allowed.saturating_add(1),
+            CommandPolicyOutcome::Denied => entry.denied = entry.denied.saturating_add(1),
+            CommandPolicyOutcome::Other => entry.other = entry.other.saturating_add(1),
+            CommandPolicyOutcome::Pending => {}
+        }
+    }
+
+    /// Finish the rollup, or `None` when the session neither configured
+    /// mediation nor recorded a command policy event.
+    #[must_use]
+    pub fn finish(self) -> Option<CommandPolicySummary> {
+        if !self.mediation_active && self.event_count == 0 {
+            return None;
+        }
+        Some(CommandPolicySummary {
+            mediation_active: self.mediation_active,
+            event_count: self.event_count,
+            invocation_count: self.invocation_count,
+            commands: self.commands.into_values().collect(),
+            truncated: self.truncated,
+        })
     }
 }
 
@@ -737,6 +989,7 @@ pub fn canonical_session_digest_payload(metadata: &SessionMetadata) -> Result<Ve
         audit_event_count: metadata.audit_event_count,
         audit_integrity: &metadata.audit_integrity,
         audit_attestation: &metadata.audit_attestation,
+        command_policy_summary: &metadata.command_policy_summary,
     };
     serde_json::to_vec(&payload).map_err(|e| {
         NonoError::Snapshot(format!("Failed to serialize session digest payload: {e}"))
@@ -1312,6 +1565,47 @@ fn hash_ledger_link(
     Ok(ContentHash::from_bytes(hasher.finalize().into()))
 }
 
+/// Leaf bytes for a record whose payload type this build does not know.
+///
+/// The record cannot be re-serialized canonically, so its stored
+/// `event_json` bytes are hashed as written. They must be present, must also
+/// be an unknown type, and must be the same JSON value as the record's
+/// `event` object, so the readable payload cannot diverge from the hashed one.
+fn unrecognized_event_bytes(line: &str, raw: Option<&str>, index: usize) -> Result<Vec<u8>> {
+    let line_number = index.saturating_add(1);
+    let raw = raw.ok_or_else(|| {
+        NonoError::Snapshot(format!(
+            "Audit event at line {line_number} has an unrecognized type and no canonical event_json"
+        ))
+    })?;
+    let raw_payload: AuditEventPayload = serde_json::from_str(raw).map_err(|e| {
+        NonoError::Snapshot(format!(
+            "Failed to parse canonical audit event JSON at line {line_number}: {e}"
+        ))
+    })?;
+    if !raw_payload.is_unrecognized() {
+        return Err(NonoError::Snapshot(format!(
+            "Audit event JSON mismatch at line {line_number}"
+        )));
+    }
+    let raw_value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        NonoError::Snapshot(format!(
+            "Failed to parse canonical audit event JSON at line {line_number}: {e}"
+        ))
+    })?;
+    let line_value: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+        NonoError::Snapshot(format!(
+            "Failed to parse audit event record at line {line_number}: {e}"
+        ))
+    })?;
+    if line_value.get("event") != Some(&raw_value) {
+        return Err(NonoError::Snapshot(format!(
+            "Audit event JSON mismatch at line {line_number}"
+        )));
+    }
+    Ok(raw.as_bytes().to_vec())
+}
+
 /// Verify an alpha audit log and optionally cross-check stored metadata.
 pub fn verify_audit_log(
     session_dir: &Path,
@@ -1367,7 +1661,9 @@ pub fn verify_audit_log(
             )));
         }
 
-        let event_bytes = if let Some(raw) = record.event_json.as_ref() {
+        let event_bytes = if record.event.is_unrecognized() {
+            unrecognized_event_bytes(&line, record.event_json.as_deref(), index)?
+        } else if let Some(raw) = record.event_json.as_ref() {
             serde_json::from_str::<AuditEventPayload>(raw).map_err(|e| {
                 NonoError::Snapshot(format!(
                     "Failed to parse canonical audit event JSON at line {}: {e}",
@@ -1477,6 +1773,126 @@ mod tests {
     use std::io::BufReader;
     use std::time::{Duration, UNIX_EPOCH};
 
+    #[derive(Serialize)]
+    struct ExampleExtension {
+        value: u64,
+        note: &'static str,
+    }
+
+    #[test]
+    fn extension_events_are_chained_verified_and_read_back_unrecognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        recorder
+            .record_session_started("2026-04-21T00:00:00Z".to_string(), vec!["pwd".to_string()])
+            .unwrap();
+        recorder
+            .record_extension_event(
+                "example_extension",
+                &ExampleExtension {
+                    value: 7,
+                    note: "z",
+                },
+            )
+            .unwrap();
+        recorder
+            .record_session_ended("2026-04-21T00:00:01Z".to_string(), 0)
+            .unwrap();
+        let summary = recorder.finalize().unwrap();
+        let result = verify_audit_log(dir.path(), Some(&summary)).unwrap();
+        assert_eq!(result.event_count, 3);
+
+        let text = std::fs::read_to_string(dir.path().join(AUDIT_EVENTS_FILENAME)).unwrap();
+        let line = text.lines().nth(1).unwrap();
+        let record: AuditEventRecord = serde_json::from_str(line).unwrap();
+        assert!(record.event.is_unrecognized());
+        // The type comes first, then the payload's fields in their order.
+        assert_eq!(
+            record.event_json.as_deref(),
+            Some(r#"{"type":"example_extension","value":7,"note":"z"}"#)
+        );
+    }
+
+    #[test]
+    fn extension_events_cannot_take_a_library_event_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        let payload = ExampleExtension {
+            value: 1,
+            note: "x",
+        };
+        for reserved in [
+            "session_started",
+            "session_ended",
+            "capability_decision",
+            "url_open",
+            "network",
+            "sandbox_runtime",
+            "command_policy",
+        ] {
+            let err = recorder
+                .record_extension_event(reserved, &payload)
+                .err()
+                .unwrap_or_else(|| panic!("{reserved} was accepted"));
+            assert!(err.to_string().contains("reserved"), "{reserved}: {err}");
+        }
+        for malformed in [
+            "",
+            "Upper",
+            "1st",
+            "with-dash",
+            "space here",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                recorder
+                    .record_extension_event(malformed, &payload)
+                    .is_err(),
+                "{malformed:?} was accepted"
+            );
+        }
+        // Nothing was written.
+        assert_eq!(recorder.event_count(), 0);
+    }
+
+    #[test]
+    fn extension_payloads_must_be_objects_without_a_type_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        assert!(
+            recorder
+                .record_extension_event("example_extension", &5u32)
+                .is_err()
+        );
+        assert!(
+            recorder
+                .record_extension_event(
+                    "example_extension",
+                    &serde_json::json!({ "type": "session_ended" })
+                )
+                .is_err()
+        );
+        assert_eq!(recorder.event_count(), 0);
+    }
+
+    #[test]
+    fn extension_events_are_refused_after_the_session_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        recorder
+            .record_session_ended("2026-04-21T00:00:01Z".to_string(), 0)
+            .unwrap();
+        let payload = ExampleExtension {
+            value: 1,
+            note: "x",
+        };
+        assert!(
+            recorder
+                .record_extension_event("example_extension", &payload)
+                .is_err()
+        );
+    }
+
     #[test]
     fn recorder_produces_integrity_summary() {
         let dir = tempfile::tempdir().unwrap();
@@ -1572,6 +1988,8 @@ mod tests {
                 denial_category: None,
                 endpoint_policy_action: None,
                 endpoint_policy_rule: None,
+                endpoint_operation: None,
+                endpoint_protocol: None,
                 approval_backend: None,
                 credential_capture_action: None,
                 credential_capture_name: None,
@@ -1605,6 +2023,158 @@ mod tests {
         assert_eq!(verified.event_count, 5);
         assert_eq!(verified.merkle_scheme, "alpha");
         assert!(verified.records_verified);
+    }
+
+    /// A payload a newer nono might write, unknown to this build.
+    const FUTURE_EVENT_JSON: &str =
+        r#"{"type":"future_kind","index":3,"detail":{"sha256":"abc","note":"x"}}"#;
+
+    /// Write `session_started`, then one raw record carrying `event_json` with
+    /// `event` as its readable payload, chained as a newer recorder would.
+    /// Returns the integrity summary for the two-record log.
+    fn write_log_with_raw_record(
+        dir: &Path,
+        event_json: Option<&str>,
+        event: &str,
+    ) -> AuditIntegritySummary {
+        let mut recorder = AuditRecorder::new(dir.to_path_buf()).unwrap();
+        recorder
+            .record_session_started("2026-04-21T00:00:00Z".to_string(), vec!["pwd".to_string()])
+            .unwrap();
+        let first = recorder.finalize().unwrap();
+        drop(recorder);
+
+        let hashed = event_json.unwrap_or(event);
+        let leaf = hash_event(hashed.as_bytes());
+        let chain = hash_chain(Some(&first.chain_head), &leaf);
+        let mut record = serde_json::json!({
+            "sequence": 1,
+            "prev_chain": first.chain_head,
+            "leaf_hash": leaf,
+            "chain_hash": chain,
+            "event": serde_json::from_str::<serde_json::Value>(event).unwrap(),
+        });
+        if let Some(raw) = event_json {
+            record["event_json"] = serde_json::Value::String(raw.to_string());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(AUDIT_EVENTS_FILENAME))
+            .unwrap();
+        writeln!(file, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+
+        let first_leaf = hash_event(
+            &serde_json::to_vec(&AuditEventPayload::SessionStarted {
+                started: "2026-04-21T00:00:00Z".to_string(),
+                command: vec!["pwd".to_string()],
+                redaction_policy: None,
+            })
+            .unwrap(),
+        );
+        AuditIntegritySummary {
+            hash_algorithm: AUDIT_HASH_ALGORITHM.to_string(),
+            event_count: 2,
+            chain_head: chain,
+            merkle_root: merkle_root(&[first_leaf, leaf]),
+        }
+    }
+
+    #[test]
+    fn verifier_accepts_payload_types_from_newer_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary =
+            write_log_with_raw_record(dir.path(), Some(FUTURE_EVENT_JSON), FUTURE_EVENT_JSON);
+
+        let verified = verify_audit_log(dir.path(), Some(&summary)).unwrap();
+        assert!(verified.records_verified);
+        assert_eq!(verified.event_count, 2);
+        assert_eq!(verified.computed_chain_head, Some(summary.chain_head));
+    }
+
+    #[test]
+    fn verifier_accepts_unknown_payload_with_reordered_event_object() {
+        // `event` and `event_json` are compared as JSON values, so key order in
+        // the readable copy does not matter; the hash covers `event_json`.
+        let dir = tempfile::tempdir().unwrap();
+        let reordered = r#"{"detail":{"note":"x","sha256":"abc"},"index":3,"type":"future_kind"}"#;
+        let summary = write_log_with_raw_record(dir.path(), Some(FUTURE_EVENT_JSON), reordered);
+
+        assert!(verify_audit_log(dir.path(), Some(&summary)).is_ok());
+    }
+
+    #[test]
+    fn verifier_rejects_unknown_payload_whose_event_diverges_from_event_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let tampered = r#"{"type":"future_kind","index":4,"detail":{"sha256":"abc","note":"x"}}"#;
+        write_log_with_raw_record(dir.path(), Some(FUTURE_EVENT_JSON), tampered);
+
+        let err = verify_audit_log(dir.path(), None).err().unwrap();
+        assert!(err.to_string().contains("JSON mismatch"), "{err}");
+    }
+
+    #[test]
+    fn verifier_rejects_unknown_payload_without_event_json() {
+        let dir = tempfile::tempdir().unwrap();
+        write_log_with_raw_record(dir.path(), None, FUTURE_EVENT_JSON);
+
+        let err = verify_audit_log(dir.path(), None).err().unwrap();
+        assert!(err.to_string().contains("no canonical event_json"), "{err}");
+    }
+
+    #[test]
+    fn verifier_rejects_unknown_event_json_under_known_event() {
+        // A known readable payload must not hide an unknown hashed one.
+        let dir = tempfile::tempdir().unwrap();
+        let known = r#"{"type":"session_ended","ended":"2026-04-21T00:00:01Z","exit_code":0}"#;
+        write_log_with_raw_record(dir.path(), Some(FUTURE_EVENT_JSON), known);
+
+        let err = verify_audit_log(dir.path(), None).err().unwrap();
+        assert!(err.to_string().contains("JSON mismatch"), "{err}");
+    }
+
+    #[test]
+    fn verifier_rejects_known_event_json_under_unknown_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = r#"{"type":"session_ended","ended":"2026-04-21T00:00:01Z","exit_code":0}"#;
+        write_log_with_raw_record(dir.path(), Some(known), FUTURE_EVENT_JSON);
+
+        let err = verify_audit_log(dir.path(), None).err().unwrap();
+        assert!(err.to_string().contains("JSON mismatch"), "{err}");
+    }
+
+    #[test]
+    fn known_payload_type_with_malformed_fields_still_fails_to_parse() {
+        let malformed = r#"{"type":"session_ended","ended":"2026-04-21T00:00:01Z"}"#;
+        assert!(serde_json::from_str::<AuditEventPayload>(malformed).is_err());
+        let unknown = serde_json::from_str::<AuditEventPayload>(FUTURE_EVENT_JSON).unwrap();
+        assert!(unknown.is_unrecognized());
+    }
+
+    #[test]
+    fn unrecognized_payload_cannot_be_serialized() {
+        assert!(serde_json::to_vec(&AuditEventPayload::Unrecognized).is_err());
+    }
+
+    #[test]
+    fn recorder_refuses_events_after_session_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        recorder
+            .record_session_started("2026-04-21T00:00:00Z".to_string(), vec!["pwd".to_string()])
+            .unwrap();
+        recorder
+            .record_session_ended("2026-04-21T00:00:01Z".to_string(), 0)
+            .unwrap();
+        let summary = recorder.finalize().unwrap();
+
+        assert!(
+            recorder
+                .record_session_ended("2026-04-21T00:00:02Z".to_string(), 0)
+                .is_err()
+        );
+        assert_eq!(recorder.event_count(), 2);
+        let verified = verify_audit_log(dir.path(), Some(&summary)).unwrap();
+        assert_eq!(verified.event_count, 2);
     }
 
     #[test]
@@ -1675,6 +2245,196 @@ mod tests {
         assert!(!verify_inclusion_proof(&proof));
     }
 
+    fn command_policy_event(command: &str, decision: &str) -> CommandPolicyAuditEvent {
+        CommandPolicyAuditEvent {
+            timestamp: "2026-04-21T00:00:00Z".to_string(),
+            session_id: Some("sess-1".to_string()),
+            command: command.to_string(),
+            caller: "session".to_string(),
+            caller_kind: Some("session".to_string()),
+            caller_command: None,
+            caller_pid: Some(41),
+            shim_pid: Some(42),
+            session_root_pid: Some(41),
+            decision: decision.to_string(),
+            reason: None,
+            stdio_mode: "direct_fds".to_string(),
+            argv_hash: "argv-hash".to_string(),
+            env_name_hash: "env-hash".to_string(),
+            cwd_hash: "cwd-hash".to_string(),
+            argv_display: vec![command.to_string()],
+            env_names_display: Vec::new(),
+            env_display: Vec::new(),
+            cwd_display: "/work".to_string(),
+            exit_code: None,
+            stdio: None,
+        }
+    }
+
+    #[test]
+    fn summary_counts_one_invocation_per_terminal_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        // One invocation passes the gate and runs; a second is refused at it.
+        // Three events, two invocations.
+        recorder
+            .record_command_policy_event(
+                command_policy_event("gh", "invocation_allowed"),
+                CommandPolicyOutcome::Pending,
+            )
+            .unwrap();
+        recorder
+            .record_command_policy_event(
+                command_policy_event("gh", "allowed"),
+                CommandPolicyOutcome::Allowed,
+            )
+            .unwrap();
+        recorder
+            .record_command_policy_event(
+                command_policy_event("gh", "invocation_denied"),
+                CommandPolicyOutcome::Denied,
+            )
+            .unwrap();
+
+        let summary = recorder.command_policy_summary().unwrap();
+        assert_eq!(summary.event_count, 3);
+        assert_eq!(summary.invocation_count, 2);
+        assert_eq!(summary.commands.len(), 1);
+        assert_eq!(summary.commands[0].command, "gh");
+        assert_eq!(summary.commands[0].allowed, 1);
+        assert_eq!(summary.commands[0].denied, 1);
+        assert_eq!(summary.commands[0].other, 0);
+    }
+
+    #[test]
+    fn mediation_active_is_summarized_without_any_invocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        recorder
+            .record_session_started("2026-04-21T00:00:00Z".to_string(), vec!["pwd".to_string()])
+            .unwrap();
+        recorder
+            .record_sandbox_runtime_event(SandboxRuntimeAuditEvent {
+                timestamp: "2026-04-21T00:00:00Z".to_string(),
+                platform: "linux".to_string(),
+                landlock_abi: Some("v5".to_string()),
+                landlock_execute_enforced: Some(true),
+                tool_sandbox_active: true,
+            })
+            .unwrap();
+
+        let summary = recorder.command_policy_summary().unwrap();
+        assert!(summary.mediation_active);
+        assert_eq!(summary.event_count, 0);
+        assert!(summary.commands.is_empty());
+    }
+
+    #[test]
+    fn a_session_without_mediation_has_no_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        recorder
+            .record_session_started("2026-04-21T00:00:00Z".to_string(), vec!["pwd".to_string()])
+            .unwrap();
+        recorder
+            .record_sandbox_runtime_event(SandboxRuntimeAuditEvent {
+                timestamp: "2026-04-21T00:00:00Z".to_string(),
+                platform: "linux".to_string(),
+                landlock_abi: Some("v5".to_string()),
+                landlock_execute_enforced: Some(true),
+                tool_sandbox_active: false,
+            })
+            .unwrap();
+
+        assert!(recorder.command_policy_summary().is_none());
+    }
+
+    /// A failed append refuses one command but leaves the session running to
+    /// finalize, and `session.json` presents its rollup as a digest-covered
+    /// claim about the log. Counting an event the log never received would
+    /// make that claim unverifiable against a refold of the log.
+    #[test]
+    fn an_append_failure_is_left_out_of_the_rollup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = AuditRecorder::new(dir.path().to_path_buf()).unwrap();
+        // A read-only handle to the same log fails every write without
+        // disturbing the rest of the recorder's state.
+        recorder.file = File::open(dir.path().join(AUDIT_EVENTS_FILENAME)).unwrap();
+
+        assert!(
+            recorder
+                .record_sandbox_runtime_event(SandboxRuntimeAuditEvent {
+                    timestamp: "2026-04-21T00:00:00Z".to_string(),
+                    platform: "linux".to_string(),
+                    landlock_abi: Some("v5".to_string()),
+                    landlock_execute_enforced: Some(true),
+                    tool_sandbox_active: true,
+                })
+                .is_err()
+        );
+        assert!(
+            recorder
+                .record_command_policy_event(
+                    command_policy_event("gh", "allowed"),
+                    CommandPolicyOutcome::Allowed,
+                )
+                .is_err()
+        );
+
+        assert!(recorder.command_policy_summary().is_none());
+    }
+
+    #[test]
+    fn summary_bounds_distinct_commands() {
+        let mut builder = CommandPolicySummaryBuilder::new();
+        let overflow = COMMAND_POLICY_SUMMARY_MAX_COMMANDS.saturating_add(10);
+        for index in 0..overflow {
+            builder.observe(
+                &command_policy_event(&format!("cmd-{index:04}"), "denied"),
+                CommandPolicyOutcome::Denied,
+            );
+        }
+        let summary = builder.finish().unwrap();
+
+        assert_eq!(summary.commands.len(), COMMAND_POLICY_SUMMARY_MAX_COMMANDS);
+        assert_eq!(summary.event_count, overflow as u64);
+        // Totals stay honest even for commands dropped from the rollup.
+        assert_eq!(summary.invocation_count, overflow as u64);
+        assert!(summary.truncated);
+    }
+
+    #[test]
+    fn session_digest_covers_the_command_policy_summary() {
+        let baseline = sample_metadata("20260421-200000-11111");
+        let baseline_digest = compute_session_digest(&baseline).unwrap();
+
+        let mut with_summary = baseline.clone();
+        with_summary.command_policy_summary = Some(CommandPolicySummary {
+            mediation_active: true,
+            event_count: 2,
+            invocation_count: 1,
+            commands: vec![CommandPolicyCommandSummary {
+                command: "gh".to_string(),
+                allowed: 0,
+                denied: 1,
+                other: 0,
+            }],
+            truncated: false,
+        });
+        let with_summary_digest = compute_session_digest(&with_summary).unwrap();
+        assert_ne!(baseline_digest, with_summary_digest);
+
+        let mut tampered = with_summary.clone();
+        if let Some(summary) = tampered.command_policy_summary.as_mut() {
+            summary.commands[0].denied = 0;
+            summary.commands[0].allowed = 1;
+        }
+        assert_ne!(
+            compute_session_digest(&tampered).unwrap(),
+            with_summary_digest
+        );
+    }
+
     fn sample_metadata(id: &str) -> SessionMetadata {
         SessionMetadata {
             session_id: id.to_string(),
@@ -1690,6 +2450,7 @@ mod tests {
             audit_event_count: 2,
             audit_integrity: None,
             audit_attestation: None,
+            command_policy_summary: None,
         }
     }
 
@@ -1764,6 +2525,8 @@ mod tests {
                 denial_category: None,
                 endpoint_policy_action: None,
                 endpoint_policy_rule: None,
+                endpoint_operation: None,
+                endpoint_protocol: None,
                 approval_backend: None,
                 credential_capture_action: None,
                 credential_capture_name: None,
@@ -1795,6 +2558,7 @@ mod tests {
                 merkle_root: ContentHash::from_bytes([3; 32]),
             }),
             audit_attestation: None,
+            command_policy_summary: None,
         };
         let base_digest = compute_session_digest(&base).unwrap();
 
@@ -1912,6 +2676,28 @@ mod tests {
         assert_eq!(
             compute_session_digest(&meta).unwrap().to_string(),
             "3a1ed53d426d6ea2544cec6cf6b95ccdc31fda4570d86931239ee0f7d7d39012"
+        );
+
+        // A summary is skipped when absent, so the vector above pins only the
+        // encoding every session written before the field existed still hashes
+        // under. Without this second vector a port could omit the field
+        // entirely and match on every pre-existing session.
+        let mut mediated = sample_metadata("20260421-200000-11111");
+        mediated.command_policy_summary = Some(CommandPolicySummary {
+            mediation_active: true,
+            event_count: 3,
+            invocation_count: 2,
+            commands: vec![CommandPolicyCommandSummary {
+                command: "gh".to_string(),
+                allowed: 1,
+                denied: 1,
+                other: 0,
+            }],
+            truncated: false,
+        });
+        assert_eq!(
+            compute_session_digest(&mediated).unwrap().to_string(),
+            "20ed86fc30467af40a12f1b9d70b77f1bf3b11f24bcf7cf1fed094fe84f01b37"
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -2069,6 +2855,8 @@ mod tests {
                     denial_category: None,
                     endpoint_policy_action: None,
                     endpoint_policy_rule: None,
+                    endpoint_operation: None,
+                    endpoint_protocol: None,
                     approval_backend: None,
                     credential_capture_action: None,
                     credential_capture_name: None,

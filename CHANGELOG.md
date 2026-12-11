@@ -1,5 +1,967 @@
 # Changelog
 
+## [0.83.0] - 2026-12-03
+
+### Bug Fixes
+
+- *(cli)* Keep a profile's CLAUDE_CONFIG_DIR for Claude Code profiles (#2393) ([#2393](https://github.com/nolabs-ai/nono/pull/2393))
+
+- *(proxy)* Raise single header line limit to 32 KiB (#2390) ([#2390](https://github.com/nolabs-ai/nono/pull/2390))
+
+- *(proxy)* Allow ambiguous paths for catch-all endpoint rules (#2379) ([#2379](https://github.com/nolabs-ai/nono/pull/2379))
+
+- *(profile)* Resolve advisory platform inheritance (#2378) ([#2378](https://github.com/nolabs-ai/nono/pull/2378))
+
+- Preserve explicit empty bodies during TLS interception (#2376) ([#2376](https://github.com/nolabs-ai/nono/pull/2376))
+
+- *(proxy)* Send auth.extra_params on client_credentials token requests (#2362) ([#2362](https://github.com/nolabs-ai/nono/pull/2362))
+
+- *(platform)* Preserve device identity across unenrollment (#2365) ([#2365](https://github.com/nolabs-ai/nono/pull/2365))
+
+- *(proxy)* Keep command-only route hosts out of the session allowlist (#2363) ([#2363](https://github.com/nolabs-ai/nono/pull/2363))
+
+- *(cli)* Improve platform enrollment and audit delivery (#2356) ([#2356](https://github.com/nolabs-ai/nono/pull/2356))
+
+- Update url and stabilize proxy keep-alive test (#2355) ([#2355](https://github.com/nolabs-ai/nono/pull/2355))
+
+- *(cli)* Allow mise to read ~/.local/state/mise (#2349) ([#2349](https://github.com/nolabs-ai/nono/pull/2349))
+
+- *(cli)* Preserve agent TUIs during remote approvals (#2344) ([#2344](https://github.com/nolabs-ai/nono/pull/2344))
+
+- Allow reading /etc/debian_version in system_read_linux_core (#2346) ([#2346](https://github.com/nolabs-ai/nono/pull/2346))
+
+- *(profile)* Resolve .jsonc siblings and paths (#2347) ([#2347](https://github.com/nolabs-ai/nono/pull/2347))
+
+- *(platform)* Retain hooks as inert bundle content (#2337) ([#2337](https://github.com/nolabs-ai/nono/pull/2337))
+
+- *(sandbox)* Support musl ioctl type for ns_get_parent (#2339) ([#2339](https://github.com/nolabs-ai/nono/pull/2339))
+
+- *(proxy)* Forward http streamable mcp (#2129) ([#2129](https://github.com/nolabs-ai/nono/pull/2129))
+
+- *(audit)* Include session profile references in platform uploads (#2332) ([#2332](https://github.com/nolabs-ai/nono/pull/2332))
+
+
+### Dependencies
+
+- *(deps)* Bump the routine-rust group across 1 directory with 10 updates (#2385) ([#2385](https://github.com/nolabs-ai/nono/pull/2385))
+
+- *(deps)* Bump cachix/install-nix-action from 31.11.5 to 32.1.0 (#2382) ([#2382](https://github.com/nolabs-ai/nono/pull/2382))
+
+- *(deps)* Bump jsonschema from 0.61.2 to 0.63.2 (#2384) ([#2384](https://github.com/nolabs-ai/nono/pull/2384))
+
+- *(deps)* Bump the sigstore group with 2 updates (#2380) ([#2380](https://github.com/nolabs-ai/nono/pull/2380))
+
+- *(deps)* Bump the routine-actions group with 2 updates (#2381) ([#2381](https://github.com/nolabs-ai/nono/pull/2381))
+
+- *(deps)* Bump typify from 0.8.0 to 0.10.1 (#2358) ([#2358](https://github.com/nolabs-ai/nono/pull/2358))
+
+- *(deps)* Bump the routine-rust group with 8 updates (#2357) ([#2357](https://github.com/nolabs-ai/nono/pull/2357))
+
+- *(deps)* Bump jsonschema from 0.60.2 to 0.61.2 (#2322) ([#2322](https://github.com/nolabs-ai/nono/pull/2322))
+
+- *(deps)* Bump the sigstore group with 2 updates (#2319) ([#2319](https://github.com/nolabs-ai/nono/pull/2319))
+
+- *(deps)* Bump the routine-actions group with 2 updates (#2320) ([#2320](https://github.com/nolabs-ai/nono/pull/2320))
+
+- *(deps)* Bump the routine-rust group with 9 updates (#2321) ([#2321](https://github.com/nolabs-ai/nono/pull/2321))
+
+
+### Documentation
+
+- *(neps)* Add NEP-0011 for macOS Endpoint Security gate (#2312) ([#2312](https://github.com/nolabs-ai/nono/pull/2312))
+
+
+### Features
+
+- *(oauth)* Forward listed non-token paths on capture hosts (#2395) ([#2395](https://github.com/nolabs-ai/nono/pull/2395))
+
+- *(cli)* Make the remote approval view configurable (#2392) ([#2392](https://github.com/nolabs-ai/nono/pull/2392))
+
+- *(cli)* Resolve file-open approvals concurrently on Linux (#2388) ([#2388](https://github.com/nolabs-ai/nono/pull/2388))
+
+- *(oauth)* Support command-backed token stores (#2372) ([#2372](https://github.com/nolabs-ai/nono/pull/2372))
+
+- *(platform)* Let a local profile extend the assigned profile in advisory mode (#2373) ([#2373](https://github.com/nolabs-ai/nono/pull/2373))
+
+- *(cli)* Add operations docs and kubernetes manifests
+
+- *(network-policy)* Add TypeSafe API endpoint (#2360) ([#2360](https://github.com/nolabs-ai/nono/pull/2360))
+
+- *(sandbox)* Run proxied commands in the session network namespace (#2353) ([#2353](https://github.com/nolabs-ai/nono/pull/2353))
+
+- *(platform)* Enforce signed policy at session startup (#2341) ([#2341](https://github.com/nolabs-ai/nono/pull/2341))
+
+- *(platform)* Verify self-contained signed file bundles (#2336) ([#2336](https://github.com/nolabs-ai/nono/pull/2336))
+
+- *(cli)* Announce pending non-interactive approval queries (#2331) ([#2331](https://github.com/nolabs-ai/nono/pull/2331))
+
+- *(linux)* Implement mount namespace isolation and host IPC masking (#2329) ([#2329](https://github.com/nolabs-ai/nono/pull/2329))
+
+- *(platform)* Apply signed advisory policy at session startup (#2327) ([#2327](https://github.com/nolabs-ai/nono/pull/2327))
+
+- *(cli)* Add opt-in session authentication for internal sockets (#2291) ([#2291](https://github.com/nolabs-ai/nono/pull/2291))
+
+
+### Miscellaneous
+
+- Clean up Cargo build warnings (#2377) ([#2377](https://github.com/nolabs-ai/nono/pull/2377))
+
+- *(nix)* Update prebuilt hashes for v0.82.0 (#2316) ([#2316](https://github.com/nolabs-ai/nono/pull/2316))
+
+
+### Refactoring
+
+- *(proxy)* Store endpoint rule paths normalized via EndpointPath (#2300) ([#2300](https://github.com/nolabs-ai/nono/pull/2300))
+
+
+### Testing
+
+- Fix flaky tests in socket auth, capture and fd churn (#2328) ([#2328](https://github.com/nolabs-ai/nono/pull/2328))
+
+## [0.82.0] - 2026-11-13
+
+### Bug Fixes
+
+- *(cli)* Allow mise to read ~/.tool-versions (#2307) ([#2307](https://github.com/nolabs-ai/nono/pull/2307))
+
+- *(proxy)* Explain unavailable managed credentials to clients
+
+- *(proxy)* Omit credential failure bodies for HTTP/1.1 HEAD
+
+- *(proxy)* Distinguish credential capture failures in HTTP responses
+
+- *(proxy)* Normalize trailing slash in endpoint rule paths
+
+- *(deps)* Upgrade aws-config and remove crypto-bigint audit exception
+
+- Apply rustfmt to ENDPOINT_ROUTE_PREFIX use sites
+
+- *(proxy)* Skip synthetic _EP_ env vars for endpoint-filtered routes (#2286)
+
+- *(sandbox)* Scope macOS process-exec to the read set (#2282) ([#2282](https://github.com/nolabs-ai/nono/pull/2282))
+
+- *(docker)* Create home directory for nono user (#2278) ([#2278](https://github.com/nolabs-ai/nono/pull/2278))
+
+- *(proxy)* Enforce endpoint rules on plain-HTTP forward requests (#2184) ([#2184](https://github.com/nolabs-ai/nono/pull/2184))
+
+- *(proxy)* Strip hop headers when the colon is spaced (#2254) ([#2254](https://github.com/nolabs-ai/nono/pull/2254))
+
+- *(policy)* Keep exact-file directory bypasses literal (#2142) ([#2142](https://github.com/nolabs-ai/nono/pull/2142))
+
+- *(proxy)* Fail upstream connections that go silent (#2237) ([#2237](https://github.com/nolabs-ai/nono/pull/2237))
+
+- *(cli)* Support kitty release and repeat events in detach matcher (#2239) ([#2239](https://github.com/nolabs-ai/nono/pull/2239))
+
+- *(cli)* Pause the PTY relay for network approval prompts (#2234) ([#2234](https://github.com/nolabs-ai/nono/pull/2234))
+
+
+### Dependencies
+
+- *(deps)* Update quinn-proto to 0.11.19, quinn-udp to 0.5.16 and rustix to 1.1.6 for security fixes; replace yanked async-executor 1.14.0 with 1.14.1
+
+- *(deps)* Bump ureq from 3.5.0 to 3.5.1 in the routine-rust group (#2289) ([#2289](https://github.com/nolabs-ai/nono/pull/2289))
+
+- *(deps)* Bump the routine-actions group with 5 updates (#2288) ([#2288](https://github.com/nolabs-ai/nono/pull/2288))
+
+- *(deps)* Bump the routine-rust group with 6 updates (#2251) ([#2251](https://github.com/nolabs-ai/nono/pull/2251))
+
+
+### Documentation
+
+- *(proxy)* Describe credential capture error responses
+
+- *(proxy)* Document path normalization explicitly
+
+- *(undo)* Fix snapshot comments that describe a fast check and zeroed hash (#2264) ([#2264](https://github.com/nolabs-ai/nono/pull/2264))
+
+- *(schema)* Add command sandbox exec_paths and open_port fields (#2276) ([#2276](https://github.com/nolabs-ai/nono/pull/2276))
+
+- *(neps)* Add nep 0010 for session terminal capture (#2259) ([#2259](https://github.com/nolabs-ai/nono/pull/2259))
+
+- *(neps)* Update implementation status and pre-1.0 compatibility guidance (#2249) ([#2249](https://github.com/nolabs-ai/nono/pull/2249))
+
+- *(nep)* Propose nep-0009 for cli oauth login and device enrollment (#2245) ([#2245](https://github.com/nolabs-ai/nono/pull/2245))
+
+
+### Features
+
+- *(proxy)* Accept AWS GovCloud regions and s3 bucket-subdomain wildcards (#2302) ([#2302](https://github.com/nolabs-ai/nono/pull/2302))
+
+- *(cli)* Unify platform commands and automatic enrollment (#2297) ([#2297](https://github.com/nolabs-ai/nono/pull/2297))
+
+- *(proxy)* Approvals for allow_domain endpoints (#2266) ([#2266](https://github.com/nolabs-ai/nono/pull/2266))
+
+- *(cli)* Add session terminal recording (NEP-0010) (#2293) ([#2293](https://github.com/nolabs-ai/nono/pull/2293))
+
+- *(proxy)* Add phantom_format to custom credentials (#2281) ([#2281](https://github.com/nolabs-ai/nono/pull/2281))
+
+- *(proxy)* Match AWS operations in endpoint_policy on aws_auth routes (#2279) ([#2279](https://github.com/nolabs-ai/nono/pull/2279))
+
+- *(proxy)* Derive aws_auth signing region from request host for wildcard upstreams (#2280) ([#2280](https://github.com/nolabs-ai/nono/pull/2280))
+
+- *(proxy)* Select aws_auth signing profile by placeholder access key ID (#2277) ([#2277](https://github.com/nolabs-ai/nono/pull/2277))
+
+- *(proxy)* Network approval for plain-HTTP forward requests (#2265) ([#2265](https://github.com/nolabs-ai/nono/pull/2265))
+
+- *(cli)* Add nono login and logout commands (#2250) ([#2250](https://github.com/nolabs-ai/nono/pull/2250))
+
+- *(approval)* Unix-socket webhook transport and network approvals in `nono proxy` (#2240) ([#2240](https://github.com/nolabs-ai/nono/pull/2240))
+
+- *(cli)* Support approval elevation for AF_UNIX pathname sockets (#2238) ([#2238](https://github.com/nolabs-ai/nono/pull/2238))
+
+- *(cli)* Record proxy audit events live to audit log (#2235) ([#2235](https://github.com/nolabs-ai/nono/pull/2235))
+
+
+### Miscellaneous
+
+- *(nix)* Update prebuilt hashes for v0.81.0 (#2230) ([#2230](https://github.com/nolabs-ai/nono/pull/2230))
+
+
+### Refactoring
+
+- *(proxy)* Share ENDPOINT_ROUTE_PREFIX const for synthetic _ep_ routes (#2286)
+
+- *(cli)* Simplify remote session display and selector layout (#2260) ([#2260](https://github.com/nolabs-ai/nono/pull/2260))
+
+## [0.81.0] - 2026-10-29
+
+### Security Advisories
+
+- [GHSA-wh99-5qx8-cgh4](https://github.com/nolabs-ai/nono/security/advisories/GHSA-wh99-5qx8-cgh4)
+- [GHSA-p39g-3xw6-83jx](https://github.com/nolabs-ai/nono/security/advisories/GHSA-p39g-3xw6-83jx)
+- [GHSA-p398-cgqf-c48x](https://github.com/nolabs-ai/nono/security/advisories/GHSA-p398-cgqf-c48x)
+
+### Bug Fixes
+
+- *(proxy)* Redeem phantoms inside Basic credentials on token endpoints (#2225) ([#2225](https://github.com/nolabs-ai/nono/pull/2225))
+
+- *(why)* Add pathname Unix socket policy diagnostics (#2220) ([#2220](https://github.com/nolabs-ai/nono/pull/2220))
+
+- *(proxy)* Prevent UTF-8 nonce parsing panic (#2216) ([#2216](https://github.com/nolabs-ai/nono/pull/2216))
+
+- *(sandbox)* Deny io_uring during AF_UNIX mediation (#2215) ([#2215](https://github.com/nolabs-ai/nono/pull/2215))
+
+- *(oauth-capture)* Rewrite form-urlencoded OAuth token responses (#1836) ([#1836](https://github.com/nolabs-ai/nono/pull/1836))
+
+- *(proxy)* Answer 407 when an unauthenticated CONNECT arrives with an upstream proxy (#2133) ([#2133](https://github.com/nolabs-ai/nono/pull/2133))
+
+- *(proxy)* Honor connect ports in supervised mode (#2189) ([#2189](https://github.com/nolabs-ai/nono/pull/2189))
+
+- *(profiles)* Simplify package profile listing for fully qualified names (#2166) ([#2166](https://github.com/nolabs-ai/nono/pull/2166))
+
+- *(proxy)* Redact proxy audit paths, reasons, and upstream URLs (#2181) ([#2181](https://github.com/nolabs-ai/nono/pull/2181))
+
+- *(proxy)* Retain ownership of credential command children (#2073) ([#2073](https://github.com/nolabs-ai/nono/pull/2073))
+
+- *(cli)* Resolve wrapper exec targets after env assignments (#2165) ([#2165](https://github.com/nolabs-ai/nono/pull/2165))
+
+- *(cli)* Keep --log-file output under --silent (#2159) ([#2159](https://github.com/nolabs-ai/nono/pull/2159))
+
+- *(proxy)* Tolerate skew in certificates (#2126) ([#2126](https://github.com/nolabs-ai/nono/pull/2126))
+
+- *(proxy)* Resolve the Authorization phantom on token endpoint requests (#2136) ([#2136](https://github.com/nolabs-ai/nono/pull/2136))
+
+- *(policy)* Grant system_read_linux_core access to /var/lib/ca-certificates (#2149) ([#2149](https://github.com/nolabs-ai/nono/pull/2149))
+
+- *(policy)* Enable Nix runtime and cache/channel access (#2151) ([#2151](https://github.com/nolabs-ai/nono/pull/2151))
+
+- *(ci)* Update cargo audit failures (#2127) ([#2127](https://github.com/nolabs-ai/nono/pull/2127))
+
+- *(proxy)* Use HTTP/1.1 for AWS intercept routes (#2111) ([#2111](https://github.com/nolabs-ai/nono/pull/2111))
+
+
+### Build
+
+- Add NEP roadmap generation script and workflow (#2144) ([#2144](https://github.com/nolabs-ai/nono/pull/2144))
+
+
+### CI/CD
+
+- Stop notifying retired downstream repos (#2110) ([#2110](https://github.com/nolabs-ai/nono/pull/2110))
+
+
+### Dependencies
+
+- *(deps)* Bump vt100 from 0.16.2 to 0.18.1 (#2206) ([#2206](https://github.com/nolabs-ai/nono/pull/2206))
+
+- *(deps)* Bump jsonschema from 0.58.6 to 0.60.1 (#2205) ([#2205](https://github.com/nolabs-ai/nono/pull/2205))
+
+- *(deps)* Bump the sigstore group across 1 directory with 2 updates (#2202) ([#2202](https://github.com/nolabs-ai/nono/pull/2202))
+
+- *(deps)* Bump the routine-rust group across 1 directory with 9 updates (#2212) ([#2212](https://github.com/nolabs-ai/nono/pull/2212))
+
+- *(deps)* Bump the routine-actions group with 2 updates (#2203) ([#2203](https://github.com/nolabs-ai/nono/pull/2203))
+
+- *(deps)* Bump ctutils to 0.4.4 (#2192) ([#2192](https://github.com/nolabs-ai/nono/pull/2192))
+
+- *(deps)* Update Rust TLS dependencies (#2175) ([#2175](https://github.com/nolabs-ai/nono/pull/2175))
+
+- *(deps)* Bump the sigstore group across 1 directory with 2 updates (#2160) ([#2160](https://github.com/nolabs-ai/nono/pull/2160))
+
+- *(deps)* Bump cachix/install-nix-action (#2161) ([#2161](https://github.com/nolabs-ai/nono/pull/2161))
+
+- *(deps)* Bump the routine-rust group with 5 updates (#2162) ([#2162](https://github.com/nolabs-ai/nono/pull/2162))
+
+- *(deps)* Bump jsonschema from 0.56.0 to 0.58.6 (#2123) ([#2123](https://github.com/nolabs-ai/nono/pull/2123))
+
+- *(deps)* Bump dirs from 6.0.0 to 7.0.0 (#2124) ([#2124](https://github.com/nolabs-ai/nono/pull/2124))
+
+- *(deps)* Bump the routine-rust group with 6 updates (#2122) ([#2122](https://github.com/nolabs-ai/nono/pull/2122))
+
+- *(deps)* Group routine Dependabot updates (#2119) ([#2119](https://github.com/nolabs-ai/nono/pull/2119))
+
+- *(deps)* Bump hyper-util from 0.1.20 to 0.1.21 (#2115) ([#2115](https://github.com/nolabs-ai/nono/pull/2115))
+
+- *(deps)* Bump hyper from 1.11.1 to 1.12.0 (#2117) ([#2117](https://github.com/nolabs-ai/nono/pull/2117))
+
+- *(deps)* Bump tokio from 1.53.1 to 1.53.2 (#2116) ([#2116](https://github.com/nolabs-ai/nono/pull/2116))
+
+- *(deps)* Bump uuid from 1.26.1 to 1.28.0 (#2114) ([#2114](https://github.com/nolabs-ai/nono/pull/2114))
+
+- *(deps)* Bump ureq from 3.4.1 to 3.4.2 (#2113) ([#2113](https://github.com/nolabs-ai/nono/pull/2113))
+
+
+### Documentation
+
+- Document safe Codex app server isolation (#2227) ([#2227](https://github.com/nolabs-ai/nono/pull/2227))
+
+- *(neps)* Add nep-0008 session flight recorder proposal (#2223) ([#2223](https://github.com/nolabs-ai/nono/pull/2223))
+
+- *(claude)* Clarify packaged macOS keychain access (#2219) ([#2219](https://github.com/nolabs-ai/nono/pull/2219))
+
+- *(cli)* Document network.listen_port_range in profiles-groups (#2153) ([#2153](https://github.com/nolabs-ai/nono/pull/2153))
+
+- *(neps)* Add NEP 0007 for remote supervisor decisions over vsock (#2150) ([#2150](https://github.com/nolabs-ai/nono/pull/2150))
+
+- *(readme)* Rewrite introduction and feature breakdown (#2139) ([#2139](https://github.com/nolabs-ai/nono/pull/2139))
+
+- *(readme)* Remove references to archived TypeScript and Go bindings (#2138) ([#2138](https://github.com/nolabs-ai/nono/pull/2138))
+
+
+### Features
+
+- *(proxy)* Network approval backends (#1781) ([#1781](https://github.com/nolabs-ai/nono/pull/1781))
+
+- *(sandbox)* Detect Landlock ABI up to V9, keep enforcement at V6 (#2217) ([#2217](https://github.com/nolabs-ai/nono/pull/2217))
+
+- *(proxy)* Include denial_category in proxy deny log lines (#2173) ([#2173](https://github.com/nolabs-ai/nono/pull/2173))
+
+- *(policy)* Add `rtk_state` group (#2155) ([#2155](https://github.com/nolabs-ai/nono/pull/2155))
+
+- *(linux)* Opt-in namespace isolation (NEP-0004) (#2145) ([#2145](https://github.com/nolabs-ai/nono/pull/2145))
+
+- *(profiles)* Require fully qualified package profile names (#2118) ([#2118](https://github.com/nolabs-ai/nono/pull/2118))
+
+- *(cli)* Skip approval requests for ungrantable procfs paths (#2054) ([#2054](https://github.com/nolabs-ai/nono/pull/2054))
+
+
+### Miscellaneous
+
+- Clean up workspace dependencies and build configuration (#2210) ([#2210](https://github.com/nolabs-ai/nono/pull/2210))
+
+- *(nix)* Update prebuilt hashes for v0.80.0 (#2109) ([#2109](https://github.com/nolabs-ai/nono/pull/2109))
+
+
+### Performance
+
+- *(linux)* Read only the ELF regions the exec gate parses (#2195) ([#2195](https://github.com/nolabs-ai/nono/pull/2195))
+
+
+### Refactoring
+
+- *(headers)* Consolidate the HTTP token check (#2168) ([#2168](https://github.com/nolabs-ai/nono/pull/2168))
+
+## [0.80.0] - 2026-10-13
+
+### Dependencies
+
+- *(deps)* Bump quinn-proto to 0.11.18 (#2106) ([#2106](https://github.com/nolabs-ai/nono/pull/2106))
+
+
+### Features
+
+- *(command-policy)* Support SHA-256 executable pinning (#2105) ([#2105](https://github.com/nolabs-ai/nono/pull/2105))
+
+## [0.80.0] - 2026-10-12
+
+### Bug Fixes
+
+- *(proxy)* Add serverAuth EKU to minted TLS intercept leaf certificates (#2068) ([#2068](https://github.com/nolabs-ai/nono/pull/2068))
+
+- *(cli)* Keep Claude Code on its default Keychain service (#1950) (#2085) ([#2085](https://github.com/nolabs-ai/nono/pull/2085))
+
+- *(supervisor)* Separate network denial throttling from policy enforcement (#2047) ([#2047](https://github.com/nolabs-ai/nono/pull/2047))
+
+- *(macos)* Allow bypassed sockets under denied directories (#2041) ([#2041](https://github.com/nolabs-ai/nono/pull/2041))
+
+- *(linux)* Honour open ports in proxy fallback (#2042) ([#2042](https://github.com/nolabs-ai/nono/pull/2042))
+
+- *(cli)* Harden approval ids, orphan reaping and lexical why evaluation (#2033) ([#2033](https://github.com/nolabs-ai/nono/pull/2033))
+
+
+### Dependencies
+
+- *(deps)* Bump tokio-rustls from 0.26.5 to 0.26.6 (#2100) ([#2100](https://github.com/nolabs-ai/nono/pull/2100))
+
+- *(deps)* Bump ignore from 0.4.30 to 0.4.33 (#2097) ([#2097](https://github.com/nolabs-ai/nono/pull/2097))
+
+- *(deps)* Bump sha1 from 0.10.7 to 0.11.0 (#2098) ([#2098](https://github.com/nolabs-ai/nono/pull/2098))
+
+- *(deps)* Bump h2 from 0.4.19 to 0.4.20 (#2099) ([#2099](https://github.com/nolabs-ai/nono/pull/2099))
+
+- *(deps)* Bump zeroize from 1.9.0 to 1.9.1 (#2096) ([#2096](https://github.com/nolabs-ai/nono/pull/2096))
+
+- *(deps)* Bump actions/download-artifact from 8.0.1 to 8.0.2 (#2101) ([#2101](https://github.com/nolabs-ai/nono/pull/2101))
+
+- *(deps)* Bump actions/upload-artifact from 7.0.1 to 7.0.2 (#2102) ([#2102](https://github.com/nolabs-ai/nono/pull/2102))
+
+- *(deps)* Bump sigstore-sign from 0.11.0 to 0.14.0 (#2060) ([#2060](https://github.com/nolabs-ai/nono/pull/2060))
+
+- *(deps)* Bump jsonc-parser from 0.33.1 to 0.34.0 (#2059) ([#2059](https://github.com/nolabs-ai/nono/pull/2059))
+
+- *(deps)* Bump thiserror from 2.0.20 to 2.0.21 (#2058) ([#2058](https://github.com/nolabs-ai/nono/pull/2058))
+
+- *(deps)* Bump der from 0.8.1 to 0.8.2 (#2056) ([#2056](https://github.com/nolabs-ai/nono/pull/2056))
+
+- *(deps)* Bump clap_complete from 4.6.9 to 4.6.11 (#2057) ([#2057](https://github.com/nolabs-ai/nono/pull/2057))
+
+
+### Documentation
+
+- Clarify OpenCode versions and refresh Pi quickstart (#2103) ([#2103](https://github.com/nolabs-ai/nono/pull/2103))
+
+- *(neps)* Add NEP-0002 for invocation-scoped commands (#1971) ([#1971](https://github.com/nolabs-ai/nono/pull/1971))
+
+- *(neps)* Add nep-0005 for windows enforcement backend (#2032) ([#2032](https://github.com/nolabs-ai/nono/pull/2032))
+
+
+### Features
+
+- *(cli)* Add command-level keychain_access grant for macOS (#2093) ([#2093](https://github.com/nolabs-ai/nono/pull/2093))
+
+- *(tool-sandbox)* Per-command aws_auth + fix scoped-proxy CA env ordering (#2024) ([#2024](https://github.com/nolabs-ai/nono/pull/2024))
+
+
+### Miscellaneous
+
+- *(nix)* Update prebuilt hashes for v0.79.0 (#2028) ([#2028](https://github.com/nolabs-ai/nono/pull/2028))
+
+## [0.79.0] - 2026-09-30
+
+### Security Advisories
+
+- [GHSA-q7m6-rr8w-vjff](https://github.com/nolabs-ai/nono/security/advisories/GHSA-q7m6-rr8w-vjff)
+
+### Bug Fixes
+
+- *(macos)* Recursively block sockets under denied directories (#2026) ([#2026](https://github.com/nolabs-ai/nono/pull/2026))
+
+- File grants negate filesystem.deny - #1949 (#2019) ([#2019](https://github.com/nolabs-ai/nono/pull/2019))
+
+- *(keystore)* Refuse empty sanitized PATH for host-side brokers (#1895) ([#1895](https://github.com/nolabs-ai/nono/pull/1895))
+
+- *(policy)* Allow reading Linux MIME types (#2013) ([#2013](https://github.com/nolabs-ai/nono/pull/2013))
+
+- *(tool-sandbox)* Derive shim broker socket from executable path (#2002) ([#2002](https://github.com/nolabs-ai/nono/pull/2002))
+
+- *(cli)* Audit approval backend decisions prior to file operations (#2010) ([#2010](https://github.com/nolabs-ai/nono/pull/2010))
+
+- *(linux)* Preserve O_PATH in musl builds (#2005) ([#2005](https://github.com/nolabs-ai/nono/pull/2005))
+
+- *(policy)* Allow Linux font configuration reads (#1991) ([#1991](https://github.com/nolabs-ai/nono/pull/1991))
+
+- *(tool-sandbox)* Isolate network policy by effective command scope (#1981) ([#1981](https://github.com/nolabs-ai/nono/pull/1981))
+
+- *(proxy)* Decode chunked client-credentials token responses (#1976) ([#1976](https://github.com/nolabs-ai/nono/pull/1976))
+
+- *(aur)* Update upstream URLs to nolabs-ai (#1979) ([#1979](https://github.com/nolabs-ai/nono/pull/1979))
+
+- *(exec)* Keep session temp files alive against the OS reaper (#1942) ([#1942](https://github.com/nolabs-ai/nono/pull/1942))
+
+- *(policy)* Let man/apropos/whatis work on Linux (#1953) ([#1953](https://github.com/nolabs-ai/nono/pull/1953))
+
+- *(cli)* Keep protected-root attempts out of actionable denial guidance (#1941) ([#1941](https://github.com/nolabs-ai/nono/pull/1941))
+
+- *(cli)* Show resolved session hooks in profile output (#1935) ([#1935](https://github.com/nolabs-ai/nono/pull/1935))
+
+- *(cli)* Accept keyring:// URIs in custom credential_key (#1931) ([#1931](https://github.com/nolabs-ai/nono/pull/1931))
+
+
+### CI/CD
+
+- Acquire test_env::ENV_LOCK before calling host git (#1972) ([#1972](https://github.com/nolabs-ai/nono/pull/1972))
+
+- Provide workflow scope (#1937) ([#1937](https://github.com/nolabs-ai/nono/pull/1937))
+
+- Harden workflow permissions and add ShellCheck (#1934) ([#1934](https://github.com/nolabs-ai/nono/pull/1934))
+
+
+### Dependencies
+
+- *(deps)* Bump hyper-rustls from 0.27.9 to 0.27.10 (#2018) ([#2018](https://github.com/nolabs-ai/nono/pull/2018))
+
+- *(deps)* Bump clap from 4.6.6 to 4.6.7 (#2017) ([#2017](https://github.com/nolabs-ai/nono/pull/2017))
+
+- *(deps)* Bump rand from 0.10.2 to 0.10.3 (#2016) ([#2016](https://github.com/nolabs-ai/nono/pull/2016))
+
+- *(deps)* Bump dns-lookup from 2.1.1 to 4.0.1 (#2015) ([#2015](https://github.com/nolabs-ai/nono/pull/2015))
+
+- *(deps)* Bump futures-util from 0.3.32 to 0.3.34 (#2014) ([#2014](https://github.com/nolabs-ai/nono/pull/2014))
+
+- *(deps)* Bump uuid from 1.24.0 to 1.26.1 (#1968) ([#1968](https://github.com/nolabs-ai/nono/pull/1968))
+
+- *(deps)* Bump serde_json from 1.0.150 to 1.0.151 (#1964) ([#1964](https://github.com/nolabs-ai/nono/pull/1964))
+
+- *(deps)* Bump syn from 3.0.3 to 3.0.6 (#1967) ([#1967](https://github.com/nolabs-ai/nono/pull/1967))
+
+- *(deps)* Bump rcgen from 0.14.9 to 0.14.10 (#1963) ([#1963](https://github.com/nolabs-ai/nono/pull/1963))
+
+- *(deps)* Bump typify from 0.7.0 to 0.8.0 (#1965) ([#1965](https://github.com/nolabs-ai/nono/pull/1965))
+
+- *(deps)* Bump docker/setup-qemu-action from 4.3.0 to 4.4.0 (#1969) ([#1969](https://github.com/nolabs-ai/nono/pull/1969))
+
+- *(deps)* Bump docker/setup-buildx-action from 4.3.0 to 4.4.1 (#1966) ([#1966](https://github.com/nolabs-ai/nono/pull/1966))
+
+- *(deps)* Bump docker/build-push-action from 7.3.0 to 7.4.0 (#1962) ([#1962](https://github.com/nolabs-ai/nono/pull/1962))
+
+
+### Documentation
+
+- *(neps)* Add nep 0004 for linux namespace isolation (#2021) ([#2021](https://github.com/nolabs-ai/nono/pull/2021))
+
+- *(NEP)* MacOS keychain in nono-cli (#1982) ([#1982](https://github.com/nolabs-ai/nono/pull/1982))
+
+- Standardize sandbox policy taxonomy (#1993) ([#1993](https://github.com/nolabs-ai/nono/pull/1993))
+
+- *(cli)* Correct credential flag source documentation (#1998) ([#1998](https://github.com/nolabs-ai/nono/pull/1998))
+
+- *(sandbox)* Add docker tool sandbox prototype example  (#1955) ([#1955](https://github.com/nolabs-ai/nono/pull/1955))
+
+
+### Features
+
+- *(profile)* Add diagnostics.redaction.extra_env_vars (#1917) ([#1917](https://github.com/nolabs-ai/nono/pull/1917))
+
+- *(cli)* Launch and attach to remote agent sessions (#2022) ([#2022](https://github.com/nolabs-ai/nono/pull/2022))
+
+- *(cli)* Render proxy network denials in diagnostic footer (#1992) ([#1992](https://github.com/nolabs-ai/nono/pull/1992))
+
+- *(policy)* Add standalone Snap runtime group (#1990) ([#1990](https://github.com/nolabs-ai/nono/pull/1990))
+
+- *(cli)* Remove legacy Claude hook cleanup (#1973) ([#1973](https://github.com/nolabs-ai/nono/pull/1973))
+
+
+### Miscellaneous
+
+- *(nix)* Update prebuilt hashes for v0.78.0 (#1936) ([#1936](https://github.com/nolabs-ai/nono/pull/1936))
+
+## [0.78.0] - 2026-09-16
+
+### Security Advisories
+
+- [GHSA-6542-g6qc-gj95](https://github.com/nolabs-ai/nono/security/advisories/GHSA-6542-g6qc-gj95)
+- [GHSA-7cwr-ghvv-24jf](https://github.com/nolabs-ai/nono/security/advisories/GHSA-7cwr-ghvv-24jf)
+- [GHSA-222m-44fg-jx8g](https://github.com/nolabs-ai/nono/security/advisories/GHSA-222m-44fg-jx8g)
+- [GHSA-8r33-hr9m-69wh](https://github.com/nolabs-ai/nono/security/advisories/GHSA-8r33-hr9m-69wh)
+- [GHSA-wjv5-93q3-xm73](https://github.com/nolabs-ai/nono/security/advisories/GHSA-wjv5-93q3-xm73)
+
+### Bug Fixes
+
+- *(tool-sandbox)* Fall back to the interpreter's directory for RPATH-less ELF dependencies (#1650) ([#1650](https://github.com/nolabs-ai/nono/pull/1650))
+
+- *(proxy)* Preserve query string on jwt-bearer token_url (#1913) ([#1913](https://github.com/nolabs-ai/nono/pull/1913))
+
+- *(cli)* Pass through AF_UNIX traffic in proxy-only mode (#1902) ([#1902](https://github.com/nolabs-ai/nono/pull/1902))
+
+- *(why)* Tolerate volatile process-relative aliases in --self reload (#1873) ([#1873](https://github.com/nolabs-ai/nono/pull/1873))
+
+- *(cli)* Stop save-prompt failures from overriding the child exit code (#1804) ([#1804](https://github.com/nolabs-ai/nono/pull/1804))
+
+- *(cli)* Harden calculate_dir_size against silent errors and symlink cycles (#1862) ([#1862](https://github.com/nolabs-ai/nono/pull/1862))
+
+- *(cli)* Reject . and .. in pack namespace and name (#1896) ([#1896](https://github.com/nolabs-ai/nono/pull/1896))
+
+- *(proxy)* Fail closed when upstream DNS returns no addresses (#1894) ([#1894](https://github.com/nolabs-ai/nono/pull/1894))
+
+
+### Build
+
+- Update rustls and chacha20 (#1915) ([#1915](https://github.com/nolabs-ai/nono/pull/1915))
+
+
+### CI/CD
+
+- Add release runbook and preflight checks (#1914) ([#1914](https://github.com/nolabs-ai/nono/pull/1914))
+
+
+### Dependencies
+
+- *(deps)* Bump landlock from 0.4.5 to 0.4.7 (#1910) ([#1910](https://github.com/nolabs-ai/nono/pull/1910))
+
+- *(deps)* Bump ureq from 3.4.0 to 3.4.1 (#1905) ([#1905](https://github.com/nolabs-ai/nono/pull/1905))
+
+- *(deps)* Bump jsonschema from 0.48.0 to 0.56.0 (#1908) ([#1908](https://github.com/nolabs-ai/nono/pull/1908))
+
+- *(deps)* Bump aws-config from 1.10.1 to 1.12.0 (#1909) ([#1909](https://github.com/nolabs-ai/nono/pull/1909))
+
+- *(deps)* Bump aws-lc-rs from 1.18.0 to 1.18.1 (#1907) ([#1907](https://github.com/nolabs-ai/nono/pull/1907))
+
+- *(deps)* Bump DeterminateSystems/magic-nix-cache-action (#1906) ([#1906](https://github.com/nolabs-ai/nono/pull/1906))
+
+- *(deps)* Bump DeterminateSystems/nix-installer-action from 22 to 23 (#1904) ([#1904](https://github.com/nolabs-ai/nono/pull/1904))
+
+
+### Features
+
+- *(nix)* Add #prebuilt output for release tarball installs (#1823) ([#1823](https://github.com/nolabs-ai/nono/pull/1823))
+
+- *(cleanup)* Remove remaining deprecated surfaces (#1871) ([#1871](https://github.com/nolabs-ai/nono/pull/1871))
+
+- *(cli)* Backend-signed approval webhooks with submit-and-poll (#1879) ([#1879](https://github.com/nolabs-ai/nono/pull/1879))
+
+- *(macos)* Allow opting out of implicit DNS grants (#1876) ([#1876](https://github.com/nolabs-ai/nono/pull/1876))
+
+
+### Miscellaneous
+
+- Refresh maintainer guidance and remove stale references (#1922) ([#1922](https://github.com/nolabs-ai/nono/pull/1922))
+
+
+### Testing
+
+- Isolate integration suite XDG state (#1911) ([#1911](https://github.com/nolabs-ai/nono/pull/1911))
+
+## [0.77.0] - 2026-09-11
+
+### Bug Fixes
+
+- *(cli)* Keep legacy ~/.claude.json in sync with CLAUDE_CONFIG_DIR redirects (#1837) ([#1837](https://github.com/nolabs-ai/nono/pull/1837))
+
+- *(cli)* Guard consent prompts against type-ahead
+
+- *(cli)* Guard denied-path selector against type-ahead
+
+- *(lib)* Validate localhost port ranges for zero end and inverted ranges (#1860) ([#1860](https://github.com/nolabs-ai/nono/pull/1860))
+
+- *(cli)* Always re-invoke the credential source for ambient captures (#1849) ([#1849](https://github.com/nolabs-ai/nono/pull/1849))
+
+- *(cli)* Ignore unhandled keys in the denied-path review selector (#1852) ([#1852](https://github.com/nolabs-ai/nono/pull/1852))
+
+- *(cli)* Gate diagnostic remedies on observed evidence (#1816) ([#1816](https://github.com/nolabs-ai/nono/pull/1816))
+
+- *(proxy)* Make * stop at / in endpoint path patterns (#1828) ([#1828](https://github.com/nolabs-ai/nono/pull/1828))
+
+- *(cli)* Preserve file permissions on write_file wiring copy (#1807) ([#1807](https://github.com/nolabs-ai/nono/pull/1807))
+
+- *(cli)* Use CLAUDE_CONFIG_DIR instead of ~/.claude.json symlink redirects (#1820) ([#1820](https://github.com/nolabs-ai/nono/pull/1820))
+
+- *(policy)* Resolve nss module error (#1806) ([#1806](https://github.com/nolabs-ai/nono/pull/1806))
+
+- *(cgroup)* Skip control files when sweeping stale lineage sessions (#1802) ([#1802](https://github.com/nolabs-ai/nono/pull/1802))
+
+- *(cli)* Route tracing warnings to stderr, not stdout (#1801) ([#1801](https://github.com/nolabs-ai/nono/pull/1801))
+
+- *(proxy)* Read chunked HTTP request bodies on L7 forward path (#1687) ([#1687](https://github.com/nolabs-ai/nono/pull/1687))
+
+- *(proxy)* Load declarative credentials from profiles (#1789) ([#1789](https://github.com/nolabs-ai/nono/pull/1789))
+
+- *(sandbox)* Resolve multi-hop symlinks in fs grants (#1776) ([#1776](https://github.com/nolabs-ai/nono/pull/1776))
+
+- Allow fire-and-forget child processes (#1737) ([#1737](https://github.com/nolabs-ai/nono/pull/1737))
+
+- *(policy)* Remove blanket /Volumes read grant from system_read_macos (#1769) ([#1769](https://github.com/nolabs-ai/nono/pull/1769))
+
+- *(proxy)* Disable audit buffer for standalone \`nono proxy\` (#1766) ([#1766](https://github.com/nolabs-ai/nono/pull/1766))
+
+
+### CI/CD
+
+- Run full integration suite on PRs (#1872) ([#1872](https://github.com/nolabs-ai/nono/pull/1872))
+
+- *(spire)* Scope SPIRE workflow to code changes (#1800) ([#1800](https://github.com/nolabs-ai/nono/pull/1800))
+
+
+### Dependencies
+
+- *(deps)* Bump h2 from 0.4.16 to 0.4.19 (#1814) ([#1814](https://github.com/nolabs-ai/nono/pull/1814))
+
+- *(deps)* Bump serde from 1.0.228 to 1.0.229 (#1813) ([#1813](https://github.com/nolabs-ai/nono/pull/1813))
+
+- *(deps)* Bump clap from 4.6.4 to 4.6.6 (#1812) ([#1812](https://github.com/nolabs-ai/nono/pull/1812))
+
+- *(deps)* Bump regress from 0.11.1 to 0.12.0 (#1811) ([#1811](https://github.com/nolabs-ai/nono/pull/1811))
+
+- *(deps)* Bump tokio-rustls from 0.26.4 to 0.26.5 (#1809) ([#1809](https://github.com/nolabs-ai/nono/pull/1809))
+
+- *(deps)* Bump docker/setup-qemu-action from 4.2.0 to 4.3.0 (#1815) ([#1815](https://github.com/nolabs-ai/nono/pull/1815))
+
+- *(deps)* Bump softprops/action-gh-release from 3.0.2 to 3.0.3 (#1810) ([#1810](https://github.com/nolabs-ai/nono/pull/1810))
+
+
+### Documentation
+
+- *(cli)* Link built-in groups to their policy.json source (#1850) ([#1850](https://github.com/nolabs-ai/nono/pull/1850))
+
+- *(cli)* Update built-in profiles and groups list (#1840) ([#1840](https://github.com/nolabs-ai/nono/pull/1840))
+
+- *(neps)* Add NEP-0001, pre-1.0.0 tech debt and API-freeze cleanup (#1758) ([#1758](https://github.com/nolabs-ai/nono/pull/1758))
+
+
+### Features
+
+- *(cli)* Use CLONE_FILES bootstrap for network-notification sessions (#1825) ([#1825](https://github.com/nolabs-ai/nono/pull/1825))
+
+- *(profile)* Remove all legacy aliases and deprecation shims for v1.0.0 prep (#1826) ([#1826](https://github.com/nolabs-ai/nono/pull/1826))
+
+- *(audit)* Add --max-total-size to audit cleanup (#1819) ([#1819](https://github.com/nolabs-ai/nono/pull/1819))
+
+- Add Nix flake support (#1784) ([#1784](https://github.com/nolabs-ai/nono/pull/1784))
+
+- *(tool-sandbox)* Support Git fsmonitor socket via unix_socket_bind (#1780) ([#1780](https://github.com/nolabs-ai/nono/pull/1780))
+
+
+### Miscellaneous
+
+- Release v0.76.0 (#1832) ([#1832](https://github.com/nolabs-ai/nono/pull/1832))
+
+- *(github)* Remove triage label from issue templates (#1798) ([#1798](https://github.com/nolabs-ai/nono/pull/1798))
+
+## [0.76.0] - 2026-09-09
+
+### Bug Fixes
+
+- *(cli)* Gate diagnostic remedies on observed evidence (#1816) ([#1816](https://github.com/nolabs-ai/nono/pull/1816))
+
+- *(proxy)* Make * stop at / in endpoint path patterns (#1828) ([#1828](https://github.com/nolabs-ai/nono/pull/1828))
+
+- *(cli)* Preserve file permissions on write_file wiring copy (#1807) ([#1807](https://github.com/nolabs-ai/nono/pull/1807))
+
+- *(cli)* Use CLAUDE_CONFIG_DIR instead of ~/.claude.json symlink redirects (#1820) ([#1820](https://github.com/nolabs-ai/nono/pull/1820))
+
+- *(policy)* Resolve nss module error (#1806) ([#1806](https://github.com/nolabs-ai/nono/pull/1806))
+
+- *(cgroup)* Skip control files when sweeping stale lineage sessions (#1802) ([#1802](https://github.com/nolabs-ai/nono/pull/1802))
+
+- *(cli)* Route tracing warnings to stderr, not stdout (#1801) ([#1801](https://github.com/nolabs-ai/nono/pull/1801))
+
+- *(proxy)* Read chunked HTTP request bodies on L7 forward path (#1687) ([#1687](https://github.com/nolabs-ai/nono/pull/1687))
+
+- *(proxy)* Load declarative credentials from profiles (#1789) ([#1789](https://github.com/nolabs-ai/nono/pull/1789))
+
+- *(sandbox)* Resolve multi-hop symlinks in fs grants (#1776) ([#1776](https://github.com/nolabs-ai/nono/pull/1776))
+
+- Allow fire-and-forget child processes (#1737) ([#1737](https://github.com/nolabs-ai/nono/pull/1737))
+
+- *(policy)* Remove blanket /Volumes read grant from system_read_macos (#1769) ([#1769](https://github.com/nolabs-ai/nono/pull/1769))
+
+- *(proxy)* Disable audit buffer for standalone \`nono proxy\` (#1766) ([#1766](https://github.com/nolabs-ai/nono/pull/1766))
+
+
+### CI/CD
+
+- *(spire)* Scope SPIRE workflow to code changes (#1800) ([#1800](https://github.com/nolabs-ai/nono/pull/1800))
+
+
+### Dependencies
+
+- *(deps)* Bump h2 from 0.4.16 to 0.4.19 (#1814) ([#1814](https://github.com/nolabs-ai/nono/pull/1814))
+
+- *(deps)* Bump serde from 1.0.228 to 1.0.229 (#1813) ([#1813](https://github.com/nolabs-ai/nono/pull/1813))
+
+- *(deps)* Bump clap from 4.6.4 to 4.6.6 (#1812) ([#1812](https://github.com/nolabs-ai/nono/pull/1812))
+
+- *(deps)* Bump regress from 0.11.1 to 0.12.0 (#1811) ([#1811](https://github.com/nolabs-ai/nono/pull/1811))
+
+- *(deps)* Bump tokio-rustls from 0.26.4 to 0.26.5 (#1809) ([#1809](https://github.com/nolabs-ai/nono/pull/1809))
+
+- *(deps)* Bump docker/setup-qemu-action from 4.2.0 to 4.3.0 (#1815) ([#1815](https://github.com/nolabs-ai/nono/pull/1815))
+
+- *(deps)* Bump softprops/action-gh-release from 3.0.2 to 3.0.3 (#1810) ([#1810](https://github.com/nolabs-ai/nono/pull/1810))
+
+
+### Documentation
+
+- *(neps)* Add NEP-0001, pre-1.0.0 tech debt and API-freeze cleanup (#1758) ([#1758](https://github.com/nolabs-ai/nono/pull/1758))
+
+
+### Features
+
+- *(audit)* Add --max-total-size to audit cleanup (#1819) ([#1819](https://github.com/nolabs-ai/nono/pull/1819))
+
+- Add Nix flake support (#1784) ([#1784](https://github.com/nolabs-ai/nono/pull/1784))
+
+- *(tool-sandbox)* Support Git fsmonitor socket via unix_socket_bind (#1780) ([#1780](https://github.com/nolabs-ai/nono/pull/1780))
+
+
+### Miscellaneous
+
+- *(github)* Remove triage label from issue templates (#1798) ([#1798](https://github.com/nolabs-ai/nono/pull/1798))
+
+## [0.75.0] - 2026-09-01
+
+### Bug Fixes
+
+- *(sandbox)* Use capturing group in ** deny-glob Seatbelt regex (#1764) ([#1764](https://github.com/nolabs-ai/nono/pull/1764))
+
+- *(sandbox)* Expand env vars anywhere in local-socket path, not just as prefix (#1762) ([#1762](https://github.com/nolabs-ai/nono/pull/1762))
+
+- *(why)* Evaluate network.deny_domain in nono why host queries (#1751) ([#1751](https://github.com/nolabs-ai/nono/pull/1751))
+
+- *(cli)* Hint at CAP_SYS_PTRACE on pidfd_getfd EPERM, fix doubled error prefix (#1750) ([#1750](https://github.com/nolabs-ai/nono/pull/1750))
+
+- *(hooks)* Expand $WORKDIR/$HOME/etc. in session hook script paths (#1749) ([#1749](https://github.com/nolabs-ai/nono/pull/1749))
+
+- *(cli)* Honor inline custom credential routes in --config manifests (#1705) ([#1705](https://github.com/nolabs-ai/nono/pull/1705))
+
+- *(credentials)* Configurable phantom format for prefix-sniffing clients (#1489) ([#1489](https://github.com/nolabs-ai/nono/pull/1489))
+
+- *(policy)* Make unmatched deny-glob warning platform-accurate (#1738) ([#1738](https://github.com/nolabs-ai/nono/pull/1738))
+
+- *(proxy)* Add redeem_phantoms for by-value phantom redemption (#1469) ([#1469](https://github.com/nolabs-ai/nono/pull/1469))
+
+- *(cli)* Warn when a draft profile cannot resolve its extends chain (#1702) ([#1702](https://github.com/nolabs-ai/nono/pull/1702))
+
+- *(cli)* Make profile promote work for existing profiles (#1703) ([#1703](https://github.com/nolabs-ai/nono/pull/1703))
+
+- *(sandbox)* Grant Refer on command_policies outer exec gate (#1722) ([#1722](https://github.com/nolabs-ai/nono/pull/1722))
+
+- *(proxy)* Skip network audit buffer when --no-audit is set (#1682) ([#1682](https://github.com/nolabs-ai/nono/pull/1682))
+
+- *(proxy)* Decode Basic auth for basic_auth phantom validation (#1683) ([#1683](https://github.com/nolabs-ai/nono/pull/1683))
+
+- *(proxy)* Honor host:port deny entries under wildcard allow (#1709) ([#1709](https://github.com/nolabs-ai/nono/pull/1709))
+
+- Broken quote formatting in README (#1707) ([#1707](https://github.com/nolabs-ai/nono/pull/1707))
+
+
+### Dependencies
+
+- *(deps)* Bump globset from 0.4.19 to 0.4.20 (#1753) ([#1753](https://github.com/nolabs-ai/nono/pull/1753))
+
+- *(deps)* Bump hyper from 1.11.0 to 1.11.1 (#1755) ([#1755](https://github.com/nolabs-ai/nono/pull/1755))
+
+- *(deps)* Bump which from 8.0.5 to 8.0.6 (#1756) ([#1756](https://github.com/nolabs-ai/nono/pull/1756))
+
+- *(deps)* Bump rcgen from 0.14.8 to 0.14.9 (#1752) ([#1752](https://github.com/nolabs-ai/nono/pull/1752))
+
+- *(deps)* Bump ureq from 3.3.0 to 3.4.0 (#1754) ([#1754](https://github.com/nolabs-ai/nono/pull/1754))
+
+- *(deps)* Bump aws-lc-rs from 1.17.3 to 1.18.0 (#1726) ([#1726](https://github.com/nolabs-ai/nono/pull/1726))
+
+- *(deps)* Bump tokio-tungstenite from 0.28.0 to 0.30.0 (#1728) ([#1728](https://github.com/nolabs-ai/nono/pull/1728))
+
+- *(deps)* Bump base64 from 0.23.0 to 0.23.1 (#1727) ([#1727](https://github.com/nolabs-ai/nono/pull/1727))
+
+- *(deps)* Bump thiserror from 2.0.18 to 2.0.20 (#1725) ([#1725](https://github.com/nolabs-ai/nono/pull/1725))
+
+- *(deps)* Bump similar from 3.1.1 to 3.2.0 (#1729) ([#1729](https://github.com/nolabs-ai/nono/pull/1729))
+
+- *(deps)* Bump docker/setup-buildx-action from 4.2.0 to 4.3.0 (#1730) ([#1730](https://github.com/nolabs-ai/nono/pull/1730))
+
+
+### Documentation
+
+- Add NEP process for design proposals (#1743) ([#1743](https://github.com/nolabs-ai/nono/pull/1743))
+
+- Update SECURITY.md to clarify security model (#1747) ([#1747](https://github.com/nolabs-ai/nono/pull/1747))
+
+- *(security)* Security model clarification  (#1734) ([#1734](https://github.com/nolabs-ai/nono/pull/1734))
+
+
+### Features
+
+- *(profile,proxy)* Glob patterns for env var and hostname allow/deny lists (#1692) ([#1692](https://github.com/nolabs-ai/nono/pull/1692))
+
+- *(broker-path)* Sanitize PATH for host-side credential and URL brokers (#1733) ([#1733](https://github.com/nolabs-ai/nono/pull/1733))
+
+- *(examples)* Add initial set of tool sandbox examples (#1696) ([#1696](https://github.com/nolabs-ai/nono/pull/1696))
+
+- *(cli)* Show resolved command_policies in profile show (#1685) ([#1685](https://github.com/nolabs-ai/nono/pull/1685))
+
+- *(cli)* Support --extends on nono proxy (#1686) ([#1686](https://github.com/nolabs-ai/nono/pull/1686))
+
+## [0.74.0] - 2026-08-19
+
+### Bug Fixes
+
+- *(fs)* Validate unix socket nodes and normalize landlock (#1654) ([#1654](https://github.com/nolabs-ai/nono/pull/1654))
+
+- *(net_filter)* Normalize hostnames before deny/allow-list matching (#1676) ([#1676](https://github.com/nolabs-ai/nono/pull/1676))
+
+- *(cli)* Stop leaking orphaned proxy CA Keychain items (#1674) ([#1674](https://github.com/nolabs-ai/nono/pull/1674))
+
+- *(proxy)* Check hostname allowlist before DNS resolution (#1675) ([#1675](https://github.com/nolabs-ai/nono/pull/1675))
+
+- *(proxy)* Bound per-line reads of the WebSocket upgrade response (#1617) ([#1617](https://github.com/nolabs-ai/nono/pull/1617))
+
+- *(proxy)* Honour require_auth on the plain-HTTP forward path (#1673) ([#1673](https://github.com/nolabs-ai/nono/pull/1673))
+
+- *(proxy)* Honor profiles network.tls_intercept in `nono proxy` (#1672) ([#1672](https://github.com/nolabs-ai/nono/pull/1672))
+
+- *(cli)* Preserve terminal output during capability approval (#1527) ([#1527](https://github.com/nolabs-ai/nono/pull/1527))
+
+- *(supervisor)* Enforce peer-UID check in SupervisorSocket::bind() (#1639) ([#1639](https://github.com/nolabs-ai/nono/pull/1639))
+
+- *(cli)* Union separate read and write grants for `nono why --op readwrite` (#1638) ([#1638](https://github.com/nolabs-ai/nono/pull/1638))
+
+- *(sandbox)* Allow hex-suffixed atomic-write temp files on macOS (#1637) ([#1637](https://github.com/nolabs-ai/nono/pull/1637))
+
+- *(sandbox)* Enforce proxy-only destination check on Landlock V4+ kernels (#1631) ([#1631](https://github.com/nolabs-ai/nono/pull/1631))
+
+- *(audit)* Propogate errors after unparseable ledger (#1596) ([#1596](https://github.com/nolabs-ai/nono/pull/1596))
+
+
+### Dependencies
+
+- *(deps)* Bump h2 to 0.4.16 (#1670) ([#1670](https://github.com/nolabs-ai/nono/pull/1670))
+
+- *(deps)* Bump webpki-roots from 1.0.8 to 1.0.9 (#1660) ([#1660](https://github.com/nolabs-ai/nono/pull/1660))
+
+- *(deps)* Bump libc from 0.2.186 to 0.2.189 (#1662) ([#1662](https://github.com/nolabs-ai/nono/pull/1662))
+
+- *(deps)* Bump http-body-util from 0.1.4 to 0.1.5 (#1661) ([#1661](https://github.com/nolabs-ai/nono/pull/1661))
+
+- *(deps)* Bump clap_complete from 4.6.7 to 4.6.9 (#1659) ([#1659](https://github.com/nolabs-ai/nono/pull/1659))
+
+- *(deps)* Bump jsonc-parser from 0.32.4 to 0.33.1 (#1658) ([#1658](https://github.com/nolabs-ai/nono/pull/1658))
+
+- *(deps)* Bump regex from 1.13.0 to 1.13.1 (#1615) ([#1615](https://github.com/nolabs-ai/nono/pull/1615))
+
+- *(deps)* Bump time from 0.3.53 to 0.3.55 (#1614) ([#1614](https://github.com/nolabs-ai/nono/pull/1614))
+
+- *(deps)* Bump rustls from 0.23.42 to 0.23.43 (#1612) ([#1612](https://github.com/nolabs-ai/nono/pull/1612))
+
+- *(deps)* Bump http from 1.4.2 to 1.5.0 (#1611) ([#1611](https://github.com/nolabs-ai/nono/pull/1611))
+
+- *(deps)* Bump base64 from 0.22.1 to 0.23.0 (#1609) ([#1609](https://github.com/nolabs-ai/nono/pull/1609))
+
+- *(deps)* Bump actions/attest from 4.2.1 to 4.2.2 (#1613) ([#1613](https://github.com/nolabs-ai/nono/pull/1613))
+
+
+### Documentation
+
+- Correct outdated/inaccurate sections across 4 doc pages (#1668) ([#1668](https://github.com/nolabs-ai/nono/pull/1668))
+
+
+### Features
+
+- *(profile)* Configurable approval backend for supervised-mode prompts (#1677) ([#1677](https://github.com/nolabs-ai/nono/pull/1677))
+
+- *(audit)* Surface subtool audit (#1641) ([#1641](https://github.com/nolabs-ai/nono/pull/1641))
+
+- *(remote)* Add remote session connect and ps (#1656) ([#1656](https://github.com/nolabs-ai/nono/pull/1656))
+
+- *(policy)* Allow unlink for atomic write temp files (#1657) ([#1657](https://github.com/nolabs-ai/nono/pull/1657))
+
+- *(tool-sandbox)* Caller-declared env pass-through via export_env (#1440) ([#1440](https://github.com/nolabs-ai/nono/pull/1440))
+
+
+### Refactoring
+
+- *(seccomp)* Ensure all filters include arch guard (#1636) ([#1636](https://github.com/nolabs-ai/nono/pull/1636))
+
+- *(test)* Share integration harness (#1597) ([#1597](https://github.com/nolabs-ai/nono/pull/1597))
+
 ## [0.73.0] - 2026-08-10
 
 ### Bug Fixes

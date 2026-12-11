@@ -38,7 +38,7 @@ pub(crate) struct RollbackExitContext<'a> {
     pub(crate) audit_tracked_paths: Vec<PathBuf>,
     pub(crate) audit_recorder: Option<&'a Mutex<AuditRecorder>>,
     pub(crate) supervisor_network_audit_events:
-        Option<&'a Mutex<Vec<nono::undo::NetworkAuditEvent>>>,
+        Option<&'a Mutex<Vec<nono_proxy::audit::BufferedAuditEvent>>>,
     pub(crate) audit_integrity_enabled: bool,
     pub(crate) proxy_handle: Option<&'a nono_proxy::server::ProxyHandle>,
     pub(crate) executable_identity: Option<&'a ExecutableIdentity>,
@@ -273,6 +273,7 @@ pub(crate) fn create_audit_state(
     }
 
     let (session_id, session_dir) = ensure_audit_session_dir(session_id)?;
+    audit_client::capture_enrollment(&session_dir)?;
 
     Ok(Some(AuditState {
         session_id,
@@ -523,34 +524,51 @@ pub(crate) fn finalize_supervised_exit(ctx: RollbackExitContext<'_>) -> Result<F
         rollback_prompt_disabled,
     } = ctx;
 
-    let mut network_events = proxy_handle.map_or_else(
+    // Proxy and supervisor network events are recorded live as they happen;
+    // only those whose live write was missed (emitted before the proxy sink
+    // was attached, or rejected) are recorded here. Both sets still go into
+    // the session metadata. Detaching waits for in-flight proxy deliveries,
+    // so the drain below sees every delivered event.
+    if let Some(proxy_handle) = proxy_handle {
+        proxy_handle.detach_audit_sink();
+    }
+    let mut buffered_events = proxy_handle.map_or_else(
         Vec::new,
-        nono_proxy::server::ProxyHandle::drain_audit_events,
+        nono_proxy::server::ProxyHandle::drain_buffered_audit_events,
     );
     if let Some(events_mutex) = supervisor_network_audit_events {
         let mut supervisor_events = events_mutex.lock().map_err(|_| {
             nono::NonoError::Snapshot("Network audit event lock poisoned".to_string())
         })?;
-        network_events.extend(supervisor_events.drain(..));
+        buffered_events.extend(supervisor_events.drain(..));
     }
-    let (audit_event_count, audit_integrity) = if let Some(recorder_mutex) = audit_recorder {
-        let mut recorder = recorder_mutex
-            .lock()
-            .map_err(|_| nono::NonoError::Snapshot("Audit recorder lock poisoned".to_string()))?;
-        for event in &network_events {
-            recorder.record_network_event(event.clone())?;
+    let mut unrecorded_network_events = Vec::new();
+    let mut network_events = Vec::with_capacity(buffered_events.len());
+    for buffered in buffered_events {
+        if !buffered.live_recorded {
+            unrecorded_network_events.push(buffered.event.clone());
         }
-        recorder.record_session_ended(ended.to_string(), exit_code)?;
-        let event_count = recorder.event_count();
-        let integrity = if audit_integrity_enabled {
-            recorder.finalize()
+        network_events.push(buffered.event);
+    }
+    let (audit_event_count, audit_integrity, command_policy_summary) =
+        if let Some(recorder_mutex) = audit_recorder {
+            let mut recorder = recorder_mutex.lock().map_err(|_| {
+                nono::NonoError::Snapshot("Audit recorder lock poisoned".to_string())
+            })?;
+            for event in unrecorded_network_events {
+                recorder.record_network_event(event)?;
+            }
+            recorder.record_session_ended(ended.to_string(), exit_code)?;
+            let event_count = recorder.event_count();
+            let integrity = if audit_integrity_enabled {
+                recorder.finalize()
+            } else {
+                None
+            };
+            (event_count, integrity, recorder.command_policy_summary())
         } else {
-            None
+            (0, None, None)
         };
-        (event_count, integrity)
-    } else {
-        (0, None)
-    };
 
     let scrubbed_command = nono::scrub_argv_with_policy(command, redaction_policy);
     let mut audit_saved = false;
@@ -582,6 +600,7 @@ pub(crate) fn finalize_supervised_exit(ctx: RollbackExitContext<'_>) -> Result<F
             audit_event_count,
             audit_integrity: audit_integrity.clone(),
             audit_attestation: None,
+            command_policy_summary: command_policy_summary.clone(),
         };
         if let Some(signer) = audit_signer {
             meta.audit_attestation = Some(write_audit_attestation(
@@ -634,6 +653,7 @@ pub(crate) fn finalize_supervised_exit(ctx: RollbackExitContext<'_>) -> Result<F
             audit_event_count,
             audit_integrity,
             audit_attestation: None,
+            command_policy_summary: command_policy_summary.clone(),
         };
         if let Some(signer) = audit_signer {
             meta.audit_attestation = Some(write_audit_attestation(
@@ -939,6 +959,7 @@ mod tests {
                 merkle_root: nono::undo::ContentHash::from_bytes([0x22; 32]),
             }),
             audit_attestation: None,
+            command_policy_summary: None,
         };
 
         let summary = write_audit_attestation(
@@ -999,6 +1020,7 @@ mod tests {
             audit_event_count: 2,
             audit_integrity: None,
             audit_attestation: None,
+            command_policy_summary: None,
         };
         assert!(record_session_in_ledger(&metadata));
 

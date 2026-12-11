@@ -18,9 +18,12 @@
 use nix::libc;
 use nix::pty::{OpenptyResult, Winsize, openpty};
 use nix::sys::signal::{self, SigHandler, Signal};
+use nix::sys::termios::{LocalFlags, SpecialCharacterIndices, Termios, tcgetattr};
+use nix::unistd::{Pid, tcgetpgrp};
 use nono::{NonoError, Result};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -191,31 +194,150 @@ impl AttachedClient {
     }
 }
 
+struct PtySignalChars {
+    interrupt: Option<u8>,
+    quit: Option<u8>,
+}
+
+impl PtySignalChars {
+    fn from_termios(termios: &Termios) -> Option<Self> {
+        if !termios.local_flags.contains(LocalFlags::ISIG) {
+            return None;
+        }
+        Some(Self {
+            interrupt: enabled_control_char(termios, SpecialCharacterIndices::VINTR),
+            quit: enabled_control_char(termios, SpecialCharacterIndices::VQUIT),
+        })
+    }
+}
+
+fn enabled_control_char(termios: &Termios, index: SpecialCharacterIndices) -> Option<u8> {
+    let byte = termios.control_chars[index as usize];
+    (byte != libc::_POSIX_VDISABLE).then_some(byte)
+}
+
+/// Collects terminal notifications the screen model sees (NEP-0010 §2.1).
+#[derive(Default)]
+struct NotificationCallbacks {
+    pending: Vec<crate::terminal_capture::events::NotificationKind>,
+}
+
+impl vt100::Callbacks for NotificationCallbacks {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.pending
+            .push(crate::terminal_capture::events::NotificationKind::Bell);
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        use crate::terminal_capture::events::NotificationKind;
+        match params {
+            // OSC 9;4 is a progress report, not a notification.
+            [b"9", second, ..] if *second != b"4" => self.pending.push(NotificationKind::Osc9),
+            [b"9"] => self.pending.push(NotificationKind::Osc9),
+            [b"777", b"notify", ..] => self.pending.push(NotificationKind::Osc777),
+            _ => {}
+        }
+    }
+}
+
 struct ScreenState {
-    parser: vt100::Parser,
+    modes: crate::terminal_modes::TerminalModes,
+    parser: vt100::Parser<NotificationCallbacks>,
+}
+
+/// Executable of a process group's leader, or `None` when it cannot be
+/// resolved. Never guessed (NEP-0010 §2.2).
+fn foreground_executable(pgid: i32) -> Option<String> {
+    if pgid <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pgid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: `buf` is a valid writable buffer of the length passed, and
+        // `proc_pidpath` writes at most that many bytes.
+        let len =
+            unsafe { libc::proc_pidpath(pgid, buf.as_mut_ptr().cast::<libc::c_void>(), 4096) };
+        if len <= 0 {
+            return None;
+        }
+        buf.truncate(usize::try_from(len).ok()?);
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn nonzero_screen_dimension(value: usize) -> NonZeroU16 {
+    let bounded = value.clamp(1, u16::MAX as usize) as u16;
+    NonZeroU16::new(bounded).unwrap_or(NonZeroU16::MIN)
+}
+
+fn approval_frame(text: &str, (rows, cols): (u16, u16)) -> Vec<u8> {
+    let mut frame = b"\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?2004l\x1b[0m\x1b[r\x1b[?6l\x1b[2J\x1b[H\x1b[?25l".to_vec();
+    // Clip styled rows through the existing VT parser, including wide Unicode,
+    // so long paths cannot wrap over the status or scroll the heading away.
+    let mut lines: Vec<_> = text.lines().collect();
+    if lines.len() > usize::from(rows) {
+        lines.retain(|line| !line.trim().is_empty());
+        if lines.len() > usize::from(rows) && rows > 1 {
+            let footer = lines.last().copied();
+            lines.truncate(usize::from(rows) - 1);
+            lines.extend(footer);
+        }
+    }
+    for (index, line) in lines.into_iter().take(usize::from(rows)).enumerate() {
+        let width = line.chars().count().saturating_mul(2).saturating_add(1);
+        let mut row = ScreenState::new(1, width);
+        row.apply_bytes(line.as_bytes());
+        frame.extend_from_slice(format!("\x1b[{};1H", index + 1).as_bytes());
+        if let Some(line) = row.parser.screen().rows_formatted(0, cols).next() {
+            frame.extend_from_slice(line.as_bytes());
+        }
+    }
+    frame
 }
 
 impl ScreenState {
     fn new(rows: usize, cols: usize) -> Self {
-        let rows = rows.max(1).min(u16::MAX as usize) as u16;
-        let cols = cols.max(1).min(u16::MAX as usize) as u16;
         Self {
-            parser: vt100::Parser::new(rows, cols, VT_SCROLLBACK_ROWS),
+            modes: crate::terminal_modes::TerminalModes::new(nonzero_screen_dimension(rows).get()),
+            parser: vt100::Parser::new_with_callbacks(
+                nonzero_screen_dimension(rows),
+                nonzero_screen_dimension(cols),
+                VT_SCROLLBACK_ROWS,
+                NotificationCallbacks::default(),
+            ),
         }
     }
 
     fn resize(&mut self, rows: usize, cols: usize) {
-        let rows = rows.max(1).min(u16::MAX as usize) as u16;
-        let cols = cols.max(1).min(u16::MAX as usize) as u16;
-        self.parser.screen_mut().set_size(rows, cols);
+        self.modes.resize(nonzero_screen_dimension(rows).get());
+        self.parser.screen_mut().set_size(
+            nonzero_screen_dimension(rows),
+            nonzero_screen_dimension(cols),
+        );
     }
 
     fn apply_bytes(&mut self, bytes: &[u8]) {
+        self.modes.observe(bytes);
         self.parser.process(bytes);
     }
 
     fn render(&self) -> Vec<u8> {
-        self.parser.screen().state_formatted()
+        self.parser.screen().state_formatted().into_bytes()
+    }
+
+    fn take_notifications(&mut self) -> Vec<crate::terminal_capture::events::NotificationKind> {
+        std::mem::take(&mut self.parser.callbacks_mut().pending)
     }
 
     fn render_plaintext(&self) -> String {
@@ -223,7 +345,8 @@ impl ScreenState {
     }
 
     fn size(&self) -> (u16, u16) {
-        self.parser.screen().size()
+        let (rows, cols) = self.parser.screen().size();
+        (rows.get(), cols.get())
     }
 
     fn cursor_position(&self) -> (u16, u16) {
@@ -255,6 +378,8 @@ pub struct PtyProxy {
     scrollback: VecDeque<u8>,
     /// Last visible screen state for attach restoration.
     screen: ScreenState,
+    approval_view: crate::approval_status::ApprovalView,
+    show_approval_view: bool,
     /// Configured in-band detach byte sequence.
     detach_sequence: Vec<u8>,
     /// Number of bytes currently matched against `detach_sequence`.
@@ -265,6 +390,20 @@ pub struct PtyProxy {
     detach_requested: bool,
     /// Ctrl-Z suspension requested from a terminal client.
     suspension_requested: bool,
+    /// The pty's foreground process group as of an interrupt byte its line
+    /// discipline will act on..
+    interrupt_requested: Option<Pid>,
+    /// A quit byte, recorded and forwarded on exactly the same terms as
+    /// `interrupt_requested`.
+    quit_requested: Option<Pid>,
+    /// Session terminal capture (NEP-0010), when recording is on.
+    capture: Option<crate::terminal_capture::TerminalCapture>,
+    /// Label for input from the current client: `local` or `attach:<n>`.
+    client_label: String,
+    /// Number of socket clients accepted, for `attach:<n>` labels.
+    attach_count: u64,
+    /// Set once a required recording failure has asked to stop the session.
+    capture_stop_requested: bool,
 }
 
 /// Open a PTY pair, inheriting the current terminal's window size.
@@ -331,7 +470,7 @@ pub unsafe fn setup_child_pty(slave_fd: RawFd) {
 }
 
 /// Get the current terminal window size, if available.
-fn get_terminal_winsize() -> Option<Winsize> {
+pub(crate) fn get_terminal_winsize() -> Option<Winsize> {
     let mut ws: Winsize = unsafe { std::mem::zeroed() };
     // SAFETY: ioctl with TIOCGWINSZ reads window size into ws
     let ret = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
@@ -349,6 +488,7 @@ impl PtyProxy {
         session_id: &str,
         attach_initial_client: bool,
         detach_sequence: Option<&[u8]>,
+        show_approval_view: bool,
     ) -> Result<Self> {
         let attach_path = crate::session::session_socket_path(session_id)?;
         remove_stale_attach_socket(&attach_path)?;
@@ -387,6 +527,8 @@ impl PtyProxy {
             saved_termios,
             scrollback: VecDeque::with_capacity(SCROLLBACK_LIMIT_BYTES.min(64 * 1024)),
             screen: ScreenState::new(winsize.ws_row as usize, winsize.ws_col as usize),
+            approval_view: crate::approval_status::ApprovalView::default(),
+            show_approval_view,
             detach_sequence: detach_sequence
                 .filter(|sequence| !sequence.is_empty())
                 .map_or_else(|| DEFAULT_DETACH_SEQUENCE.to_vec(), ToOwned::to_owned),
@@ -394,6 +536,12 @@ impl PtyProxy {
             pending_detach_escape: Vec::new(),
             detach_requested: false,
             suspension_requested: false,
+            interrupt_requested: None,
+            quit_requested: None,
+            capture: None,
+            client_label: "local".to_string(),
+            attach_count: 0,
+            capture_stop_requested: false,
         })
     }
 
@@ -401,6 +549,8 @@ impl PtyProxy {
     ///
     /// Restores terminal settings and drops the client connection.
     pub fn detach(&mut self) -> bool {
+        self.hide_approval_view();
+        self.approval_view = crate::approval_status::ApprovalView::default();
         let mut detached_terminal = false;
         let mut detached_client_kind = None;
         if let Some(client) = self.client.take() {
@@ -409,6 +559,11 @@ impl PtyProxy {
             } else {
                 "socket"
             });
+            if let Some(capture) = self.capture.as_mut() {
+                capture.lifecycle(crate::terminal_capture::events::Lifecycle::ClientDetached {
+                    client: self.client_label.clone(),
+                });
+            }
             if client.is_terminal() {
                 detached_terminal = true;
                 self.restore_terminal();
@@ -436,6 +591,7 @@ impl PtyProxy {
     /// This leaves the attach screen, restores cooked terminal mode, and
     /// drops the terminal client so later teardown does not redraw or clear it.
     pub fn release_terminal_for_prompt(&mut self) -> bool {
+        self.hide_approval_view();
         let had_terminal_client = self
             .client
             .as_ref()
@@ -474,6 +630,11 @@ impl PtyProxy {
     }
 
     /// Whether the child process is currently using the alternate screen buffer.
+    /// True while a terminal or socket client is attached.
+    pub(crate) fn has_client(&self) -> bool {
+        self.client.is_some()
+    }
+
     pub fn in_alt_screen(&self) -> bool {
         self.screen.alternate_screen_active()
     }
@@ -484,7 +645,8 @@ impl PtyProxy {
     /// without the clear, the cursor lands at a stale position in the normal
     /// buffer and the shell prompt mixes with leftover lines, drift that
     /// accumulates across repeated Ctrl-Z/fg cycles.
-    pub(crate) fn leave_screen_for_suspension(&self) {
+    pub(crate) fn leave_screen_for_suspension(&mut self) {
+        self.hide_approval_view();
         if self.screen.alternate_screen_active() {
             let _ = write_all_fd(libc::STDOUT_FILENO, terminal_restore_escape(true));
             drain_terminal_output(libc::STDOUT_FILENO);
@@ -654,6 +816,13 @@ impl PtyProxy {
                 let socket = unsafe { OwnedFd::from_raw_fd(socket_fd) };
                 self.client = Some(AttachedClient::socket(socket));
                 self.resize_notifier = Some(supervisor_resize);
+                self.attach_count = self.attach_count.saturating_add(1);
+                self.client_label = format!("attach:{}", self.attach_count);
+                if let Some(capture) = self.capture.as_mut() {
+                    capture.lifecycle(crate::terminal_capture::events::Lifecycle::ClientAttached {
+                        client: self.client_label.clone(),
+                    });
+                }
                 self.persist_attachment_state(crate::session::SessionAttachment::Attached);
                 info!(
                     "PTY proxy attached socket client for session {}",
@@ -719,7 +888,8 @@ impl PtyProxy {
 
         self.record_output(&buf[..n]);
 
-        if let Some((write_fd, is_terminal)) = client
+        if self.approval_view.frame.is_none()
+            && let Some((write_fd, is_terminal)) = client
             && let Err(err) = write_all_fd(write_fd, &buf[..n])
         {
             if is_terminal {
@@ -737,6 +907,37 @@ impl PtyProxy {
         }
 
         MasterProxyOutcome::Data
+    }
+
+    /// Relay one immediately ready child-output chunk before a parent prompt.
+    ///
+    /// A zero-timeout readiness check keeps approval prompts responsive. Reading
+    /// only one chunk prevents a continuously writing child from delaying them.
+    fn relay_ready_master_output_once(&mut self) {
+        let mut pfd = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+
+        // SAFETY: `pfd` points to one initialized pollfd that borrows the PTY
+        // master fd for this synchronous, zero-timeout readiness check.
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ret <= 0 {
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    debug!("PTY proxy: prompt relay poll failed: {}", err);
+                }
+            }
+            return;
+        }
+
+        if pfd.revents & libc::POLLNVAL == 0
+            && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
+            let _ = self.proxy_master_to_client_once();
+        }
     }
 
     /// Drain child output still queued on the PTY master after the child exits.
@@ -834,7 +1035,26 @@ impl PtyProxy {
             }
         };
 
+        if self.approval_view.frame.is_some() {
+            if buf[..n] == [0x1b] {
+                self.approval_view.dismiss();
+                self.hide_approval_view();
+            } else {
+                // Keep detach and signal controls available; other keystrokes
+                // belong to this view and must never answer an agent prompt.
+                let controls: Vec<u8> = self
+                    .filter_client_input(&buf[..n])
+                    .into_iter()
+                    .filter(|byte| matches!(*byte, 3 | 28))
+                    .collect();
+                if !controls.is_empty() {
+                    let _ = write_all_fd(self.master.as_raw_fd(), &controls);
+                }
+            }
+            return true;
+        }
         let forwarded = self.filter_client_input(&buf[..n]);
+        self.capture_input(&forwarded);
         if !forwarded.is_empty()
             && let Err(err) = write_all_fd(self.master.as_raw_fd(), &forwarded)
         {
@@ -857,21 +1077,133 @@ impl PtyProxy {
         std::mem::take(&mut self.suspension_requested)
     }
 
+    /// The process group to relay a seen interrupt to, once.
+    pub fn take_interrupt_request(&mut self) -> Option<Pid> {
+        std::mem::take(&mut self.interrupt_requested)
+    }
+
+    pub fn take_quit_request(&mut self) -> Option<Pid> {
+        std::mem::take(&mut self.quit_requested)
+    }
+
     /// Temporarily restore the local terminal so the parent can prompt.
+    ///
+    /// Child output must be relayed before the parent writes its prompt; otherwise
+    /// the two terminal writers can appear in the wrong order. The parent output
+    /// area is then normalized explicitly because restoring termios does not move
+    /// the cursor or clear a partial line.
     ///
     /// Returns true when a terminal-backed client was paused and must later
     /// be resumed with [`Self::resume_terminal_after_prompt`].
     pub fn pause_terminal_for_prompt(&mut self) -> bool {
-        if self
+        self.hide_approval_view();
+        if !self
             .client
             .as_ref()
             .is_some_and(AttachedClient::is_terminal)
         {
-            leave_attach_screen(self.screen.alternate_screen_active());
-            self.restore_terminal();
-            true
-        } else {
-            false
+            return false;
+        }
+
+        self.relay_ready_master_output_once();
+
+        // A failed terminal write may detach the client while draining output.
+        // Do not claim that the terminal was paused in that case.
+        if !self
+            .client
+            .as_ref()
+            .is_some_and(AttachedClient::is_terminal)
+        {
+            return false;
+        }
+
+        let in_alt_screen = self.screen.alternate_screen_active();
+        leave_attach_screen(in_alt_screen);
+        self.restore_terminal();
+        if !in_alt_screen {
+            let (_row, col) = self.screen.cursor_position();
+            if col > 0 {
+                let _ = write_all_fd(libc::STDOUT_FILENO, b"\n");
+            }
+        }
+        prepare_parent_output_area();
+        true
+    }
+
+    /// Run a supervisor-owned prompt with the relay paused.
+    ///
+    /// While a terminal client is attached, the real terminal is in raw mode
+    /// and its keystrokes are relayed to the child, so a prompt would render
+    /// garbled and compete with the child for the user's answer. Restore
+    /// cooked mode for the duration of `prompt`, then re-enter relay mode.
+    /// Runs `prompt` unchanged when no terminal-backed client is attached.
+    pub fn run_with_terminal_paused<T>(&mut self, prompt: impl FnOnce() -> T) -> T {
+        let paused = self.pause_terminal_for_prompt();
+        let result = prompt();
+        if paused {
+            self.resume_terminal_after_prompt();
+        }
+        result
+    }
+
+    /// Own the display while remote approval is pending, without stopping PTY
+    /// reads or adding presentation bytes to the agent's captured output.
+    pub(crate) fn service_approval_view(&mut self) {
+        self.update_approval_view(&crate::approval_status::snapshot(), Instant::now());
+    }
+
+    fn update_approval_view(
+        &mut self,
+        pending: &std::collections::BTreeMap<uuid::Uuid, crate::approval_status::PendingApproval>,
+        now: Instant,
+    ) {
+        if !self.show_approval_view || self.client.is_none() {
+            return;
+        }
+        let Some(frame) = self.approval_view.render(pending, now) else {
+            self.hide_approval_view();
+            return;
+        };
+        if let Some(size) = current_winsize(self.master.as_raw_fd()) {
+            let _ = self.apply_winsize(&size);
+        }
+        let size = self.screen.size();
+        if self.approval_view.frame.as_ref() == Some(&frame) && self.approval_view.size == size {
+            return;
+        }
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let fd = client.write_fd();
+        if self.approval_view.frame.is_none() {
+            // Cancel any incomplete agent escape, then save keyboard reporting
+            // and give this view ordinary Esc/Ctrl keys.
+            let _ = write_all_fd(fd, b"\x18\x1b[>0u");
+            if !self.screen.alternate_screen_active() {
+                let _ = write_all_fd(fd, ENTER_ALT_SCREEN.as_bytes());
+            }
+        }
+        let _ = write_all_fd(fd, &approval_frame(&frame, size));
+        self.approval_view.frame = Some(frame);
+        self.approval_view.size = size;
+    }
+
+    fn hide_approval_view(&mut self) {
+        if self.approval_view.frame.take().is_none() {
+            return;
+        }
+        if let Some(client) = self.client.as_ref() {
+            let fd = client.write_fd();
+            let _ = write_all_fd(fd, b"\x18\x1b[<u\x1b[0m\x1b[?25h");
+            if !self.screen.alternate_screen_active() {
+                let _ = write_all_fd(fd, EXIT_ALT_SCREEN.as_bytes());
+            }
+            let _ = write_all_fd(fd, b"\x1b[r\x1b[?6l\x1b[?7h\x1b[2J\x1b[H");
+            let _ = write_all_fd(fd, &self.scrollback_snapshot());
+            let _ = write_all_fd(
+                fd,
+                &self.screen.modes.restore(self.screen.cursor_position()),
+            );
         }
     }
 
@@ -966,7 +1298,87 @@ impl PtyProxy {
         }
         self.screen
             .resize(target_rows as usize, target_cols as usize);
+        if let Some(capture) = self.capture.as_mut() {
+            capture.resize(target_cols, target_rows);
+        }
         true
+    }
+
+    /// Install session terminal capture. Records the initial client.
+    pub(crate) fn set_capture(&mut self, mut capture: crate::terminal_capture::TerminalCapture) {
+        if self.client.is_some() {
+            capture.lifecycle(crate::terminal_capture::events::Lifecycle::ClientAttached {
+                client: self.client_label.clone(),
+            });
+        }
+        self.capture = Some(capture);
+        self.sample_foreground();
+    }
+
+    /// Record a supervisor lifecycle event, when capture is on.
+    pub(crate) fn capture_lifecycle(&mut self, event: crate::terminal_capture::events::Lifecycle) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.lifecycle(event);
+        }
+    }
+
+    /// Periodic capture housekeeping from the supervisor loop.
+    ///
+    /// Returns the reason the first time a required recording destination
+    /// fails, so the caller can stop the session.
+    pub(crate) fn service_capture(&mut self) -> Option<String> {
+        let capture = self.capture.as_mut()?;
+        if capture.wants_foreground_sample() {
+            self.sample_foreground();
+        }
+        let reason = self.capture.as_mut()?.tick()?;
+        if self.capture_stop_requested {
+            return None;
+        }
+        self.capture_stop_requested = true;
+        Some(reason)
+    }
+
+    /// Finish capture: record the exit and close the last chunk.
+    pub(crate) fn finish_capture(
+        &mut self,
+        status: String,
+    ) -> Option<crate::terminal_capture::CaptureSummary> {
+        self.capture.take().map(|capture| capture.finish(status))
+    }
+
+    fn capture_input(&mut self, bytes: &[u8]) {
+        if self.capture.is_none() || bytes.is_empty() {
+            return;
+        }
+        // Read the slave's mode before recording the batch, so password-mode
+        // input (ICANON on, ECHO off) is never captured (NEP-0010 §3.2).
+        // If the mode cannot be read, assume password mode: fail closed.
+        let mode = nix::sys::termios::tcgetattr(&self.master).ok().map(|t| {
+            (
+                t.local_flags
+                    .contains(nix::sys::termios::LocalFlags::ICANON),
+                t.local_flags.contains(nix::sys::termios::LocalFlags::ECHO),
+            )
+        });
+        let label = self.client_label.clone();
+        if let Some(capture) = self.capture.as_mut() {
+            let (icanon, echo) = mode.unwrap_or((true, false));
+            capture.observe_mode(icanon, echo);
+            capture.input(&label, bytes);
+        }
+        self.sample_foreground();
+    }
+
+    fn sample_foreground(&mut self) {
+        let Some(capture) = self.capture.as_mut() else {
+            return;
+        };
+        let Ok(pgid) = nix::unistd::tcgetpgrp(&self.master) else {
+            return;
+        };
+        let raw = pgid.as_raw();
+        capture.foreground(raw, foreground_executable(raw));
     }
 
     fn persist_attachment_state(&self, attachment: crate::session::SessionAttachment) {
@@ -984,7 +1396,28 @@ impl PtyProxy {
         }
 
         let first_output = self.scrollback.is_empty();
+        if let Some(size) = current_winsize(self.master.as_raw_fd()) {
+            let _ = self.apply_winsize(&size);
+        }
+        if self.capture.is_some() {
+            // Local SIGWINCH resizes the master directly from a signal
+            // handler; pick the new size up here so it precedes the output
+            // drawn at that size.
+            let size = current_winsize(self.master.as_raw_fd());
+            if let Some(capture) = self.capture.as_mut() {
+                if let Some(size) = size {
+                    capture.resize(size.ws_col, size.ws_row);
+                }
+                capture.output(crate::terminal_capture::events::OutputStream::Pty, bytes);
+            }
+        }
         self.screen.apply_bytes(bytes);
+        let notifications = self.screen.take_notifications();
+        if let Some(capture) = self.capture.as_mut() {
+            for kind in notifications {
+                capture.notification(kind);
+            }
+        }
 
         if bytes.len() >= SCROLLBACK_LIMIT_BYTES {
             self.scrollback.clear();
@@ -1168,7 +1601,28 @@ impl PtyProxy {
 
             forwarded.push(byte);
         }
+        // Recorded and then forwarded.
+        if let Some(chars) = self.pty_signal_chars() {
+            let interrupt = chars
+                .interrupt
+                .is_some_and(|byte| forwarded.contains(&byte));
+            let quit = chars.quit.is_some_and(|byte| forwarded.contains(&byte));
+            if interrupt || quit {
+                let pgid = tcgetpgrp(&self.master).ok();
+                if interrupt {
+                    self.interrupt_requested = self.interrupt_requested.or(pgid);
+                }
+                if quit {
+                    self.quit_requested = self.quit_requested.or(pgid);
+                }
+            }
+        }
         forwarded
+    }
+
+    /// The interrupt and quit bytes the pty will act on.
+    fn pty_signal_chars(&self) -> Option<PtySignalChars> {
+        PtySignalChars::from_termios(&tcgetattr(&self.master).ok()?)
     }
 
     fn should_start_enhanced_detach_match(&self, byte: u8) -> bool {
@@ -1247,7 +1701,16 @@ impl PtyProxy {
                     );
                 }
             }
-            EnhancedKeyMatch::Invalid => self.flush_pending_detach_escape(forwarded),
+            EnhancedKeyMatch::Invalid => {
+                if self.detach_sequence[..self.pending_detach_match_len]
+                    .iter()
+                    .any(|&key| is_enhanced_key_echo(&self.pending_detach_escape, key))
+                {
+                    self.pending_detach_escape.clear();
+                } else {
+                    self.flush_pending_detach_escape(forwarded);
+                }
+            }
         }
 
         true
@@ -1296,25 +1759,14 @@ pub(crate) fn match_enhanced_key_sequence(bytes: &[u8], expected_key: u8) -> Enh
     };
 
     if last == b'u' {
-        if body.is_empty()
-            || !body
-                .iter()
-                .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+        let Some(report) = parse_csi_u_key_report(body) else {
+            return EnhancedKeyMatch::Invalid;
+        };
+        // Only a press advances a detach match. Repeat and release reports
+        // (kitty "report event types") are handled by is_enhanced_key_echo.
+        return if report.event_type == KITTY_EVENT_PRESS
+            && enhanced_key_matches(expected_key, report.codepoint, report.modifiers)
         {
-            return EnhancedKeyMatch::Invalid;
-        }
-        let mut fields = body.split(|b| matches!(b, b';' | b':'));
-        let Some(first_field) = fields.next() else {
-            return EnhancedKeyMatch::Invalid;
-        };
-        if first_field.is_empty() {
-            return EnhancedKeyMatch::Invalid;
-        }
-        let Some(codepoint) = parse_ascii_u32(first_field) else {
-            return EnhancedKeyMatch::Invalid;
-        };
-        let modifiers = fields.find_map(parse_ascii_u32).unwrap_or(1);
-        return if enhanced_key_matches(expected_key, codepoint, modifiers) {
             EnhancedKeyMatch::Matched
         } else {
             EnhancedKeyMatch::Invalid
@@ -1353,6 +1805,75 @@ pub(crate) fn match_enhanced_key_sequence(bytes: &[u8], expected_key: u8) -> Enh
     EnhancedKeyMatch::Invalid
 }
 
+/// Returns true when `bytes` is a complete kitty CSI-u repeat or release
+/// report for `key`.
+///
+/// Applications that enable kitty event reporting (e.g. pi pushes flags 7)
+/// make the terminal send `\x1b[93;5:3u` after the `\x1b[93;5u` press of
+/// Ctrl-]. Detach matchers use this to swallow those reports for keys already
+/// matched instead of letting them reset a partial detach sequence.
+pub(crate) fn is_enhanced_key_echo(bytes: &[u8], key: u8) -> bool {
+    let Some(body) = bytes
+        .strip_prefix(b"\x1b[")
+        .and_then(|rest| rest.strip_suffix(b"u"))
+    else {
+        return false;
+    };
+    parse_csi_u_key_report(body).is_some_and(|report| {
+        report.event_type != KITTY_EVENT_PRESS
+            && enhanced_key_matches(key, report.codepoint, report.modifiers)
+    })
+}
+
+const KITTY_EVENT_PRESS: u32 = 1;
+/// Caps Lock and Num Lock bits of a kitty modifier mask; they do not change
+/// which key was pressed.
+const KITTY_LOCK_MODIFIER_BITS: u32 = 64 | 128;
+
+struct CsiUKeyReport {
+    codepoint: u32,
+    modifiers: u32,
+    event_type: u32,
+}
+
+/// Parse the body of `CSI key[:shifted[:base]] [; modifiers[:event] [; text]] u`.
+fn parse_csi_u_key_report(body: &[u8]) -> Option<CsiUKeyReport> {
+    if body.is_empty()
+        || !body
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+    {
+        return None;
+    }
+    let mut fields = body.split(|b| *b == b';');
+    let codepoint = parse_ascii_u32(fields.next()?.split(|b| *b == b':').next()?)?;
+
+    let (modifiers, event_type) = match fields.next() {
+        None => (1, KITTY_EVENT_PRESS),
+        Some(field) => {
+            let mut parts = field.split(|b| *b == b':');
+            let modifiers = match parts.next() {
+                Some(m) if !m.is_empty() => parse_ascii_u32(m)?,
+                _ => 1,
+            };
+            let event_type = match parts.next() {
+                Some(e) if !e.is_empty() => parse_ascii_u32(e)?,
+                _ => KITTY_EVENT_PRESS,
+            };
+            (modifiers, event_type)
+        }
+    };
+    let modifiers = modifiers
+        .checked_sub(1)
+        .map(|bits| (bits & !KITTY_LOCK_MODIFIER_BITS).saturating_add(1))?;
+
+    Some(CsiUKeyReport {
+        codepoint,
+        modifiers,
+        event_type,
+    })
+}
+
 fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
 }
@@ -1389,14 +1910,39 @@ fn control_key_candidates(expected_key: u8) -> Option<[u32; 2]> {
     }
 }
 
-/// Reset terminal input-reporting modes after a terminal-native attach client.
+/// Restore the screen and input modes after a remote terminal attachment.
 ///
 /// A hosted application may enable kitty CSI-u keyboard reporting, mouse
 /// tracking, or bracketed paste. Termios restoration alone does not disable
 /// those terminal-emulator modes, so a returning shell would otherwise receive
 /// encoded input such as `\x1b[99;5u` for Ctrl-C.
-pub(crate) fn restore_terminal_modes_after_attach() {
-    let _ = write_all_fd(libc::STDOUT_FILENO, TERMINAL_RESTORE_NORMAL);
+pub(crate) fn restore_terminal_modes_after_attach(in_alt_screen: bool, rows: u16) {
+    let _ = write_all_fd(
+        libc::STDOUT_FILENO,
+        &remote_terminal_restore_escape(in_alt_screen, rows),
+    );
+    drain_terminal_output(libc::STDOUT_FILENO);
+}
+
+fn remote_terminal_restore_escape(in_alt_screen: bool, rows: u16) -> Vec<u8> {
+    // End synchronized rendering and reset drawing attributes/margins before
+    // restoring the shell. A normal-screen TUI may leave a coloured background
+    // or a restricted scroll region behind.
+    let mut bytes = b"\x1b[?2026l\x1b[0m\x1b[r\x1b[?6l".to_vec();
+    bytes.extend_from_slice(TERMINAL_RESTORE_NORMAL);
+    if in_alt_screen {
+        // Return to the shell buffer before cleaning the viewport. Replay and
+        // remote cursor-save sequences can leave its restored cursor above the
+        // connection banner, so that cursor is not a safe place for a notice.
+        bytes.extend_from_slice(EXIT_ALT_SCREEN.as_bytes());
+    }
+    // Reset again after switching buffers: restoring the saved cursor can
+    // restore attributes too. Move the old viewport into native scrollback,
+    // explicitly erase the visible display, and place the shell at its top.
+    // ED 2 leaves scrollback intact; never send ED 3 here.
+    bytes.extend_from_slice(b"\x1b[0m\x1b[r\x1b[?6l");
+    bytes.extend_from_slice(format!("\x1b[{}S\x1b[2J\x1b[H", rows.max(1)).as_bytes());
+    bytes
 }
 
 fn compose_replay_body(
@@ -1446,6 +1992,13 @@ fn select_attach_replay_bytes(
     rendered_snapshot: Vec<u8>,
     rendered_plaintext: &str,
 ) -> Vec<u8> {
+    let raw_replay_restores_alternate_screen = if alternate_screen_active {
+        let mut tracker = AltScreenTracker::default();
+        tracker.observe(&raw_scrollback);
+        tracker.in_alt_screen
+    } else {
+        false
+    };
     let body = compose_replay_body(
         alternate_screen_active,
         raw_scrollback,
@@ -1453,16 +2006,21 @@ fn select_attach_replay_bytes(
         rendered_plaintext,
     );
     if alternate_screen_active {
-        // Only force the outer terminal into the alternate screen when the
-        // child is currently using it (vim, htop, etc.). For normal-mode
-        // sessions (shells, Claude Code) we stay in normal screen so the
-        // user's terminal-emulator scrollback and mouse-wheel behavior are
-        // preserved.
-        let mut out =
-            Vec::with_capacity(ATTACH_SCREEN_ENTER_ESCAPE.len().saturating_add(body.len()));
-        out.extend_from_slice(ATTACH_SCREEN_ENTER_ESCAPE);
-        out.extend_from_slice(&body);
-        out
+        if raw_replay_restores_alternate_screen {
+            body
+        } else {
+            // Force the outer terminal into the alternate screen only when the
+            // retained raw history was truncated past the child's active
+            // alternate-screen entry. When the history still contains that entry,
+            // replay it from the normal screen so the terminal saves the rebuilt
+            // child shell buffer. Otherwise leaving the TUI later would restore
+            // the host's pre-attach buffer instead of the child's normal screen.
+            let mut out =
+                Vec::with_capacity(ATTACH_SCREEN_ENTER_ESCAPE.len().saturating_add(body.len()));
+            out.extend_from_slice(ATTACH_SCREEN_ENTER_ESCAPE);
+            out.extend_from_slice(&body);
+            out
+        }
     } else if raw_scrollback_present {
         // Normal-screen, session has produced output: wipe the outer
         // terminal's native scrollback before replaying so the user doesn't
@@ -1479,6 +2037,13 @@ fn select_attach_replay_bytes(
     } else {
         body
     }
+}
+
+/// Window size of a freshly opened PTY, as `(cols, rows)`.
+pub(crate) fn pty_pair_size(pair: &PtyPair) -> Option<(u16, u16)> {
+    current_winsize(pair.master.as_raw_fd())
+        .filter(|w| w.ws_col > 0 && w.ws_row > 0)
+        .map(|w| (w.ws_col, w.ws_row))
 }
 
 fn current_winsize(fd: RawFd) -> Option<Winsize> {
@@ -1566,6 +2131,7 @@ fn authenticate_attach_peer(sock_fd: RawFd) -> Result<()> {
 
 impl Drop for PtyProxy {
     fn drop(&mut self) {
+        self.hide_approval_view();
         if self
             .client
             .as_ref()
@@ -1627,8 +2193,8 @@ fn set_nonblocking(fd: RawFd) -> bool {
 /// protocol) keeps the change self-contained and also copes with the case
 /// where the socket closes unexpectedly.
 #[derive(Default)]
-struct AltScreenTracker {
-    in_alt_screen: bool,
+pub(crate) struct AltScreenTracker {
+    pub(crate) in_alt_screen: bool,
     /// Trailing bytes retained from the previous chunk so a 7-byte escape
     /// split across two reads is still matched.
     tail: Vec<u8>,
@@ -1638,7 +2204,7 @@ const ALT_SCREEN_ENTER_SEQ: &[u8] = ENTER_ALT_SCREEN.as_bytes();
 const ALT_SCREEN_EXIT_SEQ: &[u8] = EXIT_ALT_SCREEN.as_bytes();
 
 impl AltScreenTracker {
-    fn observe(&mut self, bytes: &[u8]) {
+    pub(crate) fn observe(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
@@ -2615,22 +3181,46 @@ fn run_attach_loop(
 
 #[cfg(test)]
 mod tests {
+    use super::remote_terminal_restore_escape;
+
+    #[test]
+    fn screen_model_reports_terminal_notifications() {
+        use crate::terminal_capture::events::NotificationKind;
+        let mut screen = ScreenState::new(24, 80);
+        screen.apply_bytes(b"done\x07");
+        screen.apply_bytes(b"\x1b]9;build finished\x07");
+        screen.apply_bytes(b"\x1b]9;4;1;50\x07");
+        screen.apply_bytes(b"\x1b]777;notify;title;body\x1b\\");
+        screen.apply_bytes(b"\x1b]0;window title\x07");
+        assert_eq!(
+            screen.take_notifications(),
+            vec![
+                NotificationKind::Bell,
+                NotificationKind::Osc9,
+                NotificationKind::Osc777
+            ]
+        );
+        assert!(screen.take_notifications().is_empty());
+    }
     use super::{
         ATTACH_HANDSHAKE_MAGIC, ATTACH_REQUEST_ATTACH, ATTACH_SCREEN_ENTER_ESCAPE,
         AltScreenTracker, AttachedClient, CprReplyParse, DEFAULT_DETACH_SEQUENCE,
         ERASE_NATIVE_SCROLLBACK, PtyProxy, ReadFdOutcome, ScreenState, TERMINAL_RESTORE_NORMAL,
-        decode_attach_handshake, discard_late_terminal_input, encode_attach_request_frame,
-        read_fd_once, select_attach_replay_bytes, terminal_restore_escape, write_all_fd,
+        approval_frame, decode_attach_handshake, discard_late_terminal_input,
+        encode_attach_request_frame, nonzero_screen_dimension, read_fd_once,
+        select_attach_replay_bytes, terminal_restore_escape, write_all_fd,
     };
     use nix::libc;
     use nix::pty::{OpenptyResult, Winsize, openpty};
+    use nix::sys::termios::{LocalFlags, SpecialCharacterIndices, Termios, tcgetattr};
+    use nix::unistd::tcgetpgrp;
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
     use std::os::unix::net::UnixListener;
     use std::os::unix::net::UnixStream;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn discard_late_terminal_input_drains_pending_query_reply() {
@@ -2776,11 +3366,19 @@ mod tests {
             saved_termios: None,
             scrollback: VecDeque::new(),
             screen: ScreenState::new(24, 80),
+            approval_view: crate::approval_status::ApprovalView::default(),
+            show_approval_view: true,
+            capture: None,
+            client_label: "local".to_string(),
+            attach_count: 0,
+            capture_stop_requested: false,
             detach_sequence: sequence.to_vec(),
             pending_detach_match_len: 0,
             pending_detach_escape: Vec::new(),
             detach_requested: false,
             suspension_requested: false,
+            interrupt_requested: None,
+            quit_requested: None,
         }
     }
 
@@ -2798,6 +3396,272 @@ mod tests {
             libc::STDOUT_FILENO,
         ));
         proxy
+    }
+
+    /// A proxy over a real pty.
+    fn build_test_proxy_over_pty(sequence: &[u8]) -> (PtyProxy, OwnedFd) {
+        let OpenptyResult { master, slave } = openpty(None, None).expect("openpty");
+        (build_test_proxy_with_master(master, sequence), slave)
+    }
+
+    fn build_test_proxy_over_pty_with_terminal(sequence: &[u8]) -> (PtyProxy, OwnedFd) {
+        let (mut proxy, slave) = build_test_proxy_over_pty(sequence);
+        proxy.client = Some(AttachedClient::terminal(
+            libc::STDIN_FILENO,
+            libc::STDOUT_FILENO,
+        ));
+        (proxy, slave)
+    }
+
+    /// The peer end is dropped.
+    fn attach_socket_client(proxy: &mut PtyProxy) {
+        let (client, _) = UnixStream::pair().expect("socketpair");
+        proxy.client = Some(AttachedClient::socket(OwnedFd::from(client)));
+    }
+
+    fn approval_pending()
+    -> std::collections::BTreeMap<uuid::Uuid, crate::approval_status::PendingApproval> {
+        let request = nono::ApprovalRequest::Network {
+            request_id: "approval-view-test".into(),
+            host: "api.example.com".into(),
+            port: 443,
+            protocol: "tcp".into(),
+            resolved_ips: vec![],
+            reason: None,
+            child_pid: 42,
+            session_id: "test-session".into(),
+        };
+        std::collections::BTreeMap::from([(
+            uuid::Uuid::new_v4(),
+            crate::approval_status::PendingApproval::new(
+                "platform",
+                &request,
+                Duration::from_secs(60),
+                true,
+            ),
+        )])
+    }
+
+    fn client_output(client: &mut UnixStream) -> Vec<u8> {
+        client.set_nonblocking(true).expect("nonblocking client");
+        let mut bytes = Vec::new();
+        let result = client.read_to_end(&mut bytes);
+        assert!(
+            result.is_ok() || result.is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        bytes
+    }
+
+    #[test]
+    fn approval_view_collects_output_and_restores_both_agent_screen_modes() {
+        for alternate in [false, true] {
+            let (master, mut agent) = UnixStream::pair().expect("agent stream");
+            let mut proxy =
+                build_test_proxy_with_master(master.into(), DEFAULT_DETACH_SEQUENCE.as_slice());
+            let (client, mut user) = UnixStream::pair().expect("client stream");
+            proxy.client = Some(AttachedClient::socket(client.into()));
+            let mut terminal = ScreenState::new(24, 80);
+            let initial: &[u8] = if alternate {
+                b"\x1b[?1049h\x1b[3;18r\x1b[?6h\x1b[2;4Hagent before"
+            } else {
+                b"\x1b[3;18r\x1b[?6h\x1b[2;4Hagent before"
+            };
+            agent.write_all(initial).expect("agent output");
+            assert!(proxy.proxy_master_to_client());
+            terminal.apply_bytes(&client_output(&mut user));
+
+            let pending = approval_pending();
+            let later = Instant::now() + Duration::from_secs(1);
+            proxy.update_approval_view(&pending, later);
+            terminal.apply_bytes(&client_output(&mut user));
+            assert!(
+                terminal
+                    .render_plaintext()
+                    .contains("Waiting for platform approval")
+            );
+
+            agent
+                .write_all(b"\x1b[4;20r\x1b[?6h\x1b[2J\x1b[5;6Hagent after")
+                .expect("agent update");
+            assert!(proxy.proxy_master_to_client());
+            assert!(
+                client_output(&mut user).is_empty(),
+                "agent cannot overwrite approval"
+            );
+            assert!(proxy.screen.render_plaintext().contains("agent after"));
+            assert!(!proxy.screen.render_plaintext().contains("Approval"));
+
+            proxy.update_approval_view(&std::collections::BTreeMap::new(), later);
+            terminal.apply_bytes(&client_output(&mut user));
+            assert_eq!(terminal.render_plaintext(), proxy.screen.render_plaintext());
+            assert_eq!(terminal.alternate_screen_active(), alternate);
+            let next = b"\x1b[Hnext agent frame\r\ncontinued";
+            terminal.apply_bytes(next);
+            proxy.screen.apply_bytes(next);
+            assert_eq!(
+                terminal.render_plaintext(),
+                proxy.screen.render_plaintext(),
+                "agent drawing keeps its scroll region and origin mode"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_approval_view_keeps_relaying_agent_input_and_output() {
+        let (master, mut agent) = UnixStream::pair().expect("agent stream");
+        let mut proxy =
+            build_test_proxy_with_master(master.into(), DEFAULT_DETACH_SEQUENCE.as_slice());
+        let (client, mut user) = UnixStream::pair().expect("client stream");
+        proxy.client = Some(AttachedClient::socket(client.into()));
+        proxy.show_approval_view = false;
+
+        let pending = approval_pending();
+        proxy.update_approval_view(&pending, Instant::now() + Duration::from_secs(1));
+        assert!(proxy.approval_view.frame.is_none());
+        assert!(client_output(&mut user).is_empty());
+
+        agent.write_all(b"agent output").expect("agent output");
+        assert!(proxy.proxy_master_to_client());
+        assert_eq!(client_output(&mut user), b"agent output");
+
+        user.write_all(b"x").expect("user input");
+        assert!(proxy.proxy_client_to_master());
+        assert_eq!(client_output(&mut agent), b"x");
+    }
+
+    #[test]
+    fn approval_view_consumes_input_and_escape_restores_agent_without_deciding() {
+        let (master, mut agent) = UnixStream::pair().expect("agent stream");
+        let mut proxy =
+            build_test_proxy_with_master(master.into(), DEFAULT_DETACH_SEQUENCE.as_slice());
+        let (client, mut user) = UnixStream::pair().expect("client stream");
+        proxy.client = Some(AttachedClient::socket(client.into()));
+        let pending = approval_pending();
+        let later = Instant::now() + Duration::from_secs(1);
+        proxy.update_approval_view(&pending, later);
+        let _ = client_output(&mut user);
+        user.write_all(b"yes\r").expect("view input");
+        assert!(proxy.proxy_client_to_master());
+        agent.set_nonblocking(true).expect("nonblocking agent");
+        let mut buf = [0; 32];
+        assert_eq!(
+            agent
+                .read(&mut buf)
+                .expect_err("input must not reach agent")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        user.write_all(b"\x1b").expect("dismiss");
+        assert!(proxy.proxy_client_to_master());
+        assert!(proxy.approval_view.frame.is_none());
+        proxy.update_approval_view(&pending, later);
+        assert!(proxy.approval_view.frame.is_none());
+        user.write_all(b"hello").expect("agent input");
+        assert!(proxy.proxy_client_to_master());
+        assert_eq!(agent.read(&mut buf).expect("agent receives input"), 5);
+        assert_eq!(&buf[..5], b"hello");
+    }
+
+    #[test]
+    fn approval_frame_clips_styled_wide_text_and_tiny_terminals() {
+        for size in [(24, 80), (8, 30), (1, 1)] {
+            let mut terminal = ScreenState::new(size.0 as usize, size.1 as usize);
+            let text = format!("Approval\n\x1b[31m{}\x1b[0m\nEsc: return", "界".repeat(200));
+            terminal.apply_bytes(&approval_frame(&text, size));
+            assert!(terminal.render_plaintext().starts_with(if size.1 == 1 {
+                "A"
+            } else {
+                "Approval"
+            }));
+        }
+    }
+
+    #[test]
+    fn approval_view_resizes_without_agent_output_and_shows_again_on_reattach() {
+        let (mut proxy, _slave) = build_test_proxy_over_pty(&DEFAULT_DETACH_SEQUENCE);
+        let (client, mut user) = UnixStream::pair().expect("client stream");
+        proxy.client = Some(AttachedClient::socket(client.into()));
+        let pending = approval_pending();
+        let later = Instant::now() + Duration::from_secs(1);
+        proxy.update_approval_view(&pending, later);
+        let _ = client_output(&mut user);
+        let size = Winsize {
+            ws_row: 8,
+            ws_col: 30,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: master is a live PTY descriptor and size is a valid winsize.
+        assert_eq!(
+            unsafe { libc::ioctl(proxy.master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            0
+        );
+        proxy.update_approval_view(&pending, later);
+        assert_eq!(proxy.approval_view.size, (8, 30));
+        let mut terminal = ScreenState::new(8, 30);
+        terminal.apply_bytes(&client_output(&mut user));
+        assert!(terminal.render_plaintext().contains("Esc: return"));
+        proxy.approval_view.dismiss();
+        proxy.update_approval_view(&pending, later);
+        assert!(proxy.approval_view.frame.is_none());
+        let _ = proxy.detach();
+        let (client, mut reattached) = UnixStream::pair().expect("reattached stream");
+        proxy.client = Some(AttachedClient::socket(client.into()));
+        proxy.update_approval_view(&pending, later);
+        assert!(proxy.approval_view.frame.is_some());
+        let mut terminal = ScreenState::new(8, 30);
+        terminal.apply_bytes(&client_output(&mut reattached));
+        assert!(terminal.render_plaintext().contains("Approval"));
+    }
+
+    fn edit_slave_termios(slave: &OwnedFd, edit: impl FnOnce(&mut Termios)) {
+        let mut attrs = tcgetattr(slave).expect("tcgetattr slave");
+        edit(&mut attrs);
+        nix::sys::termios::tcsetattr(slave, nix::sys::termios::SetArg::TCSANOW, &attrs)
+            .expect("tcsetattr slave");
+    }
+
+    #[test]
+    fn remote_restore_clears_normal_viewport_and_retains_scrollback() {
+        let mut parser = vt100::Parser::new(
+            nonzero_screen_dimension(6),
+            nonzero_screen_dimension(30),
+            30,
+        );
+        parser.process(b"foo\r\nbar\x1b[41m\x1b[2;4r\x1b[?6h");
+        parser.process(&remote_terminal_restore_escape(false, 6));
+        assert_eq!(parser.screen().contents(), "");
+        assert_eq!(parser.screen().cursor_position(), (0, 0));
+        assert!(!parser.screen().alternate_screen());
+        parser.process(b"Detached\r\n$ ");
+        assert_eq!(parser.screen().contents(), "Detached\n$ ");
+        parser.screen_mut().set_scrollback(6);
+        assert!(parser.screen().contents().contains("foo"));
+        assert!(parser.screen().contents().contains("bar"));
+    }
+
+    #[test]
+    fn remote_restore_moves_saved_banner_out_of_the_prompt_area() {
+        let mut parser = vt100::Parser::new(
+            nonzero_screen_dimension(6),
+            nonzero_screen_dimension(30),
+            30,
+        );
+        parser.process(b"$ nono remote connect\r\nconnected\r\ndetach keys\r\n");
+        // Reproduce a saved cursor above the connection banner. Restoring only
+        // the alternate buffer would put the next prompt over that banner.
+        parser.process(b"\x1b[H");
+        parser.process(b"\x1b[?1049h\x1b[2J\x1b[Hfoo\r\nbar");
+        parser.process(&remote_terminal_restore_escape(true, 6));
+        assert!(!parser.screen().alternate_screen());
+        assert_eq!(parser.screen().contents(), "");
+        assert_eq!(parser.screen().cursor_position(), (0, 0));
+        parser.process(b"Detached\r\n$ ");
+        assert_eq!(parser.screen().contents(), "Detached\n$ ");
+        parser.screen_mut().set_scrollback(6);
+        assert!(parser.screen().contents().contains("$ nono remote connect"));
+        assert!(parser.screen().contents().contains("connected"));
+        assert!(parser.screen().contents().contains("detach keys"));
     }
 
     #[test]
@@ -2893,6 +3757,38 @@ mod tests {
     }
 
     #[test]
+    fn relay_ready_master_output_once_forwards_pending_output() {
+        let (master_reader, mut master_writer) = UnixStream::pair().expect("socket pair");
+        master_writer
+            .write_all(b"pending child stderr line\r\n")
+            .expect("write PTY output");
+        let master = unsafe { OwnedFd::from_raw_fd(master_reader.into_raw_fd()) };
+        let mut proxy = build_test_proxy_with_master(master, &DEFAULT_DETACH_SEQUENCE);
+
+        proxy.relay_ready_master_output_once();
+
+        assert!(
+            proxy
+                .screen_plaintext()
+                .contains("pending child stderr line")
+        );
+    }
+
+    #[test]
+    fn relay_ready_master_output_once_processes_one_chunk() {
+        let (master_reader, mut master_writer) = UnixStream::pair().expect("socket pair");
+        let output = vec![b'x'; 8192];
+        master_writer.write_all(&output).expect("write PTY output");
+        let master = unsafe { OwnedFd::from_raw_fd(master_reader.into_raw_fd()) };
+        let mut proxy = build_test_proxy_with_master(master, &DEFAULT_DETACH_SEQUENCE);
+
+        proxy.relay_ready_master_output_once();
+
+        assert!(!proxy.scrollback.is_empty());
+        assert!(proxy.scrollback.len() < output.len());
+    }
+
+    #[test]
     fn attach_request_frame_prefixes_request_byte_and_valid_handshake() {
         let winsize = nix::pty::Winsize {
             ws_row: 24,
@@ -2935,6 +3831,23 @@ mod tests {
         );
         assert_eq!(replay, with_alt_prefix(b"rawrendered"));
         assert!(!replay.starts_with(ERASE_NATIVE_SCROLLBACK));
+    }
+
+    #[test]
+    fn attach_replay_uses_retained_alt_entry_to_save_the_child_normal_screen() {
+        let raw = b"shell prompt\r\n\x1b[?1049hless contents";
+        let replay = select_attach_replay_bytes(
+            true,
+            true,
+            raw.to_vec(),
+            b"rendered less".to_vec(),
+            "less contents",
+        );
+
+        let mut expected = raw.to_vec();
+        expected.extend_from_slice(b"rendered less");
+        assert_eq!(replay, expected);
+        assert!(!replay.starts_with(ATTACH_SCREEN_ENTER_ESCAPE));
     }
 
     #[test]
@@ -3177,6 +4090,38 @@ mod tests {
     }
 
     #[test]
+    fn filter_client_input_detaches_with_kitty_event_type_reports() {
+        // pi pushes kitty flags 7, so Ctrl-] arrives as a press then a release
+        // (and repeats when held). These must not reset the partial match.
+        let mut proxy = build_test_proxy(&DEFAULT_DETACH_SEQUENCE);
+        let forwarded = proxy.filter_client_input(b"\x1b[93;5u");
+        assert!(forwarded.is_empty());
+        let forwarded = proxy.filter_client_input(b"\x1b[93;5:2u\x1b[93;5:3u");
+        assert!(forwarded.is_empty());
+        assert_eq!(proxy.pending_detach_match_len, 1);
+        let forwarded = proxy.filter_client_input(b"d");
+        assert!(forwarded.is_empty());
+        assert!(proxy.take_detach_request());
+    }
+
+    #[test]
+    fn filter_client_input_detaches_with_explicit_press_alternate_keys_and_locks() {
+        let mut proxy = build_test_proxy(&DEFAULT_DETACH_SEQUENCE);
+        // Alternate base-layout key, Caps Lock (bit 64) and explicit press.
+        let forwarded = proxy.filter_client_input(b"\x1b[93::93;69:1u\x1b[100;1:1u");
+        assert!(forwarded.is_empty());
+        assert!(proxy.take_detach_request());
+    }
+
+    #[test]
+    fn filter_client_input_does_not_match_detach_on_release_only() {
+        let mut proxy = build_test_proxy(&DEFAULT_DETACH_SEQUENCE);
+        let forwarded = proxy.filter_client_input(b"\x1b[93;5:3ud");
+        assert_eq!(forwarded, b"\x1b[93;5:3ud");
+        assert!(!proxy.take_detach_request());
+    }
+
+    #[test]
     fn filter_client_input_detaches_when_control_prefix_arrives_as_xterm_modify_other_keys() {
         let mut proxy = build_test_proxy(&DEFAULT_DETACH_SEQUENCE);
         let forwarded = proxy.filter_client_input(b"\x1b[27;5;93~d");
@@ -3292,6 +4237,121 @@ mod tests {
 
         assert!(!proxy.resume_terminal_after_prompt());
         assert!(proxy.saved_termios.is_none());
+    }
+
+    #[test]
+    fn filter_client_input_raw_ctrl_c_from_terminal_sets_interrupt_and_forwards() {
+        let (mut proxy, _slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
+        let forwarded = proxy.filter_client_input(b"\x03");
+        assert_eq!(
+            forwarded, b"\x03",
+            "the byte must still reach the pty, whose line discipline raises SIGINT \
+             on the foreground job"
+        );
+        assert!(proxy.take_interrupt_request().is_some());
+    }
+
+    #[test]
+    fn filter_client_input_records_the_signalled_pgroup_with_the_interrupt() {
+        let (mut proxy, _slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
+        // Off the master: the slave is not this process's controlling terminal,
+        // so tcgetpgrp on it fails with ENOTTY.
+        let foreground = tcgetpgrp(&proxy.master).expect("tcgetpgrp");
+
+        proxy.filter_client_input(b"\x03");
+
+        assert_eq!(
+            proxy.take_interrupt_request(),
+            Some(foreground),
+            "the relay must target the job the line discipline signalled, not whichever \
+             job holds the terminal by the time the supervisor gets round to relaying"
+        );
+    }
+
+    #[test]
+    fn filter_client_input_ctrl_c_from_socket_client_sets_interrupt() {
+        let (mut proxy, _slave) = build_test_proxy_over_pty(&DEFAULT_DETACH_SEQUENCE);
+        attach_socket_client(&mut proxy);
+        let forwarded = proxy.filter_client_input(b"\x03");
+        assert_eq!(forwarded, b"\x03");
+        assert!(
+            proxy.take_interrupt_request().is_some(),
+            "a reattached client's interrupt reaches the same line discipline the local \
+             terminal's does, so it kills the foreground job and must be relayed too"
+        );
+    }
+
+    #[test]
+    fn filter_client_input_raw_ctrl_backslash_from_terminal_sets_quit_and_forwards() {
+        let (mut proxy, _slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
+        let forwarded = proxy.filter_client_input(b"\x1c");
+        assert_eq!(
+            forwarded, b"\x1c",
+            "the byte must still reach the pty, whose line discipline raises SIGQUIT \
+             on the foreground job"
+        );
+        assert!(proxy.take_quit_request().is_some());
+    }
+
+    #[test]
+    fn filter_client_input_requests_nothing_while_the_pty_has_isig_off() {
+        let (mut proxy, slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
+        edit_slave_termios(&slave, |attrs| attrs.local_flags.remove(LocalFlags::ISIG));
+
+        let forwarded = proxy.filter_client_input(b"\x03\x1c");
+
+        assert_eq!(forwarded, b"\x03\x1c");
+        assert!(
+            proxy.take_interrupt_request().is_none() && proxy.take_quit_request().is_none(),
+            "with ISIG off the line discipline raises nothing for either byte, so a relay \
+             would signal mediated children the kernel signalled nothing for"
+        );
+    }
+
+    #[test]
+    fn filter_client_input_follows_a_remapped_interrupt_char() {
+        let (mut proxy, slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
+        edit_slave_termios(&slave, |attrs| {
+            attrs.control_chars[SpecialCharacterIndices::VINTR as usize] = 0x07;
+        });
+
+        assert!(
+            !proxy.filter_client_input(b"\x03").is_empty()
+                && proxy.take_interrupt_request().is_none(),
+            "0x03 is ordinary input once VINTR points elsewhere"
+        );
+        proxy.filter_client_input(b"\x07");
+        assert!(
+            proxy.take_interrupt_request().is_some(),
+            "the byte the line discipline actually raises SIGINT for must be the one relayed"
+        );
+    }
+
+    #[test]
+    fn filter_client_input_requests_no_interrupt_when_the_intr_char_is_disabled() {
+        let (mut proxy, slave) = build_test_proxy_over_pty_with_terminal(&DEFAULT_DETACH_SEQUENCE);
+        edit_slave_termios(&slave, |attrs| {
+            attrs.control_chars[SpecialCharacterIndices::VINTR as usize] = libc::_POSIX_VDISABLE;
+        });
+
+        proxy.filter_client_input(&[0x03, libc::_POSIX_VDISABLE]);
+
+        assert!(
+            proxy.take_interrupt_request().is_none(),
+            "a disabled VINTR raises no SIGINT, and its sentinel value is not itself a key"
+        );
+    }
+
+    #[test]
+    fn filter_client_input_ctrl_c_consumed_by_the_detach_sequence_requests_no_interrupt() {
+        let (mut proxy, _slave) = build_test_proxy_over_pty_with_terminal(b"\x03");
+        let forwarded = proxy.filter_client_input(b"\x03");
+        assert!(forwarded.is_empty(), "the detach match swallows the byte");
+        assert!(proxy.take_detach_request());
+        assert!(
+            proxy.take_interrupt_request().is_none(),
+            "a byte the pty never sees raises no SIGINT there, so it must relay none"
+        );
     }
 
     // --- Ctrl-Z suspension detection ---

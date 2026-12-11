@@ -18,6 +18,11 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
+    if args.fetch_only && args.init {
+        return Err(NonoError::PackageInstall(
+            "--fetch-only cannot be combined with --init".into(),
+        ));
+    }
     let package_ref = package::parse_package_ref(&args.package_ref)?;
     let registry_url = resolve_registry_url(args.registry.as_deref());
     let client = RegistryClient::new(registry_url.clone());
@@ -27,8 +32,17 @@ pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
     validate_pull_response(&package_ref, &pull)?;
 
     let lockfile = package::read_lockfile()?;
+    if args.fetch_only
+        && lockfile
+            .packages
+            .get(&package_ref.key())
+            .is_some_and(|existing| !existing.wiring_record.is_empty())
+    {
+        return Err(NonoError::PackageInstall("fetch-only requires an unwired package store; use a separate store instead of reversing existing wiring".into()));
+    }
     if let Some(existing) = lockfile.packages.get(&package_ref.key())
         && existing.version == pull.version
+        && existing.fetch_only == args.fetch_only
         && !args.force
     {
         eprintln!(
@@ -44,6 +58,12 @@ pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
 
     let downloads = download_and_verify_artifacts(&client, &package_ref, &pull, Some(&printer))?;
     let manifest = load_manifest(&downloads.artifacts)?;
+    if manifest.name != package_ref.name {
+        return Err(NonoError::PackageInstall(format!(
+            "package manifest name '{}' does not match requested package '{}'",
+            manifest.name, package_ref.name
+        )));
+    }
     validate_manifest(&manifest)?;
 
     let signer_identity = signer_identity_uri(&downloads.signer_identity)?;
@@ -65,6 +85,7 @@ pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
     // proceed to apply the new directives). The lockfile entry stays
     // intact so the user can investigate.
     if let Some(prior_pkg) = lockfile.packages.get(&package_ref.key())
+        && !args.fetch_only
         && !prior_pkg.wiring_record.is_empty()
     {
         let failures = crate::wiring::reverse(&prior_pkg.wiring_record);
@@ -92,6 +113,7 @@ pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
         &manifest,
         &downloads,
         args.init,
+        args.fetch_only,
         &pack_owned_files,
     )?;
     update_lockfile(
@@ -101,7 +123,7 @@ pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
         &signer_identity,
         &manifest,
         &downloads.artifacts,
-        &install.wiring_record,
+        &install,
     )?;
 
     let install_dir = package::package_install_dir(&package_ref.namespace, &package_ref.name)?;
@@ -112,16 +134,6 @@ pub fn run_pull(args: PullArgs, reason: PullReason) -> Result<()> {
         install.installed_artifacts,
         install.copied_to_project,
     );
-
-    // Direct-pull path: if the user just installed the canonical claude
-    // pack (here, not via `migration::check_and_run`), also offer to
-    // strip pre-0.43 inbuilt-hook leftovers. Idempotent — silent no-op
-    // on a clean install. Mirrors the cleanup hook in `check_and_run`
-    // so power users who skip `--profile nolabs-ai/claude` don't end up with
-    // both legacy and pack hooks firing.
-    if package_ref.namespace == "nolabs-ai" && package_ref.name == "claude" {
-        crate::legacy_cleanup::check_and_offer_cleanup()?;
-    }
 
     Ok(())
 }
@@ -338,6 +350,7 @@ pub fn run_update(args: UpdateArgs) -> Result<()> {
                             registry: args.registry.clone(),
                             force: args.force,
                             init: false,
+                            fetch_only: pkg.fetch_only,
                             help: None,
                         },
                         PullReason::Update,
@@ -600,6 +613,7 @@ struct VerifiedDownloads {
 struct InstallSummary {
     installed_artifacts: usize,
     copied_to_project: usize,
+    fetch_only: bool,
     /// Records produced by the wiring interpreter, persisted into the
     /// lockfile so `nono remove` can reverse them.
     wiring_record: Vec<crate::wiring::WiringRecord>,
@@ -649,7 +663,7 @@ fn download_and_verify_artifacts(
     printer: Option<&crate::pull_ui::ProgressPrinter>,
 ) -> Result<VerifiedDownloads> {
     let trusted_root = nono::trust::load_production_trusted_root()?;
-    let policy = nono::trust::VerificationPolicy::default();
+    let policy = nono::trust::VerificationPolicy::any_identity();
     let bundle_path = Path::new(".nono-trust.bundle");
     let tempdir = TempDir::new().map_err(NonoError::Io)?;
 
@@ -742,6 +756,14 @@ fn load_manifest(downloads: &[DownloadedArtifact]) -> Result<PackageManifest> {
 }
 
 fn validate_manifest(manifest: &PackageManifest) -> Result<()> {
+    if manifest.has_profile_artifact() && manifest.public_profile_artifact().is_none() {
+        return Err(NonoError::PackageInstall(format!(
+            "package '{}' has profile artifacts but no public profile named '{}'; \
+             set a profile artifact's install_as to the package name",
+            manifest.name, manifest.name
+        )));
+    }
+
     if !manifest.platforms.is_empty()
         && !manifest
             .platforms
@@ -772,6 +794,7 @@ fn install_package(
     manifest: &PackageManifest,
     downloads: &VerifiedDownloads,
     init: bool,
+    fetch_only: bool,
     pack_owned_files: &HashMap<PathBuf, String>,
 ) -> Result<InstallSummary> {
     let staging_parent = package::package_store_dir()?
@@ -803,6 +826,7 @@ fn install_package(
             })?;
         install_manifest_artifact(&staging_root, artifact, &downloaded.path)?;
         if init
+            && !fetch_only
             && artifact.artifact_type == ArtifactType::Instruction
             && artifact.placement.as_deref() == Some("project")
         {
@@ -826,7 +850,7 @@ fn install_package(
     // executes the closed vocabulary the pack supplies as data. The
     // returned records go into the lockfile so `nono remove` can
     // reverse them deterministically.
-    let wiring_record = if manifest.wiring.is_empty() {
+    let wiring_record = if fetch_only || manifest.wiring.is_empty() {
         Vec::new()
     } else {
         let ctx = crate::wiring::WiringContext {
@@ -842,6 +866,7 @@ fn install_package(
     };
 
     Ok(InstallSummary {
+        fetch_only,
         installed_artifacts: manifest.artifacts.len(),
         copied_to_project,
         wiring_record,
@@ -958,7 +983,8 @@ fn install_manifest_artifact(
 fn copy_instruction_to_project(artifact: &ArtifactEntry, source_path: &Path) -> Result<()> {
     let cwd = std::env::current_dir().map_err(NonoError::Io)?;
     let path = cwd.join(file_name(&artifact.path)?);
-    if path.exists() {
+    // symlink_metadata, not exists() — a dangling symlink must count as occupied.
+    if path.symlink_metadata().is_ok() {
         return Ok(());
     }
     copy_path(source_path, &path)
@@ -994,7 +1020,7 @@ fn update_lockfile(
     signer_identity: &str,
     manifest: &PackageManifest,
     downloads: &[DownloadedArtifact],
-    wiring_record: &[crate::wiring::WiringRecord],
+    install: &InstallSummary,
 ) -> Result<()> {
     let mut lockfile = package::read_lockfile()?;
     lockfile.lockfile_version = package::LOCKFILE_VERSION;
@@ -1041,6 +1067,7 @@ fn update_lockfile(
     lockfile.packages.insert(
         package_ref.key(),
         LockedPackage {
+            fetch_only: install.fetch_only,
             version: pull.version.clone(),
             installed_at: Utc::now().to_rfc3339(),
             pinned: was_pinned,
@@ -1057,7 +1084,7 @@ fn update_lockfile(
                     .unwrap_or_else(|| Utc::now().to_rfc3339()),
             }),
             artifacts,
-            wiring_record: wiring_record.to_vec(),
+            wiring_record: install.wiring_record.clone(),
         },
     );
 
@@ -1185,7 +1212,7 @@ fn file_name(path: &str) -> Result<&str> {
         .ok_or_else(|| NonoError::PackageInstall(format!("invalid artifact path '{}'", path)))
 }
 
-fn installed_artifact_relative_path(artifact: &ArtifactEntry) -> Result<String> {
+pub(crate) fn installed_artifact_relative_path(artifact: &ArtifactEntry) -> Result<String> {
     let path = match artifact.artifact_type {
         ArtifactType::Profile => {
             let install_name = artifact.install_as.as_deref().ok_or_else(|| {
@@ -1288,6 +1315,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fetch_only_preserves_verified_pack_files_without_applying_absolute_wiring() {
+        let _lock = crate::test_env::ENV_LOCK.lock().expect("environment lock");
+        let home = tempfile::tempdir().expect("private home");
+        let outside = tempfile::tempdir().expect("service state outside private home");
+        let config = home.path().join("config");
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("HOME", home.path().to_str().expect("home")),
+            ("XDG_CONFIG_HOME", config.to_str().expect("config")),
+        ]);
+        let target = outside.path().join("settings.json");
+        fs::write(&target, r#"{"setting":"original"}"#).expect("settings");
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"name":"data","artifacts":[{"type":"plugin","path":"patch.json"}],
+            "wiring":[{"type":"json_merge","file":target,"patch":"patch.json"}]
+        }))
+        .expect("manifest");
+        let downloads = tempfile::tempdir().expect("verified downloads");
+        let mut artifacts = Vec::new();
+        for (name, bytes) in [
+            (
+                "package.json",
+                serde_json::to_vec(&manifest).expect("manifest"),
+            ),
+            ("patch.json", br#"{"setting":"changed"}"#.to_vec()),
+        ] {
+            let path = downloads.path().join(name);
+            fs::write(&path, &bytes).expect("download");
+            artifacts.push(DownloadedArtifact {
+                filename: name.into(),
+                path,
+                sha256_digest: crate::platform_client::sha256_hex(&bytes),
+            });
+        }
+        let verified = VerifiedDownloads {
+            _tempdir: downloads,
+            bundle_json: "{}".into(),
+            signer_identity: SignerIdentity::Keyed {
+                key_id: "fixture".into(),
+            },
+            artifacts,
+        };
+        let package = package::parse_package_ref("review/data").expect("package");
+        let fetched = install_package(&package, &manifest, &verified, false, true, &HashMap::new())
+            .expect("fetch only");
+        assert!(fetched.wiring_record.is_empty());
+        assert!(
+            fs::read_to_string(&target)
+                .expect("settings")
+                .contains("original")
+        );
+        let stored = package::package_install_dir("review", "data").expect("store");
+        assert_eq!(
+            fs::read(stored.join("package.json")).expect("manifest"),
+            serde_json::to_vec(&manifest).expect("manifest")
+        );
+        assert!(stored.join("patch.json").is_file() && stored.join(".nono-trust.bundle").is_file());
+        let installed = install_package(
+            &package,
+            &manifest,
+            &verified,
+            false,
+            false,
+            &HashMap::new(),
+        )
+        .expect("explicit installation control");
+        assert!(!installed.wiring_record.is_empty());
+        assert!(
+            fs::read_to_string(&target)
+                .expect("settings")
+                .contains("changed")
+        );
+    }
+
+    #[test]
     fn compare_versions_honors_prerelease_ordering() {
         let prerelease_vs_stable = compare_versions("1.0.0-alpha.1", "1.0.0")
             .unwrap_or_else(|err| panic!("version compare failed: {err}"));
@@ -1296,5 +1397,68 @@ mod tests {
 
         assert_eq!(prerelease_vs_stable, Ordering::Less);
         assert_eq!(stable_vs_prerelease, Ordering::Greater);
+    }
+
+    #[test]
+    fn manifest_rejects_profiles_without_package_named_public_entry() {
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "name": "tools",
+            "artifacts": [
+                {"type": "profile", "path": "base.json", "install_as": "tools-base"}
+            ]
+        }))
+        .expect("manifest");
+
+        let error = validate_manifest(&manifest).expect_err("missing public entry must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("no public profile named 'tools'")
+        );
+    }
+
+    #[test]
+    fn copy_instruction_to_project_refuses_dangling_symlink_at_dest() {
+        use crate::test_env::ENV_LOCK;
+        use std::os::unix::fs as unix_fs;
+
+        let _g = match ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original_cwd = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(dir.path()).expect("chdir into tempdir");
+
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "sensitive").expect("seed victim");
+        // A dangling symlink: exists() is false for it, but it still
+        // occupies the path and must not be written through.
+        unix_fs::symlink(
+            dir.path().join("does-not-exist"),
+            dir.path().join("CLAUDE.md"),
+        )
+        .expect("plant dangling symlink");
+
+        let source = dir.path().join("source.md");
+        fs::write(&source, "pack instructions").expect("seed source");
+        let artifact = ArtifactEntry {
+            artifact_type: ArtifactType::Instruction,
+            path: "CLAUDE.md".to_string(),
+            install_as: None,
+            placement: None,
+            prefix: None,
+        };
+
+        let result = copy_instruction_to_project(&artifact, &source);
+        std::env::set_current_dir(original_cwd).expect("restore cwd");
+
+        result.expect("must not error, just skip");
+        assert_eq!(
+            fs::read_to_string(&victim).expect("victim readable"),
+            "sensitive",
+            "victim must never be written through the dangling symlink"
+        );
     }
 }

@@ -5,7 +5,9 @@
 //! packs (e.g. nolabs-ai/claude), or user-defined (in `$XDG_CONFIG_HOME/nono/profiles/`).
 
 pub(crate) mod builtin;
-mod credential_provider;
+pub(crate) mod bundle;
+pub(crate) mod credential_provider;
+pub(crate) mod inspection;
 
 pub use credential_provider::{
     CredentialProviderDef, CredentialProviderRequestBodyFormat,
@@ -20,12 +22,13 @@ use credential_provider::{
 };
 
 use crate::command_policy::{
-    CommandPoliciesConfig, CommandPolicyValidationScope, validate_command_policies,
+    ApprovalBackendConfig, ApprovalDefaultsConfig, CommandPoliciesConfig,
+    CommandPolicyValidationScope, validate_command_policies,
     validate_legacy_blocked_command_interactions,
 };
 use nono::{NonoError, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -158,6 +161,7 @@ pub struct FilesystemConfig {
     /// Implies read+write access on the socket path when it exists, or
     /// on its parent directory when it does not yet exist (the normal
     /// `bind(2)` workflow — the syscall creates the socket file).
+    /// A covering deny therefore requires bypassing the parent directory.
     /// Dangling symlinks are rejected at grant time. For runtime-generated
     /// filenames (e.g. PID-suffixed paths) prefer `unix_socket_dir_bind`
     /// so the implied fs grant stays scoped to a dedicated directory.
@@ -179,18 +183,14 @@ pub struct FilesystemConfig {
     /// bound. Recursive. Implies read+write access on the directory.
     #[serde(default, deserialize_with = "deserialize_conditional_path_vec")]
     pub unix_socket_subtree_bind: Vec<String>,
-    /// Paths denied filesystem access. Canonical location for deny entries
-    /// in the #594 schema; the legacy deny-access key drains here via
-    /// `deprecated_schema::LegacyPolicyPatch`.
+    /// Paths denied filesystem access.
     #[serde(default, deserialize_with = "deserialize_conditional_path_vec")]
     pub deny: Vec<String>,
     /// Paths exempted from group-level deny rules.
     ///
     /// **This flag does not implicitly grant access** — `bypass_protection`
-    /// only removes the deny rule. Each path must also appear in
-    /// `filesystem.allow`, `filesystem.read`, or `filesystem.write` (or the
-    /// matching `*_file` variant) to become accessible. CLI equivalent:
-    /// `--bypass-protection`.
+    /// only removes the deny rule. A matching filesystem or Unix socket grant
+    /// must also provide the requested access. CLI equivalent: `--bypass-protection`.
     ///
     /// Renamed from the legacy deny-override key in the #594 schema;
     /// the new name makes the "does not grant access" semantics explicit.
@@ -200,12 +200,7 @@ pub struct FilesystemConfig {
     /// prompt. This does not grant access, remove deny rules, or hide the
     /// diagnostic footer; it only suppresses repeated save suggestions for
     /// paths the user has decided not to grant.
-    /// ALIAS(canonical="suppress_save_prompt", introduced="v0.52.0", remove_by="indefinite", issue="#875")
-    #[serde(
-        default,
-        alias = "ignore",
-        deserialize_with = "deserialize_conditional_path_vec"
-    )]
+    #[serde(default, deserialize_with = "deserialize_conditional_path_vec")]
     pub suppress_save_prompt: Vec<String>,
 }
 
@@ -225,25 +220,25 @@ pub struct GroupsConfig {
 /// startup command. They are not enforced for child processes, so they
 /// cannot serve as a security boundary. Configured values still parse and
 /// are surfaced via runtime warnings (see [`crate::command_blocking_deprecation`]).
-/// Prefer resource-based controls: filesystem deny rules, narrower filesystem
-/// grants, `unlink_protection`, and network policy.
+/// Prefer filesystem, network, and command policies: filesystem deny rules,
+/// narrower filesystem grants, `unlink_protection`, and network policy.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandsConfig {
     /// Startup-only command allowlist override. Not enforced for child
-    /// processes; prefer resource-based controls.
+    /// processes; prefer filesystem, network, and command policies.
     #[serde(default)]
     #[deprecated(
         since = "0.33.0",
-        note = "startup-only, not enforced for child processes; prefer resource-based controls"
+        note = "startup-only, not enforced for child processes; prefer filesystem, network, and command policies"
     )]
     pub allow: Vec<String>,
     /// Startup-only command denylist extension. Not enforced for child
-    /// processes; prefer resource-based controls.
+    /// processes; prefer filesystem, network, and command policies.
     #[serde(default)]
     #[deprecated(
         since = "0.33.0",
-        note = "startup-only, not enforced for child processes; prefer resource-based controls"
+        note = "startup-only, not enforced for child processes; prefer filesystem, network, and command policies"
     )]
     pub deny: Vec<String>,
 }
@@ -268,6 +263,10 @@ pub struct CustomCredentialDef {
     /// Mutually exclusive with `auth` — use one or the other.
     #[serde(default)]
     pub credential_key: Option<String>,
+    /// Broker credential names this route redeems from a caller-presented phantom.
+    /// Not honored with `aws_auth`/`spiffe`, whose handlers skip phantom resolution.
+    #[serde(default)]
+    pub redeem_phantoms: Vec<String>,
     /// Optional OAuth2 client_credentials configuration.
     /// When present, the proxy handles token exchange automatically.
     /// Mutually exclusive with `credential_key` — use one or the other.
@@ -324,6 +323,14 @@ pub struct CustomCredentialDef {
     /// `apple-password://`, or `file://`).
     #[serde(default)]
     pub env_var: Option<String>,
+
+    /// Template for the phantom token placed in `env_var`, with `{}` replaced by
+    /// the session token (e.g., "ghp_{}"), for clients that reject tokens
+    /// lacking a known prefix. The route then accepts only the rendered value.
+    /// A compatibility shim, not a per-route secret. Independent of
+    /// `credential_format`, which shapes the outbound real credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phantom_format: Option<String>,
 
     /// Optional L7 endpoint rules for method+path filtering.
     /// When non-empty, only matching method+path combinations are allowed.
@@ -489,28 +496,6 @@ fn default_inject_header() -> String {
     "Authorization".to_string()
 }
 
-/// Check if a character is a valid HTTP header token character.
-fn is_http_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || matches!(
-            c,
-            '!' | '#'
-                | '$'
-                | '%'
-                | '&'
-                | '\''
-                | '*'
-                | '+'
-                | '-'
-                | '.'
-                | '^'
-                | '_'
-                | '`'
-                | '|'
-                | '~'
-        )
-}
-
 /// Validate a credential key.
 ///
 /// Accepts either:
@@ -518,7 +503,9 @@ fn is_http_token_char(c: char) -> bool {
 /// - A 1Password `op://` URI (validated by `nono::keystore::validate_op_uri`)
 /// - A Bitwarden `bw://` URI (validated by `nono::keystore::validate_bw_uri`)
 /// - An Apple Passwords `apple-password://` URI
+/// - A `keyring://service/account` URI (validated by `nono::keystore::validate_keyring_uri`)
 /// - A `file://` URI pointing to an absolute path (validated by `nono::keystore::validate_file_uri`)
+/// - A `cmd://name` URI backed by a `credential_capture` entry (validated by `nono::keystore::validate_cmd_uri`)
 /// - An `env://` URI referencing a host environment variable (validated by `nono::keystore::validate_env_uri`)
 fn validate_credential_key(context_name: &str, key: &str) -> Result<()> {
     if key.is_empty() {
@@ -550,6 +537,13 @@ fn validate_credential_key(context_name: &str, key: &str) -> Result<()> {
                 context_name, e
             ))
         })
+    } else if nono::keystore::is_keyring_uri(key) {
+        nono::keystore::validate_keyring_uri(key).map_err(|e| {
+            NonoError::ProfileParse(format!(
+                "invalid keyring URI for custom credential '{}': {}",
+                context_name, e
+            ))
+        })
     } else if nono::keystore::is_file_uri(key) {
         nono::keystore::validate_file_uri(key).map_err(|e| {
             NonoError::ProfileParse(format!(
@@ -576,7 +570,8 @@ fn validate_credential_key(context_name: &str, key: &str) -> Result<()> {
         if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(NonoError::ProfileParse(format!(
                 "credential_key '{}' for custom credential '{}' must contain only \
-                 alphanumeric characters and underscores (or use op:// / bw:// / apple-password:// / file:// / env:// / cmd:// URI)",
+                 alphanumeric characters and underscores (or use op:// / bw:// / \
+                 apple-password:// / keyring:// / file:// / env:// / cmd:// URI)",
                 key, context_name
             )));
         }
@@ -584,11 +579,67 @@ fn validate_credential_key(context_name: &str, key: &str) -> Result<()> {
     }
 }
 
+/// Env var names nono sets itself; a formatted phantom must not overwrite them.
+fn is_reserved_phantom_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("NONO_")
+        || matches!(
+            upper.as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY" | "NODE_USE_ENV_PROXY"
+        )
+        || upper.ends_with("_BASE_URL")
+}
+
+/// Validate `phantom_format`: template shape, compatible auth mode, and a
+/// phantom env var that does not collide with nono's own.
+fn validate_phantom_format(name: &str, cred: &CustomCredentialDef) -> Result<()> {
+    let Some(ref fmt) = cred.phantom_format else {
+        return Ok(());
+    };
+    nono_proxy::token::PhantomTemplate::parse_route(fmt).map_err(|e| {
+        NonoError::ProfileParse(format!(
+            "custom credential '{name}': invalid phantom_format: {e}"
+        ))
+    })?;
+    if cred.credential_key.is_none() && cred.auth.is_none() {
+        return Err(NonoError::ProfileParse(format!(
+            "custom credential '{name}': 'phantom_format' requires 'credential_key' or 'auth' \
+             (not valid with 'aws_auth' or 'redeem_phantoms' alone)"
+        )));
+    }
+    let env_name = match (&cred.env_var, &cred.credential_key) {
+        (Some(ev), _) => Some(ev.clone()),
+        (None, Some(key)) if !key.contains("://") => Some(key.to_uppercase()),
+        // Matches the proxy's derivation for OAuth2 jwt-bearer assertion routes.
+        (None, None)
+            if cred
+                .auth
+                .as_ref()
+                .is_some_and(|a| a.client_assertion.is_some()) =>
+        {
+            Some(format!("{}_API_KEY", name.to_uppercase()))
+        }
+        _ => None,
+    };
+    let Some(ev) = env_name else {
+        return Err(NonoError::ProfileParse(format!(
+            "custom credential '{name}': 'phantom_format' needs an explicit 'env_var'"
+        )));
+    };
+    if is_reserved_phantom_env_var(&ev) {
+        return Err(NonoError::ProfileParse(format!(
+            "custom credential '{name}': 'phantom_format' cannot target reserved env var '{ev}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate a custom credential definition for security issues.
 ///
 /// Checks:
 /// - `credential_key` must be alphanumeric + underscores only, or a valid
-///   `op://` / `bw://` / `apple-password://` / `file://` / `env://` / `cmd://` URI
+///   `op://` / `bw://` / `apple-password://` / `keyring://` / `file://` / `env://`
+///   / `cmd://` URI
 /// - `upstream` must be HTTPS (or HTTP for loopback only)
 /// - Mode-specific validation:
 ///   - `header`: inject_header must be valid HTTP token; effective format (see field doc) must not contain CR/LF
@@ -625,17 +676,43 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
         )));
     }
 
+    // aws_auth/spiffe branch to dedicated handlers that never run the
+    // phantom-resolution loop, so redeem_phantoms would be silently ignored.
+    if !cred.redeem_phantoms.is_empty() && (cred.aws_auth.is_some() || cred.spiffe.is_some()) {
+        return Err(NonoError::ProfileParse(format!(
+            "custom credential '{}' sets 'redeem_phantoms' together with 'aws_auth' or \
+             'spiffe'; those use dedicated intercept handlers that do not resolve caller phantoms, \
+             so redeem_phantoms could not be honored — remove one",
+            name
+        )));
+    }
+
     // At least one auth mechanism must be set
     if cred.credential_key.is_none()
         && cred.auth.is_none()
         && cred.aws_auth.is_none()
         && cred.spiffe.is_none()
+        && cred.redeem_phantoms.is_empty()
     {
         return Err(NonoError::ProfileParse(format!(
             "custom credential '{}' must have either 'credential_key', 'auth', 'aws_auth', \
-             or 'spiffe' set",
+             'spiffe', or 'redeem_phantoms' set",
             name
         )));
+    }
+
+    for cred_name in &cred.redeem_phantoms {
+        if cred_name.is_empty()
+            || !cred_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        {
+            return Err(NonoError::ProfileParse(format!(
+                "custom credential '{}' has an invalid 'redeem_phantoms' entry '{}'; \
+                 names must be non-empty and contain only [A-Za-z0-9._+-]",
+                name, cred_name
+            )));
+        }
     }
 
     // Validate inject_header for SPIFFE routes (credential_key has its own validate_header_mode()).
@@ -654,6 +731,17 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
     // Validate aws_auth if present
     if let Some(ref aws) = cred.aws_auth {
         validate_aws_auth(name, aws)?;
+        nono_proxy::aws::endpoints::validate_aws_upstream(&cred.upstream, aws)
+            .map_err(|e| NonoError::ProfileParse(format!("custom credential '{}': {}", name, e)))?;
+    }
+
+    if let Some(ref policy) = cred.endpoint_policy {
+        validate_endpoint_policy_operations(
+            &format!("custom credential '{name}'"),
+            policy,
+            &cred.upstream,
+            cred.aws_auth.is_some(),
+        )?;
     }
 
     // Validate credential_key if present
@@ -666,14 +754,15 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
         if (nono::keystore::is_op_uri(key)
             || nono::keystore::is_bw_uri(key)
             || nono::keystore::is_apple_password_uri(key)
+            || nono::keystore::is_keyring_uri(key)
             || nono::keystore::is_file_uri(key)
             || nono::keystore::is_cmd_uri(key))
             && cred.env_var.is_none()
         {
             return Err(NonoError::ProfileParse(format!(
                 "env_var is required for custom credential '{}' when credential_key is a URI \
-                 manager reference (op://, bw://, apple-password://, file://, or cmd://); \
-                 set it to the SDK API key env var name (e.g., \"OPENAI_API_KEY\")",
+                 manager reference (op://, bw://, apple-password://, keyring://, file://, or \
+                 cmd://); set it to the SDK API key env var name (e.g., \"OPENAI_API_KEY\")",
                 name
             )));
         }
@@ -695,6 +784,8 @@ fn validate_custom_credential(name: &str, cred: &CustomCredentialDef) -> Result<
             )));
         }
     }
+
+    validate_phantom_format(name, cred)?;
 
     // Validate upstream URL (HTTPS required, HTTP only for loopback)
     validate_upstream_url(&cred.upstream, name)?;
@@ -743,7 +834,7 @@ fn validate_proxy_override(name: &str, cred: &CustomCredentialDef) -> Result<()>
                     name
                 )));
             }
-            if !header.chars().all(is_http_token_char) {
+            if !nono_proxy::config::is_http_header_token(header) {
                 return Err(NonoError::ProfileParse(format!(
                     "proxy.inject_header '{}' for custom credential '{}' contains invalid characters; \
                      header names must be valid HTTP tokens (alphanumeric and !#$%&'*+-.^_`|~)",
@@ -853,9 +944,12 @@ fn validate_proxy_override(name: &str, cred: &CustomCredentialDef) -> Result<()>
 /// - `client_id` must not be empty
 /// - `client_secret` must not be empty and must be a credential reference
 ///   (env://, file://, op://, bw://, apple-password://) or plain value
+/// - `extra_params` must not repeat a parameter nono sets
 fn validate_oauth2_auth(name: &str, auth: &OAuth2Config) -> Result<()> {
     // Validate token_url — same rules as upstream URL (HTTPS or loopback HTTP)
     validate_upstream_url(&auth.token_url, &format!("{}/auth.token_url", name))?;
+    nono_proxy::config::validate_oauth2_extra_params(&auth.extra_params)
+        .map_err(|e| NonoError::ProfileParse(format!("custom credential '{}': {}", name, e)))?;
 
     // When using client_assertion, client_id/client_secret are not required,
     // but the assertion config itself must have valid fields.
@@ -904,6 +998,53 @@ fn validate_oauth2_auth(name: &str, auth: &OAuth2Config) -> Result<()> {
     Ok(())
 }
 
+/// `operations` rules need `aws_auth` or an AWS upstream and must use the
+/// restricted glob charset. Warns when a default-allow policy has no
+/// deny/approve rule that matches `Unknown`, since an unidentifiable request
+/// would then be allowed.
+fn validate_endpoint_policy_operations(
+    subject: &str,
+    policy: &nono_proxy::config::EndpointPolicyConfig,
+    upstream: &str,
+    has_aws_auth: bool,
+) -> Result<()> {
+    let mut has_operations = false;
+    for rule in policy
+        .deny
+        .iter()
+        .chain(&policy.approve)
+        .chain(&policy.allow)
+    {
+        let Some(ops) = &rule.operations else {
+            continue;
+        };
+        has_operations = true;
+        nono_proxy::aws::endpoints::validate_operations_upstream(upstream, has_aws_auth)
+            .map_err(|e| NonoError::ProfileParse(format!("{subject}: {e}")))?;
+        nono_proxy::config::compile_operation_globs(ops)
+            .map_err(|e| NonoError::ProfileParse(format!("{subject}: {e}")))?;
+    }
+    if has_operations
+        && policy.default.decision == nono_proxy::config::EndpointPolicyDecision::Allow
+    {
+        let unknown_restricted = policy
+            .deny
+            .iter()
+            .chain(&policy.approve)
+            .filter_map(|r| r.operations.as_ref())
+            .any(|ops| nono_proxy::config::operations_match_unknown(ops));
+        if !unknown_restricted {
+            tracing::warn!(
+                "{} uses default: allow with operations rules but nothing \
+                 denies or approves the 'Unknown' operation; requests whose operation cannot \
+                 be determined will be allowed. Prefer default: deny with allow rules.",
+                subject
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Validate AWS SigV4 signing configuration subfields.
 ///
 /// - `profile`: non-empty, no whitespace (whitespace breaks the AWS INI config
@@ -920,6 +1061,18 @@ fn validate_aws_auth(name: &str, aws: &nono_proxy::config::AwsAuthConfig) -> Res
              with no whitespace; omit the field to use the default credential chain",
             name
         )));
+    }
+
+    if let Some(ref profiles) = aws.profiles {
+        if aws.profile.is_some() {
+            return Err(NonoError::ProfileParse(format!(
+                "custom credential '{}' cannot set both aws_auth.profile and \
+                 aws_auth.profiles; list every allowed profile in profiles",
+                name
+            )));
+        }
+        nono_proxy::config::validate_aws_auth_profiles(profiles)
+            .map_err(|e| NonoError::ProfileParse(format!("custom credential '{}': {}", name, e)))?;
     }
 
     if let Some(ref region) = aws.region
@@ -958,7 +1111,7 @@ fn validate_header_name(cred_name: &str, header: &str) -> Result<()> {
             cred_name
         )));
     }
-    if !header.chars().all(is_http_token_char) {
+    if !nono_proxy::config::is_http_header_token(header) {
         return Err(NonoError::ProfileParse(format!(
             "inject_header '{}' for custom credential '{}' contains invalid characters; \
              header names must be valid HTTP tokens (alphanumeric and !#$%&'*+-.^_`|~)",
@@ -976,7 +1129,7 @@ fn validate_header_mode(name: &str, cred: &CustomCredentialDef) -> Result<()> {
             name
         )));
     }
-    if !cred.inject_header.chars().all(is_http_token_char) {
+    if !nono_proxy::config::is_http_header_token(&cred.inject_header) {
         return Err(NonoError::ProfileParse(format!(
             "inject_header '{}' for custom credential '{}' contains invalid characters; \
              header names must be valid HTTP tokens (alphanumeric and !#$%&'*+-.^_`|~)",
@@ -1129,6 +1282,122 @@ fn validate_profile_custom_credentials(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
+/// Map capability-manifest `credentials[]` into the CLI activation list and
+/// custom route map used by the reverse proxy.
+///
+/// Every entry's name is added to the activation list. Entries whose names are
+/// **not** built-in network-policy services are converted into
+/// [`CustomCredentialDef`] (the inverse of `profile show --format manifest`)
+/// and validated with the same rules as profile `custom_credentials`.
+///
+/// Built-in names keep embedded network-policy routes — inline
+/// upstream/source fields on those entries are ignored so built-in behavior is
+/// unchanged.
+#[must_use = "manifest credential mapping result must be handled"]
+pub(crate) fn credentials_from_manifest(
+    credentials: &[nono::manifest::Credential],
+    builtin_credential_names: &HashSet<String>,
+) -> Result<(Vec<String>, HashMap<String, CustomCredentialDef>)> {
+    let mut names = Vec::with_capacity(credentials.len());
+    let mut custom = HashMap::new();
+
+    for cred in credentials {
+        let name = cred.name.as_str().to_string();
+        if names.iter().any(|existing| existing == &name) {
+            return Err(NonoError::ConfigParse(format!(
+                "duplicate credential name '{name}' in manifest credentials[]"
+            )));
+        }
+        names.push(name.clone());
+
+        if builtin_credential_names.contains(&name) {
+            continue;
+        }
+
+        let custom_def = custom_credential_from_manifest_entry(cred);
+        validate_custom_credential(&name, &custom_def)?;
+        custom.insert(name, custom_def);
+    }
+
+    Ok((names, custom))
+}
+
+/// Convert one manifest credential entry into a profile-side custom route.
+///
+/// Manifest credentials always carry a static `source` (OAuth2 / aws_auth /
+/// spiffe are not representable in the capability-manifest schema yet).
+fn custom_credential_from_manifest_entry(cred: &nono::manifest::Credential) -> CustomCredentialDef {
+    let (
+        inject_mode,
+        inject_header,
+        credential_format,
+        path_pattern,
+        path_replacement,
+        query_param_name,
+    ) = match &cred.inject {
+        Some(inject) => {
+            let inject_mode = match inject.mode {
+                nono::manifest::InjectMode::Header => InjectMode::Header,
+                nono::manifest::InjectMode::UrlPath => InjectMode::UrlPath,
+                nono::manifest::InjectMode::QueryParam => InjectMode::QueryParam,
+                nono::manifest::InjectMode::BasicAuth => InjectMode::BasicAuth,
+            };
+            (
+                inject_mode,
+                inject.header.clone(),
+                Some(inject.format.clone()),
+                inject.path_pattern.clone(),
+                inject.path_replacement.clone(),
+                inject.query_param_name.clone(),
+            )
+        }
+        None => (
+            InjectMode::Header,
+            default_inject_header(),
+            None,
+            None,
+            None,
+            None,
+        ),
+    };
+
+    let endpoint_rules = cred
+        .endpoint_rules
+        .iter()
+        .map(|rule| nono_proxy::config::EndpointRule {
+            method: rule.method.as_str().to_string(),
+            path: rule.path.as_str().into(),
+        })
+        .collect();
+
+    CustomCredentialDef {
+        upstream: cred.upstream.as_str().to_string(),
+        credential_key: Some(cred.source.as_str().to_string()),
+        redeem_phantoms: Vec::new(),
+        auth: None,
+        inject_mode,
+        inject_header,
+        credential_format,
+        path_pattern,
+        path_replacement,
+        query_param_name,
+        proxy: None,
+        env_var: cred
+            .env_var
+            .as_ref()
+            .map(|value| value.as_str().to_string()),
+        phantom_format: None,
+        endpoint_rules,
+        endpoint_policy: None,
+        tls_ca: None,
+        tls_client_cert: None,
+        tls_client_key: None,
+        aws_auth: None,
+        spiffe: None,
+        rate_limit: None,
+    }
+}
+
 #[must_use = "network.no_proxy validation result must be handled"]
 fn validate_profile_no_proxy(profile: &Profile) -> Result<()> {
     for entry in &profile.network.no_proxy {
@@ -1146,6 +1415,71 @@ fn validate_profile_no_proxy(profile: &Profile) -> Result<()> {
         &profile.network.no_proxy,
         &profile.network.allow_domain,
     )
+}
+
+/// Reject out-of-range `diagnostics.network_denial_audit` values at load time,
+/// so a bad profile fails fast instead of at launch.
+fn validate_profile_network_denial_audit(profile: &Profile) -> Result<()> {
+    NetworkDenialAuditLimits::resolve(profile.diagnostics.network_denial_audit, None, None)
+        .map(|_| ())
+}
+
+/// Validate `environment.allow_vars`/`deny_vars` and
+/// `diagnostics.redaction.extra_env_vars` glob patterns.
+fn validate_profile_env_var_patterns(profile: &Profile) -> Result<()> {
+    let redaction_vars = &profile.diagnostics.redaction.extra_env_vars;
+    if !redaction_vars.is_empty()
+        && let Some(err) = crate::exec_strategy::validate_env_var_patterns(
+            redaction_vars,
+            "diagnostics.redaction.extra_env_vars",
+        )
+    {
+        return Err(NonoError::ProfileParse(err));
+    }
+    let Some(env_config) = profile.environment.as_ref() else {
+        return Ok(());
+    };
+    if let Some(allow_vars) = env_config.allow_vars.as_ref()
+        && let Some(err) = crate::exec_strategy::validate_env_var_patterns(allow_vars, "allow_vars")
+    {
+        return Err(NonoError::ProfileParse(err));
+    }
+    if !env_config.deny_vars.is_empty()
+        && let Some(err) =
+            crate::exec_strategy::validate_env_var_patterns(&env_config.deny_vars, "deny_vars")
+    {
+        return Err(NonoError::ProfileParse(err));
+    }
+    Ok(())
+}
+
+/// Validate `network.allow_domain`/`deny_domain` hostname patterns, and
+/// `operations` rules in `allow_domain` endpoint policies.
+fn validate_profile_domain_patterns(profile: &Profile) -> Result<()> {
+    for entry in &profile.network.allow_domain {
+        nono::net_filter::validate_host_pattern(entry.domain()).map_err(|err| {
+            NonoError::ProfileParse(format!("network.allow_domain entry invalid: {err}"))
+        })?;
+        if let AllowDomainEntry::WithEndpoints {
+            domain,
+            endpoint_policy: Some(policy),
+            ..
+        } = entry
+        {
+            validate_endpoint_policy_operations(
+                &format!("network.allow_domain entry '{domain}'"),
+                &policy.to_proxy(),
+                &format!("https://{domain}"),
+                false,
+            )?;
+        }
+    }
+    for pattern in &profile.network.deny_domain {
+        nono::net_filter::validate_host_pattern(pattern).map_err(|err| {
+            NonoError::ProfileParse(format!("network.deny_domain entry invalid: {err}"))
+        })?;
+    }
+    Ok(())
 }
 
 #[must_use = "network.no_proxy allow_domain conflict validation result must be handled"]
@@ -1318,7 +1652,7 @@ fn validate_credential_capture_entries(profile: &Profile) -> Result<()> {
 }
 
 fn is_safe_capture_header_name(name: &str) -> bool {
-    if name.is_empty() || !name.chars().all(is_http_token_char) {
+    if !nono_proxy::config::is_http_header_token(name) {
         return false;
     }
     !matches!(
@@ -1554,8 +1888,15 @@ where
 /// Can be either a plain hostname string (backward compatible, CONNECT tunnel)
 /// or an object with a domain and endpoint rules (requires TLS interception
 /// for L7 method+path filtering).
+///
+/// Unknown keys are rejected, so a misspelled `endpoint_policy` cannot turn
+/// the entry into an unrestricted domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a domain string, or an object with `domain` and optionally one of `endpoints` or `endpoint_policy` (no other keys)"
+)]
 pub enum AllowDomainEntry {
     /// Plain hostname — allowed via CONNECT tunnel without L7 inspection.
     Plain(String),
@@ -1564,9 +1905,56 @@ pub enum AllowDomainEntry {
     /// are allowed (default-deny).
     WithEndpoints {
         domain: String,
-        #[serde(default)]
+        /// Allow-list shorthand: matching requests are allowed, everything
+        /// else is denied. Mutually exclusive with `endpoint_policy`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         endpoints: Vec<nono_proxy::config::EndpointRule>,
+        /// Explicit `allow`/`deny`/`approve` policy, the same shape credential
+        /// routes use. Mutually exclusive with `endpoints`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_policy: Option<AllowDomainEndpointPolicy>,
     },
+}
+
+/// `endpoint_policy` on an `allow_domain` entry. The same shape as a credential
+/// route's policy, except that an omitted `default` stays unset so profile
+/// inheritance can tell it apart from an explicit one; it means `deny` when
+/// the policy is enforced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowDomainEndpointPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<nono_proxy::config::EndpointPolicyDefault>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<nono_proxy::config::EndpointPolicyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approve: Vec<nono_proxy::config::EndpointPolicyRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<nono_proxy::config::EndpointPolicyRule>,
+}
+
+impl AllowDomainEndpointPolicy {
+    /// The policy the proxy enforces.
+    #[must_use]
+    pub fn to_proxy(&self) -> nono_proxy::config::EndpointPolicyConfig {
+        nono_proxy::config::EndpointPolicyConfig {
+            default: self.default.clone().unwrap_or_default(),
+            deny: self.deny.clone(),
+            approve: self.approve.clone(),
+            allow: self.allow.clone(),
+        }
+    }
+}
+
+impl From<nono_proxy::config::EndpointPolicyConfig> for AllowDomainEndpointPolicy {
+    fn from(policy: nono_proxy::config::EndpointPolicyConfig) -> Self {
+        Self {
+            default: Some(policy.default),
+            deny: policy.deny,
+            approve: policy.approve,
+            allow: policy.allow,
+        }
+    }
 }
 
 impl AllowDomainEntry {
@@ -1575,6 +1963,24 @@ impl AllowDomainEntry {
         match self {
             Self::Plain(s) => s,
             Self::WithEndpoints { domain, .. } => domain,
+        }
+    }
+
+    /// `true` when the entry restricts method+path and so needs TLS
+    /// interception.
+    pub fn has_endpoint_restrictions(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::WithEndpoints {
+                endpoints,
+                endpoint_policy,
+                ..
+            } => {
+                !endpoints.is_empty()
+                    || endpoint_policy
+                        .as_ref()
+                        .is_some_and(|policy| !policy.to_proxy().allows_all_without_l7())
+            }
         }
     }
 }
@@ -1601,42 +2007,25 @@ pub struct NetworkConfig {
     pub network_profile: InheritableValue<String>,
     /// Additional domains to allow through the proxy (on top of profile hosts).
     /// Entries can be plain hostname strings or objects with endpoint rules.
-    /// Canonical profile key: `allow_domain` (legacy `proxy_allow` and
-    /// `allow_proxy` are also accepted).
-    /// ALIAS(canonical="allow_domain", introduced="v0.0.0", remove_by="indefinite", issue="#415")
-    #[serde(
-        default,
-        rename = "allow_domain",
-        alias = "proxy_allow",
-        alias = "allow_proxy"
-    )]
+    #[serde(default, rename = "allow_domain")]
     pub allow_domain: Vec<AllowDomainEntry>,
     /// Domains to deny through the proxy regardless of the allowlist.
     /// Supports the same wildcard syntax as `allow_domain` (e.g. `*.ads.example.com`).
     #[serde(default)]
     pub deny_domain: Vec<String>,
     /// Credential services to enable via reverse proxy.
-    /// Canonical profile key: `credentials` (legacy `proxy_credentials` accepted).
     ///
     /// When `None` (absent from profile), inherits parent credentials during merge.
     /// When `Some([])` (explicitly set to empty array), overrides parent to disable
     /// all inherited credential routes.
-    /// ALIAS(canonical="credentials", introduced="v0.0.0", remove_by="indefinite", issue="#415")
     #[serde(
         default,
         rename = "credentials",
-        alias = "proxy_credentials",
         skip_serializing_if = "Option::is_none"
     )]
     pub credentials: Option<Vec<String>>,
     /// Localhost TCP IPC (`--open-port`). **`0`**: macOS only, means `localhost:*` outbound.
-    /// ALIAS(canonical="open_port", introduced="v0.0.0", remove_by="indefinite", issue="#415")
-    #[serde(
-        default,
-        rename = "open_port",
-        alias = "port_allow",
-        alias = "allow_port"
-    )]
+    #[serde(default, rename = "open_port")]
     pub open_port: Vec<u16>,
     /// Inclusive port ranges for bidirectional localhost TCP IPC (connect + bind).
     /// Multiple ranges are supported. Example: `[[3000, 3010], [8000, 8100]]`.
@@ -1676,17 +2065,36 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub tls_intercept: Option<TlsInterceptConfig>,
     /// Upstream proxy address (host:port) for enterprise proxy passthrough.
-    /// Canonical profile key: `upstream_proxy` (legacy `external_proxy`
-    /// accepted).
-    /// ALIAS(canonical="upstream_proxy", introduced="v0.0.0", remove_by="indefinite", issue="#415")
-    #[serde(default, rename = "upstream_proxy", alias = "external_proxy")]
+    #[serde(default, rename = "upstream_proxy")]
     pub upstream_proxy: Option<String>,
     /// Hosts to bypass the upstream proxy and route directly.
-    /// Canonical profile key: `upstream_bypass` (legacy
-    /// `external_proxy_bypass` accepted).
-    /// ALIAS(canonical="upstream_bypass", introduced="v0.0.0", remove_by="indefinite", issue="#415")
-    #[serde(default, rename = "upstream_bypass", alias = "external_proxy_bypass")]
+    #[serde(default, rename = "upstream_bypass")]
     pub upstream_bypass: Vec<String>,
+    /// Where runtime host-approval prompts are sent when a CONNECT target is not
+    /// on the allowlist.
+    ///
+    /// A named backend here (e.g. `terminal`, `webhook`, or a `chain`)
+    /// answers the prompt; an approved host is tunnelled, a denied one gets a
+    /// 403. For `run`, `shell`, and standalone `proxy`, a non-empty map
+    /// activates the proxy even with an empty allowlist, provided
+    /// `network.block` is false or omitted and `--block-net` is absent. The
+    /// empty allowlist then requires approval rather than allowing all hosts. Both hard-block forms conflict with
+    /// configured approval backends and are rejected; approvals cannot lift
+    /// a block. `--allow-net` clears these profile approval settings. Explicit host denies and metadata /
+    /// link-local SSRF protection cannot be overridden by approval.
+    /// Empty (default) keeps the existing static-policy behavior: a not-allowed
+    /// host is denied immediately with no prompt. Uses the same
+    /// [`ApprovalBackendConfig`] shape as `security.approval_backends`.
+    /// Session-scoped "Always allow"/"Always deny" answers suppress re-prompting
+    /// for the rest of the session.
+    #[serde(default)]
+    pub approval_backends: BTreeMap<String, ApprovalBackendConfig>,
+    /// Which entry in `approval_backends` answers host-approval prompts by
+    /// default. `None` (default) means no prompt unless `approval_backends` is
+    /// set, in which case a default must be resolvable (we fail rather than
+    /// guess).
+    #[serde(default)]
+    pub approval_defaults: Option<ApprovalDefaultsConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1818,8 +2226,11 @@ pub struct HooksConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionHook {
-    /// Absolute path to the hook script.
-    /// Must be an executable regular file. Validated at execution time.
+    /// Path to the hook script.
+    /// Supports the same `$WORKDIR`/`$HOME`/`$TMPDIR`/XDG/etc. variable
+    /// expansion as other profile paths (see `expand_vars`); the expanded
+    /// result must be an absolute path. Must be an executable regular file.
+    /// Expanded and validated at execution time.
     pub script: PathBuf,
 
     /// Optional timeout in seconds.
@@ -1987,6 +2398,148 @@ pub struct DiagnosticsConfig {
     /// `forbidden-exec-sugid`, from post-run output.
     #[serde(default)]
     pub suppress_system_services: Vec<String>,
+
+    /// Extra redaction applied to diagnostic and audit output.
+    #[serde(default)]
+    pub redaction: RedactionConfig,
+
+    /// Budget for recording denied network syscalls individually.
+    #[serde(default)]
+    pub network_denial_audit: NetworkDenialAuditConfig,
+}
+
+/// Default sustained rate of individually recorded network denials.
+pub const NETWORK_DENIAL_AUDIT_DEFAULT_RATE: u32 = 20;
+/// Default burst of individually recorded network denials.
+pub const NETWORK_DENIAL_AUDIT_DEFAULT_BURST: u32 = 50;
+/// Hard ceiling on the sustained rate. Bounds worst-case memory growth from
+/// a denial flood, whatever a profile or flag asks for.
+pub const NETWORK_DENIAL_AUDIT_MAX_RATE: u32 = 1_000;
+/// Hard ceiling on the burst, for the same reason.
+pub const NETWORK_DENIAL_AUDIT_MAX_BURST: u32 = 10_000;
+
+/// Profile-supplied budget for individually recording denied network syscalls.
+///
+/// This is output hygiene, not enforcement: a denied syscall is always denied,
+/// and an allowed one never consumes budget. The budget only bounds how many
+/// denials are written individually to the audit trail and diagnostics.
+/// Denials beyond it are counted and reported in one summary audit event, so
+/// suppression is never silent. Unset fields use the defaults; set fields must
+/// be between 1 and the ceilings above.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkDenialAuditConfig {
+    /// Sustained number of denials recorded individually per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_sec: Option<u32>,
+    /// Number of denials that may be recorded individually in one burst.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<u32>,
+}
+
+/// Validated, resolved network-denial audit budget.
+///
+/// Only consumed by the Linux seccomp supervisor; other platforms still
+/// parse and validate it so a profile behaves the same everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkDenialAuditLimits {
+    pub rate_per_sec: u32,
+    pub burst: u32,
+}
+
+impl Default for NetworkDenialAuditLimits {
+    fn default() -> Self {
+        Self {
+            rate_per_sec: NETWORK_DENIAL_AUDIT_DEFAULT_RATE,
+            burst: NETWORK_DENIAL_AUDIT_DEFAULT_BURST,
+        }
+    }
+}
+
+/// Where a candidate value came from, so errors can name it.
+enum DenialAuditSource {
+    Cli(&'static str),
+    Profile(&'static str),
+}
+
+fn check_denial_audit_value(value: u32, max: u32, source: DenialAuditSource) -> Result<u32> {
+    if (1..=max).contains(&value) {
+        return Ok(value);
+    }
+    match source {
+        DenialAuditSource::Cli(flag) => Err(NonoError::ConfigParse(format!(
+            "{flag} must be between 1 and {max}, got {value}"
+        ))),
+        DenialAuditSource::Profile(key) => Err(NonoError::ProfileParse(format!(
+            "{key} must be between 1 and {max}, got {value}"
+        ))),
+    }
+}
+
+impl NetworkDenialAuditLimits {
+    /// Resolve the budget. Precedence is CLI flag, then profile, then the
+    /// default. Every explicitly set value is validated, wherever it came from.
+    pub fn resolve(
+        profile: NetworkDenialAuditConfig,
+        cli_rate: Option<u32>,
+        cli_burst: Option<u32>,
+    ) -> Result<Self> {
+        let rate_per_sec = match (cli_rate, profile.rate_per_sec) {
+            (Some(v), _) => check_denial_audit_value(
+                v,
+                NETWORK_DENIAL_AUDIT_MAX_RATE,
+                DenialAuditSource::Cli("--network-denial-audit-rate"),
+            )?,
+            (None, Some(v)) => check_denial_audit_value(
+                v,
+                NETWORK_DENIAL_AUDIT_MAX_RATE,
+                DenialAuditSource::Profile("diagnostics.network_denial_audit.rate_per_sec"),
+            )?,
+            (None, None) => NETWORK_DENIAL_AUDIT_DEFAULT_RATE,
+        };
+        let burst = match (cli_burst, profile.burst) {
+            (Some(v), _) => check_denial_audit_value(
+                v,
+                NETWORK_DENIAL_AUDIT_MAX_BURST,
+                DenialAuditSource::Cli("--network-denial-audit-burst"),
+            )?,
+            (None, Some(v)) => check_denial_audit_value(
+                v,
+                NETWORK_DENIAL_AUDIT_MAX_BURST,
+                DenialAuditSource::Profile("diagnostics.network_denial_audit.burst"),
+            )?,
+            (None, None) => NETWORK_DENIAL_AUDIT_DEFAULT_BURST,
+        };
+        Ok(Self {
+            rate_per_sec,
+            burst,
+        })
+    }
+}
+
+/// Profile-supplied additions to the output redaction policy.
+///
+/// This is output hygiene, not enforcement: it changes what nono writes into
+/// diagnostics and audit records, and never what the sandboxed child can
+/// read. Entries are add-only — a profile can widen redaction but cannot
+/// stop a secure default from being redacted. Removing a default still
+/// requires `[redaction].unsafe_redaction_overrides` in user config.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedactionConfig {
+    /// Environment variable name patterns whose values are replaced with
+    /// `[REDACTED]` in diagnostics and audit records.
+    ///
+    /// Uses the same glob syntax as `environment.deny_vars` (`"DEPLOY_TOKEN"`,
+    /// `"ACME_*"`, `"*_SECRET"`) and is matched case-insensitively against the
+    /// whole variable name. Inherited additively through `extends`.
+    ///
+    /// Sharing the grammar with `deny_vars` does not mean sharing entries:
+    /// only an exact `deny_vars` name is derived as a redaction, so a wildcard
+    /// deny whose matches should also be scrubbed belongs here as well.
+    #[serde(default)]
+    pub extra_env_vars: Vec<String>,
 }
 
 /// Which sandboxing mechanism nono should install on Linux.
@@ -2025,6 +2578,87 @@ pub struct LinuxConfig {
     /// Which sandboxing mechanism to use. Defaults to `auto`.
     #[serde(default)]
     pub sandbox_policy: Option<LinuxSandboxPolicy>,
+    /// Opt-in namespace isolation (NEP-0004). Every field defaults off.
+    #[serde(default, skip_serializing_if = "LinuxIsolateConfig::is_empty")]
+    pub isolate: LinuxIsolateConfig,
+}
+
+/// Opt-in Linux namespace isolation (NEP-0004).
+///
+/// Every field defaults off and is permanently opt-in. Boolean fields merge by
+/// logical OR across profile layers and the CLI, like `network.block`: any
+/// layer can turn a namespace on, and no layer can turn one off.
+/// `extra_masks` merges by deduplicated append, so no layer can remove a mask.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxIsolateConfig {
+    /// New user + network namespace containing only loopback. Egress is
+    /// possible only through the session proxy bridge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
+    /// Allow TCP bind and connect on any port inside the isolated network
+    /// namespace's own loopback. Requires `network`. Egress stays proxy-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loopback: bool,
+    /// New IPC namespace (SysV IPC and POSIX message queues).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipc: bool,
+    /// New UTS namespace (hostname and domain name).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uts: bool,
+    /// New mount namespace with nono's default masks over host IPC endpoints
+    /// (`$XDG_RUNTIME_DIR`, the D-Bus system bus, container runtime sockets)
+    /// and a private, per-session `/tmp`. Granted paths are re-bound through
+    /// the masks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mounts: bool,
+    /// Additional paths to mask. Additive only: no layer can remove a default
+    /// or inherited mask. Requires `mounts`. Paths support variable expansion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_masks: Vec<String>,
+}
+
+impl LinuxIsolateConfig {
+    /// Whether no namespace is requested.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.network
+            && !self.loopback
+            && !self.ipc
+            && !self.uts
+            && !self.mounts
+            && self.extra_masks.is_empty()
+    }
+
+    /// OR-merge: the result requests every namespace either side requests,
+    /// and every mask either side lists.
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            network: self.network || other.network,
+            loopback: self.loopback || other.loopback,
+            ipc: self.ipc || other.ipc,
+            uts: self.uts || other.uts,
+            mounts: self.mounts || other.mounts,
+            extra_masks: dedup_append(&self.extra_masks, &other.extra_masks),
+        }
+    }
+
+    /// Short names of the requested namespaces, for diagnostics.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn labels(&self) -> Vec<&'static str> {
+        [
+            (self.network, "net"),
+            (self.loopback, "loopback"),
+            (self.ipc, "ipc"),
+            (self.uts, "uts"),
+            (self.mounts, "mounts"),
+        ]
+        .into_iter()
+        .filter_map(|(on, label)| on.then_some(label))
+        .collect()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2052,15 +2686,16 @@ pub struct WorkdirConfig {
 
 /// Security configuration — process-level isolation knobs.
 ///
-/// The legacy `groups` and `allowed_commands` fields were removed in phase 2
-/// of #594. Policy group membership now lives in `Profile.groups.include`
-/// (written by `merge_implicit_default_groups` at load time). Command
-/// allowlists live in `Profile.commands.allow`. Legacy JSON keys still
-/// deserialize via `deprecated_schema::RawSecurityConfig` and drain into
-/// those canonical sections.
+/// Policy group membership lives in `Profile.groups.include` (written by
+/// `merge_implicit_default_groups` at load time). Command allowlists live
+/// in `Profile.commands.allow`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
+    /// Authenticate named IPC callers against the owning nono session.
+    /// Opt-in; requires SO_PEERPIDFD on Linux (kernel 6.5+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_socket_auth: Option<bool>,
     /// Signal isolation mode. Controls whether the sandboxed process can signal
     /// other processes. When `None`, inherits from the base profile during merge
     /// (defaults to `Isolated` if no base sets it).
@@ -2081,6 +2716,21 @@ pub struct SecurityConfig {
     /// the sandbox is static — no seccomp interception, no PTY mux, no prompts.
     #[serde(default)]
     pub capability_elevation: Option<bool>,
+    /// Where supervised-mode file/capability approval prompts are sent.
+    ///
+    /// A named backend here (e.g. a `webhook`) answers the prompts instead of
+    /// the terminal. This is kept separate from `command_policies` on purpose:
+    /// setting it does NOT activate the command-mediation runtime. Empty (default)
+    /// keeps the interactive terminal prompt. Uses the same
+    /// [`ApprovalBackendConfig`] shape as `command_policies.approval_backends`.
+    #[serde(default)]
+    pub approval_backends: BTreeMap<String, ApprovalBackendConfig>,
+    /// Which entry in `approval_backends` to use by default. `backend` names it.
+    /// `None` (default) means no override: the terminal prompt is used unless
+    /// `approval_backends` is set, in which case a default must be resolvable
+    /// (we fail rather than guess).
+    #[serde(default)]
+    pub approval_defaults: Option<ApprovalDefaultsConfig>,
     /// WSL2 proxy fallback policy. Controls behavior when ProxyOnly network
     /// mode cannot be kernel-enforced on WSL2 (seccomp notify returns EBUSY).
     /// Default: `error` — refuse to run. Set to `insecure_proxy` to allow
@@ -2109,6 +2759,179 @@ pub struct RollbackConfig {
     pub exclude_globs: Vec<String>,
 }
 
+/// Whether session recordings capture what is typed into the session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionRecordingInput {
+    On,
+    Off,
+}
+
+/// Session terminal recording (NEP-0010 §7).
+///
+/// Every field can only raise recording when profiles are merged: a child
+/// profile can turn recording on, make it required, capture input, raise the
+/// size limit or add a destination, but never undo what a base profile set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRecordingConfig {
+    /// Record the session's terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Stop the session rather than run it unrecorded. Implies `enabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    /// Capture input (`on`) or only mark that input happened (`off`).
+    /// Defaults to `on` for terminal sessions and `off` for pipe sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<SessionRecordingInput>,
+    /// Uncompressed size at which the recording stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Extra copy of the finished recording, plus a chunk manifest, written
+    /// outside the sandbox. Relative paths resolve against the launch
+    /// directory. Implies `enabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Upload chunks to a receiver as they close. Implies `enabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<SessionRecordingDelivery>,
+}
+
+/// Where and how recording chunks are delivered (NEP-0010 §6.1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRecordingDelivery {
+    /// `platform`: the platform this host is enrolled with.
+    pub receiver: String,
+    /// Fail the session when chunks cannot be delivered by session end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+    /// How long session end waits for undelivered chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_timeout_secs: Option<u64>,
+}
+
+/// The only receiver supported so far.
+pub const RECORDING_RECEIVER_PLATFORM: &str = "platform";
+/// Upper bound for `delivery.flush_timeout_secs`.
+pub const RECORDING_MAX_FLUSH_TIMEOUT_SECS: u64 = 600;
+
+impl SessionRecordingDelivery {
+    fn merge(base: Option<Self>, child: Option<Self>) -> Option<Self> {
+        match (base, child) {
+            (None, None) => None,
+            (Some(only), None) | (None, Some(only)) => Some(only),
+            // The base receiver stays; the child can make it required or
+            // wait longer, never less.
+            (Some(base), Some(child)) => Some(Self {
+                receiver: base.receiver,
+                required: if base.required == Some(true) || child.required == Some(true) {
+                    Some(true)
+                } else {
+                    child.required.or(base.required)
+                },
+                flush_timeout_secs: match (base.flush_timeout_secs, child.flush_timeout_secs) {
+                    (Some(base), Some(child)) => Some(base.max(child)),
+                    (base, child) => child.or(base),
+                },
+            }),
+        }
+    }
+}
+
+impl SessionRecordingConfig {
+    /// Whether this block turns recording on.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled == Some(true)
+            || self.required == Some(true)
+            || self.file.is_some()
+            || self.delivery.is_some()
+    }
+
+    /// Merge a child block onto a base block. Settings can only be raised.
+    pub fn merge(base: Option<Self>, child: Option<Self>) -> Option<Self> {
+        let (base, child) = match (base, child) {
+            (None, None) => return None,
+            (Some(only), None) | (None, Some(only)) => return Some(only),
+            (Some(base), Some(child)) => (base, child),
+        };
+        let raise = |base: Option<bool>, child: Option<bool>| {
+            if base == Some(true) || child == Some(true) {
+                Some(true)
+            } else {
+                child.or(base)
+            }
+        };
+        let input = match (base.input, child.input) {
+            (Some(SessionRecordingInput::On), _) | (_, Some(SessionRecordingInput::On)) => {
+                Some(SessionRecordingInput::On)
+            }
+            (base, child) => child.or(base),
+        };
+        Some(Self {
+            enabled: raise(base.enabled, child.enabled),
+            required: raise(base.required, child.required),
+            input,
+            max_bytes: match (base.max_bytes, child.max_bytes) {
+                (Some(base), Some(child)) => Some(base.max(child)),
+                (base, child) => child.or(base),
+            },
+            // A base profile's destination cannot be replaced.
+            file: base.file.or(child.file),
+            delivery: SessionRecordingDelivery::merge(base.delivery, child.delivery),
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        let invalid = |reason: &str| {
+            Err(NonoError::ProfileParse(format!(
+                "invalid session_recording: {reason}"
+            )))
+        };
+        if self.enabled == Some(false) && self.required == Some(true) {
+            return invalid("`required: true` cannot be combined with `enabled: false`");
+        }
+        if self.enabled == Some(false) && self.file.is_some() {
+            return invalid("`file` cannot be combined with `enabled: false`");
+        }
+        if self.max_bytes == Some(0) {
+            return invalid("`max_bytes` must be greater than zero");
+        }
+        if self
+            .file
+            .as_deref()
+            .is_some_and(|file| file.trim().is_empty())
+        {
+            return invalid("`file` must not be empty");
+        }
+        if let Some(delivery) = self.delivery.as_ref() {
+            if self.enabled == Some(false) {
+                return invalid("`delivery` cannot be combined with `enabled: false`");
+            }
+            if delivery.receiver != RECORDING_RECEIVER_PLATFORM {
+                return invalid(
+                    "`delivery.receiver` must be \"platform\" (the platform this host is enrolled with)",
+                );
+            }
+            if delivery
+                .flush_timeout_secs
+                .is_some_and(|secs| secs == 0 || secs > RECORDING_MAX_FLUSH_TIMEOUT_SECS)
+            {
+                return invalid("`delivery.flush_timeout_secs` must be between 1 and 600");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_profile_session_recording(profile: &Profile) -> Result<()> {
+    match profile.session_recording.as_ref() {
+        Some(recording) => recording.validate(),
+        None => Ok(()),
+    }
+}
+
 /// Controls which environment variables are passed to the sandboxed process.
 ///
 /// By default, all environment variables are inherited from the parent process.
@@ -2125,8 +2948,9 @@ pub struct RollbackConfig {
 pub struct EnvironmentConfig {
     /// Allow-list of environment variable names passed to the sandboxed process.
     ///
-    /// Supports exact names (`"PATH"`) and prefix patterns ending with `*`
-    /// (`"AWS_*"` matches `AWS_REGION`, `AWS_SECRET_ACCESS_KEY`, etc.).
+    /// Supports exact names (`"PATH"`), and glob patterns where `*` may appear
+    /// anywhere in the name (`"AWS_*"`, `"*_TOKEN"`, `"*SECRET*"`). A bare `"*"`
+    /// matches everything.
     ///
     /// - Absent (field not written in JSON): no filter, all variables pass through.
     /// - `[]` (explicitly empty): blocks all inherited variables; only nono-injected
@@ -2139,12 +2963,18 @@ pub struct EnvironmentConfig {
 
     /// Deny-list of environment variable names stripped from the sandboxed process.
     ///
-    /// Supports exact names (`"GH_TOKEN"`) and prefix patterns ending with `*`
-    /// (`"GITHUB_*"` strips all vars starting with `GITHUB_`).
-    /// Denied vars are stripped even if they also appear in `allow_vars`.
-    /// Use this to strip specific secrets while keeping everything else inherited.
+    /// Supports the same glob syntax as `allow_vars` (`"GH_TOKEN"`, `"GITHUB_*"`,
+    /// `"*_TOKEN"`, `"*SECRET*"`). Denied vars are stripped even if they also
+    /// match `allow_vars`. Use this to strip specific secrets while keeping
+    /// everything else inherited.
     #[serde(default)]
     pub deny_vars: Vec<String>,
+
+    /// When true, `allow_vars`/`deny_vars` patterns are matched against
+    /// variable names case-insensitively (so `*token*` also matches
+    /// `JENKINS_TOKEN`, `jenkins_token`, and `Jenkins_Token`).
+    #[serde(default)]
+    pub case_insensitive_vars: bool,
 
     /// Static environment variables injected into the sandboxed process.
     ///
@@ -2255,8 +3085,7 @@ pub struct Profile {
     pub diagnostics: DiagnosticsConfig,
     #[serde(default)]
     pub linux: LinuxConfig,
-    /// ALIAS(canonical="env_credentials", introduced="v0.0.0", remove_by="indefinite", issue="#143")
-    #[serde(default, alias = "secrets")]
+    #[serde(default)]
     pub env_credentials: SecretsConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<EnvironmentConfig>,
@@ -2277,9 +3106,15 @@ pub struct Profile {
     /// `before` can export env vars via NONO_ENV_FILE.
     #[serde(default)]
     pub session_hooks: SessionHooks,
-    /// ALIAS(canonical="rollback", introduced="v0.0.0", remove_by="indefinite", issue="#124")
-    #[serde(default, alias = "undo")]
+    #[serde(default)]
     pub rollback: RollbackConfig,
+    /// Session terminal recording (NEP-0010). `None` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_recording: Option<SessionRecordingConfig>,
+    /// Show the pending remote approval view in PTY sessions. Defaults to true
+    /// after inheritance is resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_approval_view: Option<bool>,
     /// Supervisor-delegated URL opening (e.g., for OAuth2 login flows).
     /// When `None` (absent from JSON), inherits from the base profile.
     /// When `Some`, replaces the base profile's config entirely, allowing
@@ -2301,10 +3136,6 @@ pub struct Profile {
     /// rules protect `~/.nono`. Ignored on Linux. Default is `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_parent_of_protected: Option<bool>,
-    /// Deprecated: Parsed for backward compatibility but ignored.
-    /// Supervised mode preserves TTY by default, making this unnecessary.
-    #[serde(default)]
-    pub interactive: bool,
     /// Directory names to skip during trust scanning and rollback preflight.
     /// Treated like built-in heavy directories (for example `target`).
     #[serde(default)]
@@ -2411,7 +3242,7 @@ struct ProfileDeserialize {
     #[serde(default)]
     meta: ProfileMeta,
     #[serde(default)]
-    security: crate::deprecated_schema::RawSecurityConfig,
+    security: SecurityConfig,
     #[serde(default)]
     groups: GroupsConfig,
     #[serde(default)]
@@ -2419,15 +3250,12 @@ struct ProfileDeserialize {
     #[serde(default)]
     filesystem: FilesystemConfig,
     #[serde(default)]
-    policy: crate::deprecated_schema::LegacyPolicyPatch,
-    #[serde(default)]
     network: NetworkConfig,
     #[serde(default)]
     diagnostics: DiagnosticsConfig,
     #[serde(default)]
     linux: LinuxConfig,
-    /// ALIAS(canonical="env_credentials", introduced="v0.0.0", remove_by="indefinite", issue="#143")
-    #[serde(default, alias = "secrets")]
+    #[serde(default)]
     env_credentials: SecretsConfig,
     #[serde(default)]
     environment: Option<EnvironmentConfig>,
@@ -2445,9 +3273,12 @@ struct ProfileDeserialize {
     hooks: HooksConfig,
     #[serde(default)]
     session_hooks: SessionHooks,
-    /// ALIAS(canonical="rollback", introduced="v0.0.0", remove_by="indefinite", issue="#124")
-    #[serde(default, alias = "undo")]
+    #[serde(default)]
     rollback: RollbackConfig,
+    #[serde(default)]
+    session_recording: Option<SessionRecordingConfig>,
+    #[serde(default)]
+    show_approval_view: Option<bool>,
     #[serde(default)]
     open_urls: Option<OpenUrlConfig>,
     #[serde(default)]
@@ -2456,16 +3287,12 @@ struct ProfileDeserialize {
     allow_gpu: Option<bool>,
     allow_parent_of_protected: Option<bool>,
     #[serde(default)]
-    interactive: bool,
-    #[serde(default)]
     skipdirs: Vec<String>,
     #[serde(default)]
     packs: Vec<String>,
     #[serde(default)]
     binary: Option<String>,
-    /// ALIAS(canonical="command_args", introduced="v0.0.0", remove_by="indefinite", issue="N/A")
     #[serde(default)]
-    #[serde(alias = "brokered_commands")]
     command_args: Vec<String>,
     #[serde(default)]
     unsafe_macos_seatbelt_rules: Vec<String>,
@@ -2475,15 +3302,10 @@ struct ProfileDeserialize {
 
 impl From<ProfileDeserialize> for Profile {
     fn from(raw: ProfileDeserialize) -> Self {
-        // NOTE: During the transition, `SecurityConfig::from(&raw.security)` also
-        // copies legacy_groups/legacy_allowed_commands into the canonical
-        // SecurityConfig fields (removed in C2). The drains below extend
-        // canonical sections so both views carry the data until C2 narrows
-        // SecurityConfig.
-        let mut profile = Self {
+        Self {
             extends: raw.extends,
             meta: raw.meta,
-            security: crate::profile::SecurityConfig::from(&raw.security),
+            security: raw.security,
             groups: raw.groups,
             commands: raw.commands,
             filesystem: raw.filesystem,
@@ -2500,27 +3322,19 @@ impl From<ProfileDeserialize> for Profile {
             hooks: raw.hooks,
             session_hooks: raw.session_hooks,
             rollback: raw.rollback,
+            session_recording: raw.session_recording,
+            show_approval_view: raw.show_approval_view,
             open_urls: raw.open_urls,
             allow_launch_services: raw.allow_launch_services,
             allow_gpu: raw.allow_gpu,
             allow_parent_of_protected: raw.allow_parent_of_protected,
-            interactive: raw.interactive,
             skipdirs: raw.skipdirs,
             packs: raw.packs,
             binary: raw.binary,
             command_args: raw.command_args,
             unsafe_macos_seatbelt_rules: raw.unsafe_macos_seatbelt_rules,
             platform_overrides: raw.platform_overrides,
-        };
-
-        // Drain legacy keys into canonical sections (no-op unless the legacy
-        // keys are populated). Each populated key emits one deprecation
-        // warning to stderr and extends (does not replace) the canonical
-        // section.
-        crate::deprecated_schema::drain_legacy_security_into_canonical(&raw.security, &mut profile);
-        crate::deprecated_schema::drain_legacy_policy_into_canonical(&raw.policy, &mut profile);
-
-        profile
+        }
     }
 }
 
@@ -2572,7 +3386,7 @@ pub fn load_profile_extends(name_or_path: &str) -> Option<Vec<String>> {
     // Registry refs are not valid bare profile names, so resolve them from the
     // pack store before the name check below rejects them.
     if is_registry_ref(name_or_path) {
-        return find_pack_store_profile(name_or_path)
+        return find_installed_package_profile(name_or_path)
             .and_then(|(profile_path, _)| parse_profile_file(&profile_path).ok())
             .and_then(|p| p.extends);
     }
@@ -2590,14 +3404,6 @@ pub fn load_profile_extends(name_or_path: &str) -> Option<Vec<String>> {
             .and_then(|p| p.extends);
     }
 
-    // Pack-store: any installed pack that declares a profile artifact with
-    // matching `install_as`.
-    if let Some((profile_path, _)) = find_pack_store_profile(name_or_path) {
-        return parse_profile_file(&profile_path)
-            .ok()
-            .and_then(|p| p.extends);
-    }
-
     // Built-in profile
     if let Ok(policy) = crate::policy::load_embedded_policy()
         && let Some(def) = policy.profiles.get(name_or_path)
@@ -2610,18 +3416,15 @@ pub fn load_profile_extends(name_or_path: &str) -> Option<Vec<String>> {
 
 /// Load a profile by name or file path
 ///
-/// If `name_or_path` contains a path separator or ends with `.json`, it is
-/// treated as a direct file path. Otherwise it is resolved as a profile name.
+/// Explicit filesystem paths load a file, fully-qualified names load a package,
+/// and bare names load a user or built-in profile.
 ///
-/// Name loading precedence:
-/// 1. User profiles from `$XDG_CONFIG_HOME/nono/profiles/<name>.json` — never written
-///    by nono. Users (and Claude's "Option B" guidance) own this directory.
-/// 2. Pack-store scan — any installed pack with a profile artifact whose
-///    `install_as` matches the requested name. Self-heals Claude Code plugin
-///    wiring (symlink + `enabledPlugins`) on every successful resolution.
-/// 3. Built-in profiles (compiled into binary).
-/// 4. Auto-pull prompt for the registry pack `nolabs-ai/claude` when
-///    the requested profile is `claude-code` (or inherits from it).
+/// Bare-name precedence:
+/// 1. `$XDG_CONFIG_HOME/nono/profiles/<name>.json`
+/// 2. Built-in profiles compiled into the binary
+///
+/// Packages are never selected by a bare name. A missing fully-qualified
+/// package may offer to install that exact package from the registry.
 pub fn load_profile(name_or_path: &str) -> Result<Profile> {
     load_profile_impl(name_or_path, &[])
 }
@@ -2638,66 +3441,18 @@ pub fn load_profile_with_extends(name_or_path: &str, cli_extends: &[String]) -> 
 }
 
 fn load_profile_impl(name_or_path: &str, cli_extends: &[String]) -> Result<Profile> {
-    // Enable the chain-aware migration prompt for the duration of this
-    // call: if `extends` resolution hits a pack-provided base that isn't
-    // installed (e.g. user profile that `extends: ["claude-code"]`),
-    // `load_base_profile_raw` will run `migration::check_and_run` rather
-    // than failing with "base profile not found". The flag is restored
-    // on exit so nested `load_profile_no_migrate` calls stay quiet.
-    with_missing_base_prompt(true, || {
+    with_missing_package_prompt(true, || {
         if let Some(profile) = load_profile_inner(name_or_path, cli_extends)? {
             return Ok(profile);
         }
-
-        // Top-level miss: ask whether to install the pack that provides
-        // the requested name (or the chain it would inherit through).
-        let outcome = crate::migration::check_and_run(name_or_path)?;
-        match outcome {
-            crate::migration::MigrationOutcome::Migrated => {
-                // Pull completed AND the wiring interpreter ran during
-                // install — no extra "wire" pass needed here. Just
-                // re-resolve through the pack-store branch and load.
-                if let Some((profile_path, pack_key)) = find_pack_store_profile(name_or_path) {
-                    tracing::info!(
-                        "Loading pack-store profile from: {}",
-                        profile_path.display()
-                    );
-                    let mut profile =
-                        load_from_file(&profile_path, cli_extends).and_then(finalize_profile)?;
-                    if !profile.packs.contains(&pack_key) {
-                        profile.packs.push(pack_key);
-                    }
-                    return Ok(profile);
-                }
-                Err(NonoError::ProfileNotFound(format!(
-                    "{name_or_path}\n  the registry pack pulled but did not install \
-                     the expected profile artifact"
-                )))
-            }
-            crate::migration::MigrationOutcome::Skipped => {
-                // The migration prompt has already printed a friendly
-                // stderr hint (decline / non-TTY / NO_MIGRATE). Surface
-                // the cancellation so main.rs exits cleanly without an
-                // ERROR log line or duplicated "Profile not found"
-                // framing — declining a prompt isn't a fault.
-                Err(NonoError::Cancelled(format!(
-                    "install of `{name_or_path}` declined"
-                )))
-            }
-            crate::migration::MigrationOutcome::NotApplicable => {
-                Err(NonoError::ProfileNotFound(name_or_path.to_string()))
-            }
-        }
+        Err(NonoError::ProfileNotFound(name_or_path.to_string()))
     })
 }
 
-/// Same precedence as `load_profile` but never triggers the auto-pull
-/// migration prompt — neither for the top-level miss nor for missing
-/// `extends:` bases. Inspection commands (`profile show`, `profile diff`,
-/// `profile validate`) use this so reading what's there never surprises
-/// the user with a network operation.
+/// Load without an assignment or an auto-pull prompt.
+#[cfg(test)]
 pub fn load_profile_no_migrate(name_or_path: &str) -> Result<Profile> {
-    with_missing_base_prompt(false, || {
+    with_missing_package_prompt(false, || {
         if let Some(profile) = load_profile_inner(name_or_path, &[])? {
             return Ok(profile);
         }
@@ -2705,39 +3460,77 @@ pub fn load_profile_no_migrate(name_or_path: &str) -> Result<Profile> {
     })
 }
 
-// Per-call flag that controls whether `load_base_profile_raw` may prompt
-// the user (via `migration::check_and_run`) when an `extends:` base is
-// missing AND the missing name maps to a registry pack. Thread-local so
-// nested calls don't bleed flags into each other; `with_missing_base_prompt`
-// always restores the previous value on exit.
+// Per-call flag controlling whether a missing fully-qualified package profile
+// may offer to install that exact package from the registry. Inspection
+// commands disable it so read-only operations never install anything.
 thread_local! {
-    static PROMPT_ON_MISSING_BASE: std::cell::Cell<bool> =
+    static PROMPT_ON_MISSING_PACKAGE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
-fn with_missing_base_prompt<R>(enable: bool, f: impl FnOnce() -> R) -> R {
-    let prev = PROMPT_ON_MISSING_BASE.with(|c| c.replace(enable));
+fn with_missing_package_prompt<R>(enable: bool, f: impl FnOnce() -> R) -> R {
+    let prev = PROMPT_ON_MISSING_PACKAGE.with(|c| c.replace(enable));
     let result = f();
-    PROMPT_ON_MISSING_BASE.with(|c| c.set(prev));
+    PROMPT_ON_MISSING_PACKAGE.with(|c| c.set(prev));
     result
 }
 
 #[inline]
-fn missing_base_prompt_enabled() -> bool {
-    PROMPT_ON_MISSING_BASE.with(std::cell::Cell::get)
+fn missing_package_prompt_enabled() -> bool {
+    PROMPT_ON_MISSING_PACKAGE.with(std::cell::Cell::get)
 }
 
-/// Steps 1–3 of profile resolution (user dir → pack store → built-in).
+/// Resolve explicit paths, fully-qualified packages, and bare profile names.
+/// Bare names resolve only from the user profile directory and built-ins.
 /// Returns `Ok(Some(profile))` on a hit, `Ok(None)` if all sources miss,
 /// and `Err(_)` on validation/IO failures. Shared between `load_profile`
 /// (which then runs the migration prompt) and `load_profile_no_migrate`
 /// (which surfaces a not-found error directly).
 fn load_profile_inner(name_or_path: &str, cli_extends: &[String]) -> Result<Option<Profile>> {
+    resolve_named_profile(name_or_path, cli_extends, &mut load_base_profile_raw)?
+        .map(finalize_profile)
+        .transpose()
+}
+
+fn resolve_named_profile<F>(
+    name_or_path: &str,
+    cli_extends: &[String],
+    loader: &mut F,
+) -> Result<Option<Profile>>
+where
+    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> + ?Sized,
+{
+    let Some(source) = load_profile_source(name_or_path)? else {
+        return Ok(None);
+    };
+    let mut profile = resolve_profile_source(source, cli_extends, loader)?;
     if is_registry_ref(name_or_path) {
-        return load_registry_profile(name_or_path, cli_extends).map(Some);
+        resolve_store_pack_session_hooks(&mut profile, name_or_path)?;
+    }
+    Ok(Some(profile))
+}
+
+/// Load the selected source without inheritance or finalization. Keep source
+/// identity and package provenance shared by local and platform-layered loads.
+fn load_profile_source(name_or_path: &str) -> Result<Option<ResolvedBase>> {
+    // A reserved platform base named on its own reads as a profile that only
+    // extends it. Inspection then resolves it through the verified advisory
+    // assignment, and any other load reports why it cannot, rather than
+    // treating the name as a missing file.
+    if let Some(selector) = platform_base_selector(name_or_path) {
+        selector?;
+        let profile = Profile {
+            extends: Some(vec![name_or_path.to_string()]),
+            ..Profile::default()
+        };
+        return Ok(Some(ResolvedBase::Global(profile)));
+    }
+    if is_registry_ref(name_or_path) {
+        return load_base_profile_raw(name_or_path, None, None).map(Some);
     }
     if is_file_path_ref(name_or_path) {
-        return load_profile_from_path_impl(Path::new(name_or_path), cli_extends).map(Some);
+        let (profile, path) = parse_file_backed_profile(Path::new(name_or_path))?;
+        return Ok(Some(ResolvedBase::Sibling(profile, path)));
     }
     if !is_valid_profile_name(name_or_path) {
         return Err(NonoError::ProfileParse(format!(
@@ -2748,182 +3541,44 @@ fn load_profile_inner(name_or_path: &str, cli_extends: &[String]) -> Result<Opti
     let profile_path = resolve_user_profile_path(name_or_path)?;
     if profile_path.exists() {
         tracing::info!("Loading user profile from: {}", profile_path.display());
-        return load_profile_from_path_impl(&profile_path, cli_extends).map(Some);
+        let (profile, path) = parse_file_backed_profile(&profile_path)?;
+        return Ok(Some(ResolvedBase::Sibling(profile, path)));
     }
-    if let Some((profile_path, pack_key)) = find_pack_store_profile(name_or_path) {
-        tracing::info!(
-            "Loading pack-store profile from: {}",
-            profile_path.display()
-        );
-        let mut profile = load_from_file(&profile_path, cli_extends)?;
-        resolve_store_pack_session_hooks(&mut profile, &pack_key)?;
-        let mut profile = finalize_profile(profile)?;
-        // Inject the source pack ref so it's always present in the
-        // verification list, even if the profile JSON doesn't declare it.
-        if !profile.packs.contains(&pack_key) {
-            profile.packs.push(pack_key);
-        }
-        // If we just resolved through `nolabs-ai/claude`, also offer
-        // to strip pre-0.43 inbuilt-hook leftovers. Catches the path
-        // where users `nono pull nolabs-ai/claude` directly,
-        // bypassing the post-pull cleanup hook in `migration::check_and_run`.
-        // Idempotent: silent no-op when no legacy artifacts exist, so safe
-        // to fire on every claude resolution.
-        if is_official_claude_pack(&profile_path) {
-            crate::legacy_cleanup::check_and_offer_cleanup()?;
-        }
-        return Ok(Some(profile));
-    }
-    if cli_extends.is_empty() {
-        if let Some(profile) = builtin::get_builtin(name_or_path) {
-            tracing::info!("Using built-in profile: {}", name_or_path);
-            return Ok(Some(profile));
-        }
-    } else {
-        let policy = crate::policy::load_embedded_policy()?;
-        if let Some(def) = policy.profiles.get(name_or_path) {
-            tracing::info!("Using built-in profile: {}", name_or_path);
-            let mut profile = def.to_raw_profile();
-            prepend_cli_extends(&mut profile, cli_extends);
-            return resolve_and_finalize_profile(profile).map(Some);
-        }
+    let policy = crate::policy::load_embedded_policy()?;
+    if let Some(def) = policy.profiles.get(name_or_path) {
+        tracing::info!("Using built-in profile: {}", name_or_path);
+        return Ok(Some(ResolvedBase::Global(def.to_raw_profile())));
     }
     Ok(None)
 }
 
-/// Returns `true` when `profile_path` lives inside `<package_store>/<ns>/claude/` for one of the
-/// namespaces the official claude pack has been published under. Used to gate legacy-cleanup
-/// invocation on the canonical claude pack rather than any pack that happens to publish a profile
-/// named `claude` or `claude-code`.
+/// Resolve the public profile for one exact installed package.
 ///
-/// The namespace list comes from `package_status` so both modules agree on what counts as the
-/// official pack.
-fn is_official_claude_pack(profile_path: &Path) -> bool {
-    let Ok(store) = crate::package::package_store_dir() else {
-        return false;
-    };
-    crate::package_status::official_claude_pack_namespaces()
-        .any(|ns| profile_path_is_in_pack(profile_path, &store, ns, "claude"))
-}
-
-/// Pure path-component matcher: does `profile_path` live under
-/// `<store>/<ns>/<name>/...`? Split out of `is_always_further_claude_pack`
-/// so it can be tested without touching `XDG_CONFIG_HOME` / `HOME`.
-fn profile_path_is_in_pack(profile_path: &Path, store: &Path, ns: &str, name: &str) -> bool {
-    let Ok(rel) = profile_path.strip_prefix(store) else {
-        return false;
-    };
-    let mut components = rel.components();
-    matches!(
-        (components.next(), components.next()),
-        (
-            Some(std::path::Component::Normal(got_ns)),
-            Some(std::path::Component::Normal(got_name)),
-        ) if got_ns == ns && got_name == name
-    )
-}
-
-/// Scan installed packs for a profile artifact whose `install_as` matches
-/// the requested name. Returns the path to the profile JSON inside the
-/// package store, or `None` if no pack provides it. Multiple matches are
-/// resolved by returning the first (alphabetical by `<namespace>/<name>`)
-/// — collisions are rare and the resolver is best-effort; the operator
-/// can pin via the user profile dir if needed.
-/// Returns `(profile_path, pack_key)` for the first installed pack that
-/// provides a profile artifact matching `name` (by `install_as` or alias).
-/// Returns `None` if no pack provides a matching profile.
-pub(crate) fn find_pack_store_profile(name: &str) -> Option<(PathBuf, String)> {
-    let store = crate::package::package_store_dir().ok()?;
-    if !store.exists() {
+/// The package identity is always `<namespace>/<name>`, and its public profile
+/// is the profile artifact whose `install_as` equals the package name. Other
+/// profile artifacts are package-local siblings used by `extends`.
+pub(crate) fn find_installed_package_profile(name: &str) -> Option<(PathBuf, String)> {
+    if !is_registry_ref(name) {
         return None;
     }
-
-    // Fast path: if name is in `org/pack-name[@version]` format, look up the
-    // pack directly rather than scanning every pack's install_as values.
-    // parse_package_ref strips the optional @version so we always look under
-    // the installed `packages/org/pack` directory, not `packages/org/pack@ver`.
-    if is_registry_ref(name) {
-        return (|| {
-            let pkg = crate::package::parse_package_ref(name).ok()?;
-            let pack_path = store.join(&pkg.namespace).join(&pkg.name);
-            if !pack_path.is_dir() {
-                return None;
-            }
-            let manifest_str = std::fs::read_to_string(pack_path.join("package.json")).ok()?;
-            let manifest: crate::package::PackageManifest =
-                serde_json::from_str(&manifest_str).ok()?;
-            manifest
-                .artifacts
-                .iter()
-                .filter(|a| a.artifact_type == crate::package::ArtifactType::Profile)
-                .find_map(|a| {
-                    let install_as = a.install_as.as_deref()?;
-                    let profile_file = pack_path
-                        .join("profiles")
-                        .join(format!("{install_as}.json"));
-                    profile_file.exists().then(|| (profile_file, pkg.key()))
-                })
-        })();
+    let pkg = crate::package::parse_package_ref(name).ok()?;
+    if pkg.version.is_some() {
+        return None;
     }
-
-    let mut matches: Vec<(String, PathBuf)> = Vec::new();
-    let ns_entries = std::fs::read_dir(&store).ok()?;
-    for ns_entry in ns_entries.flatten() {
-        let ns_path = ns_entry.path();
-        if !ns_path.is_dir() {
-            continue;
-        }
-        let pack_entries = match std::fs::read_dir(&ns_path) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for pack_entry in pack_entries.flatten() {
-            let pack_path = pack_entry.path();
-            if !pack_path.is_dir() {
-                continue;
-            }
-            let manifest_path = pack_path.join("package.json");
-            if !manifest_path.exists() {
-                continue;
-            }
-            let manifest_str = match std::fs::read_to_string(&manifest_path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let manifest: crate::package::PackageManifest =
-                match serde_json::from_str(&manifest_str) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-            for artifact in &manifest.artifacts {
-                if artifact.artifact_type != crate::package::ArtifactType::Profile {
-                    continue;
-                }
-                let install_as = match artifact.install_as.as_deref() {
-                    Some(n) => n,
-                    None => continue,
-                };
-                let matches_canonical = install_as == name;
-                let matches_alias = artifact.aliases.iter().any(|a| a == name);
-                if !matches_canonical && !matches_alias {
-                    continue;
-                }
-                let profile_file = pack_path
-                    .join("profiles")
-                    .join(format!("{install_as}.json"));
-                if profile_file.exists() {
-                    let key = format!(
-                        "{}/{}",
-                        ns_entry.file_name().to_string_lossy(),
-                        pack_entry.file_name().to_string_lossy()
-                    );
-                    matches.push((key, profile_file));
-                }
-            }
-        }
+    let pack_path = crate::package::package_install_dir(&pkg.namespace, &pkg.name).ok()?;
+    if !pack_path.is_dir() {
+        return None;
     }
-    matches.sort_by(|a, b| a.0.cmp(&b.0));
-    matches.into_iter().next().map(|(key, path)| (path, key))
+    let manifest_str = std::fs::read_to_string(pack_path.join("package.json")).ok()?;
+    let manifest: crate::package::PackageManifest = serde_json::from_str(&manifest_str).ok()?;
+    if manifest.name != pkg.name {
+        return None;
+    }
+    let artifact = manifest.public_profile_artifact()?;
+    let profile_file = pack_path
+        .join("profiles")
+        .join(format!("{}.json", artifact.install_as.as_deref()?));
+    profile_file.is_file().then(|| (profile_file, pkg.key()))
 }
 
 /// Returns true if the string looks like a registry package reference
@@ -2937,6 +3592,7 @@ pub(crate) fn is_registry_ref(s: &str) -> bool {
         && !s.starts_with('~')
         && !s.starts_with('/')
         && !s.ends_with(".json")
+        && !s.ends_with(".jsonc")
         && parts.iter().all(|p| !p.is_empty())
 }
 
@@ -2954,7 +3610,15 @@ pub(crate) fn is_file_path_ref(s: &str) -> bool {
 fn resolve_store_pack_session_hooks(profile: &mut Profile, pack_key: &str) -> Result<()> {
     let pack_ref = crate::package::parse_package_ref(pack_key)?;
     let install_dir = crate::package::package_install_dir(&pack_ref.namespace, &pack_ref.name)?;
+    stamp_store_pack_session_hooks(profile, &pack_ref, &install_dir);
+    Ok(())
+}
 
+fn stamp_store_pack_session_hooks(
+    profile: &mut Profile,
+    pack_ref: &PackageRef,
+    install_dir: &Path,
+) {
     for hook in [
         &mut profile.session_hooks.before,
         &mut profile.session_hooks.after,
@@ -2969,109 +3633,62 @@ fn resolve_store_pack_session_hooks(profile: &mut Profile, pack_key: &str) -> Re
             }
         }
     }
-    Ok(())
-}
-
-/// Load a profile from a registry pack. If the pack isn't installed locally,
-/// pull it first (Docker-style auto-pull with Sigstore verification).
-fn load_registry_profile(name_or_path: &str, cli_extends: &[String]) -> Result<Profile> {
-    let package_ref = crate::package::parse_package_ref(name_or_path)?;
-    let install_dir =
-        crate::package::package_install_dir(&package_ref.namespace, &package_ref.name)?;
-
-    // Check if pack is already installed
-    if !install_dir.join("package.json").exists() {
-        eprintln!("Profile '{}' not found locally.", package_ref.key());
-
-        // Auto-pull from registry
-        crate::package_cmd::run_pull(
-            crate::cli::PullArgs {
-                package_ref: name_or_path.to_string(),
-                registry: None,
-                force: false,
-                init: false,
-                help: None,
-            },
-            crate::registry_client::PullReason::ProfileAuto,
-        )?;
-    }
-
-    // Read manifest to check pack type and find profile artifacts
-    let manifest_path = install_dir.join("package.json");
-    if !manifest_path.exists() {
-        return Err(NonoError::ProfileNotFound(format!(
-            "pack '{}' failed to install",
-            package_ref.key()
-        )));
-    }
-
-    let manifest_json = std::fs::read_to_string(&manifest_path).map_err(NonoError::Io)?;
-    let manifest: crate::package::PackageManifest =
-        serde_json::from_str(&manifest_json).map_err(|e| {
-            NonoError::ProfileParse(format!(
-                "invalid package.json in '{}': {e}",
-                package_ref.key()
-            ))
-        })?;
-
-    if !manifest.has_profile_artifact() {
-        return Err(NonoError::ProfileParse(format!(
-            "pack '{}' has no profile artifact and cannot be used with --profile.\n\
-             Use 'nono pull {}' to install it instead.",
-            package_ref.key(),
-            package_ref.key()
-        )));
-    }
-
-    // Find the profile JSON in the installed pack
-    for artifact in &manifest.artifacts {
-        if artifact.artifact_type == crate::package::ArtifactType::Profile {
-            let Some(install_name) = artifact.install_as.as_deref() else {
-                // `nono pull` rejects profile artifacts without `install_as`,
-                // so this only happens for a hand-built store.
-                tracing::warn!(
-                    "pack '{}' declares profile artifact '{}' without install_as; skipping",
-                    package_ref.key(),
-                    artifact.path
-                );
-                continue;
-            };
-            let profile_path = install_dir
-                .join("profiles")
-                .join(format!("{install_name}.json"));
-            if profile_path.exists() {
-                tracing::info!("Loading registry profile from: {}", profile_path.display());
-                let mut profile = load_from_file(&profile_path, cli_extends)?;
-                resolve_store_pack_session_hooks(&mut profile, &package_ref.key())?;
-                return finalize_profile(profile);
-            }
+    if let Some(overrides) = &mut profile.platform_overrides {
+        for item in [
+            &mut overrides.macos,
+            &mut overrides.linux,
+            &mut overrides.windows,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            stamp_store_pack_session_hooks(&mut item.0, pack_ref, install_dir);
         }
     }
+}
 
-    Err(NonoError::ProfileParse(format!(
-        "no profile found in pack '{}'",
-        package_ref.key()
-    )))
+fn ensure_pack_profile_available(name: &str) -> Result<PathBuf> {
+    let package_ref = crate::package::parse_package_ref(name)?;
+    if package_ref.version.is_some() {
+        return Err(NonoError::ProfileParse(format!(
+            "profile package references cannot include a version: '{name}'"
+        )));
+    }
+
+    if let Some((profile_path, _)) = find_installed_package_profile(name) {
+        return Ok(profile_path);
+    }
+    if !missing_package_prompt_enabled() {
+        return Err(NonoError::ProfileNotFound(package_ref.key()));
+    }
+
+    match crate::migration::check_and_pull_package(&package_ref)? {
+        crate::migration::MigrationOutcome::Migrated => find_installed_package_profile(name)
+            .map(|(path, _)| path)
+            .ok_or_else(|| {
+                NonoError::ProfileParse(format!(
+                    "package '{}' installed without a public profile named '{}'",
+                    package_ref.key(),
+                    package_ref.name
+                ))
+            }),
+        crate::migration::MigrationOutcome::Skipped => Err(NonoError::Cancelled(format!(
+            "install of '{}' declined",
+            package_ref.key()
+        ))),
+        crate::migration::MigrationOutcome::NotApplicable => {
+            Err(NonoError::ProfileNotFound(package_ref.key()))
+        }
+    }
 }
 
 /// Load a profile from a direct file path.
 ///
 /// The path must exist and point to a valid JSON profile file.
 /// Base groups are merged automatically.
+#[cfg(test)]
 pub fn load_profile_from_path(path: &Path) -> Result<Profile> {
-    load_profile_from_path_impl(path, &[])
-}
-
-fn load_profile_from_path_impl(path: &Path, cli_extends: &[String]) -> Result<Profile> {
-    if !path.exists() {
-        return Err(NonoError::ProfileRead {
-            path: path.to_path_buf(),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "profile file not found"),
-        });
-    }
-
-    tracing::info!("Loading profile from path: {}", path.display());
-    finalize_profile(load_from_file(path, cli_extends)?)
+    finalize_profile(load_from_file(path, &[])?)
 }
 
 /// Load a raw profile from a direct file path without resolving inheritance.
@@ -3088,8 +3705,15 @@ pub(crate) fn load_raw_profile_from_path(path: &Path) -> Result<Profile> {
 }
 
 /// Resolve inheritance and apply implicit default-group merging for a raw profile.
+pub(crate) fn finalize_profile(profile: Profile) -> Result<Profile> {
+    finalize_profile_with_policy(profile, &crate::policy::load_embedded_policy()?)
+}
+
 #[allow(deprecated)]
-pub(crate) fn finalize_profile(mut profile: Profile) -> Result<Profile> {
+pub(crate) fn finalize_profile_with_policy(
+    mut profile: Profile,
+    policy: &crate::policy::Policy,
+) -> Result<Profile> {
     profile = apply_platform_overrides(profile)?;
     // apply_platform_overrides merges platform-specific custom_credentials,
     // env_credentials, and environment.set_vars into the profile, so those
@@ -3103,7 +3727,11 @@ pub(crate) fn finalize_profile(mut profile: Profile) -> Result<Profile> {
     {
         return Err(NonoError::ProfileParse(err));
     }
-    merge_implicit_default_groups(&mut profile)?;
+    validate_profile_env_var_patterns(&profile)?;
+    validate_profile_network_denial_audit(&profile)?;
+    validate_profile_session_recording(&profile)?;
+    validate_profile_domain_patterns(&profile)?;
+    merge_implicit_default_groups(&mut profile, policy)?;
     // Re-run after extends/platform overrides: base and child profiles can
     // independently add no_proxy and allow_domain entries that only conflict
     // once the final effective profile has been assembled.
@@ -3122,6 +3750,21 @@ pub(crate) fn finalize_profile(mut profile: Profile) -> Result<Profile> {
         &profile.commands.allow,
     )
     .into_result()?;
+    // Validate the profile `security.approval_backends` surface on the merged,
+    // effective profile — same static checks command_policies gets, so a
+    // malformed supervised-approval backend fails at load rather than at
+    // supervised-launch build time.
+    crate::command_policy::validate_security_approval_backends(
+        &profile.security.approval_backends,
+        profile.security.approval_defaults.as_ref(),
+    )?;
+    // Same static checks for the network host-approval backend surface, so a
+    // malformed `network.approval_backends` fails at load rather than at proxy
+    // launch. The validator is section-agnostic (backend map + defaults).
+    crate::command_policy::validate_security_approval_backends(
+        &profile.network.approval_backends,
+        profile.network.approval_defaults.as_ref(),
+    )?;
     Ok(profile)
 }
 
@@ -3134,13 +3777,19 @@ pub(crate) fn resolve_and_finalize_profile(profile: Profile) -> Result<Profile> 
 ///
 /// The built-in `default` profile is now the canonical source of implicit
 /// groups. The `default` profile itself does not inherit any additional groups.
-fn implicit_default_groups(profile: &Profile) -> Result<Vec<String>> {
+fn implicit_default_groups(
+    profile: &Profile,
+    policy: &crate::policy::Policy,
+) -> Result<Vec<String>> {
     if profile.meta.name == "default" {
         return Ok(Vec::new());
     }
 
-    let default = crate::policy::get_policy_profile("default")?
+    let default = policy
+        .profiles
+        .get("default")
         .ok_or_else(|| NonoError::ProfileNotFound("default".to_string()))?;
+    let default = finalize_profile_with_policy(default.to_raw_profile(), policy)?;
     Ok(default.groups.include)
 }
 
@@ -3154,12 +3803,14 @@ fn implicit_default_groups(profile: &Profile) -> Result<Vec<String>> {
 ///
 /// This means exclusions win even if the same group is also added explicitly in
 /// `groups.include`.
-fn merge_implicit_default_groups(profile: &mut Profile) -> Result<()> {
-    let policy = crate::policy::load_embedded_policy()?;
+fn merge_implicit_default_groups(
+    profile: &mut Profile,
+    policy: &crate::policy::Policy,
+) -> Result<()> {
     let exclusions = &profile.groups.exclude;
-    crate::policy::validate_group_exclusions(&policy, exclusions)?;
+    crate::policy::validate_group_exclusions(policy, exclusions)?;
 
-    let mut merged = implicit_default_groups(profile)?;
+    let mut merged = implicit_default_groups(profile, policy)?;
     // Append profile-specific groups (avoiding duplicates)
     let mut seen: std::collections::HashSet<String> = merged.iter().cloned().collect();
     for g in &profile.groups.include {
@@ -3229,6 +3880,10 @@ pub(crate) fn parse_profile_bytes(content: &[u8]) -> Result<Profile> {
     {
         return Err(NonoError::ProfileParse(err));
     }
+    validate_profile_env_var_patterns(&profile)?;
+    validate_profile_network_denial_audit(&profile)?;
+    validate_profile_session_recording(&profile)?;
+    validate_profile_domain_patterns(&profile)?;
 
     validate_command_policies(
         profile.command_policies.as_ref(),
@@ -3247,11 +3902,47 @@ pub(crate) fn parse_profile_bytes(content: &[u8]) -> Result<Profile> {
 
 /// Load a profile from a JSON file, resolving inheritance. The parent
 /// directory is passed as context so `extends` can resolve sibling profiles.
+///
+/// Exception: files under `profile-drafts/` do **not** use the drafts directory
+/// as sibling context. Draft sibling lookup can shadow a same-named user/pack
+/// base and make `show`/`validate` disagree with post-`promote` resolution
+/// (#1565). Drafts resolve `extends` the same way as `resolve_and_finalize_profile`
+/// (user profiles → packs → builtins).
+#[cfg(test)]
 fn load_from_file(path: &Path, cli_extends: &[String]) -> Result<Profile> {
-    let (mut profile, source_path) = parse_file_backed_profile(path)?;
+    let (profile, source_path) = parse_file_backed_profile(path)?;
+    resolve_profile_source(
+        ResolvedBase::Sibling(profile, source_path),
+        cli_extends,
+        &mut load_base_profile_raw,
+    )
+}
+
+fn resolve_profile_source<F>(
+    source: ResolvedBase,
+    cli_extends: &[String],
+    loader: &mut F,
+) -> Result<Profile>
+where
+    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> + ?Sized,
+{
+    let (mut profile, source_path) = match source {
+        ResolvedBase::Sibling(profile, path) => (profile, Some(path)),
+        ResolvedBase::Global(profile) => (profile, None),
+    };
     prepend_cli_extends(&mut profile, cli_extends);
-    let context_dir = source_path.parent();
-    resolve_extends(profile, &mut Vec::new(), 0, context_dir, Some(&source_path))
+    let context_dir = source_path
+        .as_deref()
+        .filter(|path| !is_under_user_profile_draft_dir(path))
+        .and_then(Path::parent);
+    resolve_extends_with(
+        profile,
+        &mut Vec::new(),
+        0,
+        context_dir,
+        source_path.as_deref(),
+        loader,
+    )
 }
 
 fn prepend_cli_extends(profile: &mut Profile, cli_extends: &[String]) {
@@ -3301,6 +3992,27 @@ fn resolve_extends(
     context_dir: Option<&Path>,
     source_file: Option<&Path>,
 ) -> Result<Profile> {
+    resolve_extends_with(
+        child,
+        visited,
+        depth,
+        context_dir,
+        source_file,
+        &mut load_base_profile_raw,
+    )
+}
+
+fn resolve_extends_with<F>(
+    child: Profile,
+    visited: &mut Vec<String>,
+    depth: usize,
+    context_dir: Option<&Path>,
+    source_file: Option<&Path>,
+    loader: &mut F,
+) -> Result<Profile>
+where
+    F: FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> + ?Sized,
+{
     let base_names = match child.extends {
         Some(ref names) => names.clone(),
         None => return Ok(child),
@@ -3327,20 +4039,25 @@ fn resolve_extends(
 
         visited.push(base_name.clone());
 
-        let resolved = load_base_profile_raw(base_name, context_dir, source_file)?;
+        let resolved = loader(base_name, context_dir, source_file)?;
         let resolved_base = match resolved {
-            ResolvedBase::Sibling(base, source_path) => resolve_extends(
+            ResolvedBase::Sibling(base, source_path) => resolve_extends_with(
                 base,
                 visited,
                 depth + 1,
                 source_path.parent(),
                 Some(&source_path),
+                loader,
             )?,
-            ResolvedBase::Global(base) => resolve_extends(base, visited, depth + 1, None, None)?,
+            ResolvedBase::Global(base) => {
+                resolve_extends_with(base, visited, depth + 1, None, None, loader)?
+            }
         };
         // Pop to restore the stack to the pre-base state. On the error path
         // above (? propagation), visited is abandoned so the missing pop is harmless.
         visited.pop();
+        let mut resolved_base = resolved_base;
+        drop_inherited_recording_file(&mut resolved_base);
 
         accumulated_base = Some(match accumulated_base {
             Some(acc) => merge_profiles(acc, resolved_base),
@@ -3363,30 +4080,278 @@ enum ResolvedBase {
     Global(Profile),
 }
 
+/// Reserved `extends` name for the verified platform-assigned profile. The `@`
+/// prefix is reserved for future built-in extenders. An assignment may also
+/// offer alternatives, each named `@platform/<selector>`.
+pub(crate) const PLATFORM_ASSIGNED_BASE: &str = "@platform";
+
+/// Spell a reserved platform base for diagnostics.
+pub(crate) fn platform_base_name(selector: Option<&str>) -> String {
+    match selector {
+        Some(selector) => format!("{PLATFORM_ASSIGNED_BASE}/{selector}"),
+        None => PLATFORM_ASSIGNED_BASE.to_string(),
+    }
+}
+
+/// Parse a reserved platform base.
+///
+/// `None` when `name` is not one; `Some(Ok(None))` for the assignment default
+/// `@platform`; `Some(Ok(Some(selector)))` for the alternative the assignment
+/// offers under that selector; `Some(Err(..))` for a malformed selector.
+///
+/// The parse is anchored on the exact `@platform` prefix rather than on
+/// "contains a slash", so package references such as `acme/assets` are
+/// untouched and `@platformish` stays an unknown reserved base.
+pub(crate) fn platform_base_selector(name: &str) -> Option<Result<Option<&str>>> {
+    let (base, selector) = match name.split_once('/') {
+        Some((base, selector)) => (base, Some(selector)),
+        None => (name, None),
+    };
+    if base != PLATFORM_ASSIGNED_BASE {
+        return None;
+    }
+    let shown = || crate::terminal_approval::sanitize_for_terminal(name);
+    Some(match selector {
+        None => Ok(None),
+        Some(selector) if crate::platform_policy::protocol::valid_selector(selector) => {
+            Ok(Some(selector))
+        }
+        // A published profile pins a platform parent as `@platform/<name>:r<N>`,
+        // so the same shape is easy to reach for here. A local profile selects
+        // an offer instead, and the assignment owns that offer's revision.
+        Some(selector)
+            if selector.split_once(':').is_some_and(|(offer, _)| {
+                crate::platform_policy::protocol::valid_selector(offer)
+            }) =>
+        {
+            let offer = selector
+                .split_once(':')
+                .map_or(selector, |(offer, _)| offer);
+            Err(NonoError::ProfileInheritance(format!(
+                "'{}' pins a revision, but the platform assignment sets the revision of \
+                 each profile it offers. Use \"@platform/{offer}\"",
+                shown()
+            )))
+        }
+        Some(_) => Err(NonoError::ProfileInheritance(format!(
+            "invalid platform profile selector in '{}'; a selector is 1-63 characters of \
+             lowercase letters, digits, '.', '_' or '-', starting with a letter or digit",
+            shown()
+        ))),
+    })
+}
+
+/// The reserved platform bases an inheritance graph reaches.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PlatformBases {
+    /// `@platform`, the assignment's own profile, is reached.
+    pub default: bool,
+    /// Selectors reached as `@platform/<selector>`.
+    pub selectors: std::collections::BTreeSet<String>,
+    /// The first malformed `@platform/...` base reached, if any.
+    pub invalid: Option<String>,
+}
+
+impl PlatformBases {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.default && self.selectors.is_empty()
+    }
+
+    /// Refuse a malformed platform base up front. Left to the profile load,
+    /// it would fail only after startup had refreshed and printed a policy
+    /// summary for a launch that was never going to run.
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self.invalid.as_deref().and_then(platform_base_selector) {
+            Some(Err(error)) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn insert(&mut self, selector: Option<&str>) {
+        match selector {
+            Some(selector) => {
+                self.selectors.insert(selector.to_owned());
+            }
+            None => self.default = true,
+        }
+    }
+}
+
+/// Bind an inheritance graph to exactly one reserved platform base. The
+/// delivered group policy, including groups marked `required`, comes from the
+/// selected bundle, so a graph that mixes the assignment default with an
+/// alternative, or two alternatives, has no single delivered policy; it fails
+/// closed instead of silently keeping whichever base resolved last.
+fn record_platform_base(
+    used: &mut Option<(Option<String>, crate::policy::Policy)>,
+    selector: Option<&str>,
+    policy: &crate::policy::Policy,
+) -> Result<()> {
+    match used {
+        Some((previous, _)) if previous.as_deref() != selector => {
+            Err(NonoError::ProfileInheritance(format!(
+                "a local layer resolves one platform base; '{}' and '{}' cannot be combined",
+                platform_base_name(previous.as_deref()),
+                platform_base_name(selector)
+            )))
+        }
+        Some(_) => Ok(()),
+        None => {
+            *used = Some((selector.map(str::to_owned), policy.clone()));
+            Ok(())
+        }
+    }
+}
+
+fn platform_base_loader(
+    mut load_assigned: impl FnMut(Option<&str>) -> Result<Profile>,
+) -> impl FnMut(&str, Option<&Path>, Option<&Path>) -> Result<ResolvedBase> {
+    move |name, context, source| match platform_base_selector(name) {
+        Some(selector) => load_assigned(selector?).map(ResolvedBase::Global),
+        None => load_base_profile_raw(name, context, source),
+    }
+}
+
+/// Inspect the normal inheritance graph without installing packages. Errors are
+/// left to the launch loader; this preview only selects platform-layered
+/// loading and names the alternatives a refresh has to request. Running it
+/// before the refresh costs one stub-loader walk and no network.
+pub(crate) fn extends_platform_assigned(
+    name_or_path: &str,
+    cli_extends: &[String],
+) -> PlatformBases {
+    let found = std::cell::RefCell::new(PlatformBases::default());
+    let note = |name: &str| match platform_base_selector(name) {
+        Some(Ok(selector)) => found.borrow_mut().insert(selector),
+        Some(Err(_)) => {
+            found
+                .borrow_mut()
+                .invalid
+                .get_or_insert_with(|| name.to_owned());
+        }
+        None => {}
+    };
+    // A CLI base counts even when the selected profile cannot be read at all.
+    for base in cli_extends {
+        note(base);
+    }
+    let _suppress = crate::deprecation_warnings::WarningSuppressionGuard::begin();
+    let inspect_base = |base: &ResolvedBase| {
+        let profile = match base {
+            ResolvedBase::Sibling(profile, _) | ResolvedBase::Global(profile) => profile,
+        };
+        for base in profile.extends.iter().flatten() {
+            note(base);
+        }
+    };
+    let _ = with_missing_package_prompt(false, || -> Result<()> {
+        if let Some(source) = load_profile_source(name_or_path)? {
+            inspect_base(&source);
+            let mut load = platform_base_loader(|selector| {
+                found.borrow_mut().insert(selector);
+                Ok(Profile::default())
+            });
+            resolve_profile_source(source, cli_extends, &mut |name, context, path| {
+                // A missing base must not hide another branch that uses a platform base.
+                // The actual managed load reports the error without offering a pull.
+                let base = load(name, context, path)
+                    .unwrap_or_else(|_| ResolvedBase::Global(Profile::default()));
+                inspect_base(&base);
+                Ok(base)
+            })?;
+        }
+        Ok(())
+    });
+    found.into_inner()
+}
+
+/// Load a local profile whose `extends` may name a reserved platform base,
+/// resolved through `assigned` for the duration of this call only. Returns the
+/// layered profile with the policy that governs it, and the selector it
+/// resolved, where `None` is the assignment's own profile.
+pub(crate) fn load_profile_over_assigned(
+    name_or_path: &str,
+    cli_extends: &[String],
+    mut assigned: impl FnMut(Option<&str>) -> Result<bundle::ManagedProfile>,
+) -> Result<(bundle::ManagedProfile, Option<String>)> {
+    // A managed session never installs packages, so no auto-pull prompt.
+    with_missing_package_prompt(false, || {
+        let source = load_profile_source(name_or_path)?
+            .ok_or_else(|| NonoError::ProfileNotFound(name_or_path.to_string()))?;
+        let mut used = None;
+        let profile = resolve_profile_source(
+            source,
+            cli_extends,
+            &mut platform_base_loader(|selector| {
+                let bundle::ManagedProfile { profile, policy } = assigned(selector)?;
+                record_platform_base(&mut used, selector, &policy)?;
+                Ok(profile)
+            }),
+        )?;
+        let Some((selector, policy)) = used else {
+            return Err(NonoError::ProfileInheritance(format!(
+                "profile no longer extends '{PLATFORM_ASSIGNED_BASE}'; retry startup"
+            )));
+        };
+        Ok((finalize_platform_layer(profile, &policy)?, selector))
+    })
+    .map_err(|error| match error {
+        NonoError::ProfileNotFound(key) if is_registry_ref(&key) => NonoError::ActionRequired(
+            format!("local pack '{key}' is not installed with a profile; install it with: nono pull {key}"),
+        ),
+        error => error,
+    })
+}
+
+fn finalize_platform_layer(
+    profile: Profile,
+    policy: &crate::policy::Policy,
+) -> Result<bundle::ManagedProfile> {
+    let profile = apply_platform_overrides(profile)?;
+    let policy = crate::policy::advisory_policy(policy, &profile.packs)?;
+    let mut profile = finalize_profile_with_policy(profile, &policy)?;
+    // The verified bundle was stripped before merging. Only session hooks
+    // attributed to an installed local pack are enabled for Advisory layers.
+    profile.hooks = HooksConfig::default();
+    for hook in [
+        &mut profile.session_hooks.before,
+        &mut profile.session_hooks.after,
+    ] {
+        if hook.as_ref().is_some_and(|hook| hook.source_pack.is_none()) {
+            *hook = None;
+        }
+    }
+    Ok(bundle::ManagedProfile { profile, policy })
+}
+
 /// Load a base profile by name WITHOUT applying implicit default-group merging.
 ///
-/// Checks sibling profiles in `context_dir` first (so project-local profiles
-/// can reference each other by name), then user profiles, installed packs,
-/// and built-in profiles. Built-in profiles are loaded as raw profile
-/// definitions so inheritance can resolve before implicit default groups are
-/// merged. The pack-store branch lets a user profile do
-/// `"extends": "claude-code"` and pick up the pack-shipped profile
-/// transparently — same precedence as `load_profile`.
-///
-/// If all resolvers miss AND the requested name is in
-/// `migration::PACK_PROVIDED_PROFILES` AND we were entered via
-/// `load_profile` (not `load_profile_no_migrate`), prompt the user to
-/// install the providing pack, then retry the pack-store lookup once.
-/// This handles the v0.42 → v0.43 upgrade case where a user profile
-/// `extends: ["claude-code"]` and the inbuilt `claude-code` is gone:
-/// instead of an inscrutable "base profile not found" error, the user
-/// sees the same install prompt that `--profile nolabs-ai/claude` would
-/// produce, with the chain still resolving cleanly on accept.
+/// Checks sibling profiles first. Fully-qualified names resolve one exact
+/// package; bare names then resolve from user profiles and built-ins. Package
+/// profiles therefore keep local sibling inheritance without exposing their
+/// internal profiles as global short names.
 fn load_base_profile_raw(
     name: &str,
     context_dir: Option<&Path>,
     source_file: Option<&Path>,
 ) -> Result<ResolvedBase> {
+    if name.starts_with('@') {
+        // `@` names are a reserved namespace for built-in extenders, never files,
+        // siblings or packs. Only `@platform` and `@platform/<selector>` exist
+        // today; anything else fails closed. This guard runs before the
+        // registry-reference branch, so the parse is anchored on the exact
+        // `@platform` prefix and never on a name merely containing a slash.
+        return Err(match platform_base_selector(name) {
+            Some(Ok(_)) => NonoError::ProfileInheritance(format!(
+                "'{name}' requires advisory mode and a fresh verified platform assignment"
+            )),
+            Some(Err(error)) => error,
+            None => NonoError::ProfileInheritance(format!(
+                "unknown reserved base '{name}'; only '{PLATFORM_ASSIGNED_BASE}' and \
+                 '{PLATFORM_ASSIGNED_BASE}/<selector>' are reserved bases"
+            )),
+        });
+    }
     if !is_valid_profile_name(name) && !is_registry_ref(name) {
         return Err(NonoError::ProfileInheritance(format!(
             "invalid base profile name '{}'",
@@ -3394,12 +4359,15 @@ fn load_base_profile_raw(
         )));
     }
 
-    // 0. Sibling in the same directory as the child profile.
-    //    Skip if the sibling path is the source file itself to avoid
+    // 0. Sibling in the same directory as the child profile, `.jsonc` first
+    //    like user profiles. Skip the source file itself to avoid
     //    self-references (e.g. `.nono/codex.json` extending "codex").
     if let Some(dir) = context_dir {
-        let sibling_path = dir.join(format!("{name}.json"));
-        if sibling_path.is_file() {
+        for ext in ["jsonc", "json"] {
+            let sibling_path = dir.join(format!("{name}.{ext}"));
+            if !sibling_path.is_file() {
+                continue;
+            }
             let (profile, source_path) = parse_file_backed_profile(&sibling_path)?;
             let is_self = source_file.is_some_and(|src| source_path == src);
             if !is_self {
@@ -3413,6 +4381,21 @@ fn load_base_profile_raw(
         }
     }
 
+    // A cross-package base must be fully qualified. Return it with its source
+    // path so that package-local transitive bases continue resolving as
+    // siblings of that package profile.
+    if is_registry_ref(name) {
+        let profile_path = ensure_pack_profile_available(name)?;
+        let (mut profile, source_path) = parse_file_backed_profile(&profile_path)?;
+        let package_ref = crate::package::parse_package_ref(name)?;
+        let pack_key = package_ref.key();
+        resolve_store_pack_session_hooks(&mut profile, &pack_key)?;
+        if !profile.packs.contains(&pack_key) {
+            profile.packs.push(pack_key);
+        }
+        return Ok(ResolvedBase::Sibling(profile, source_path));
+    }
+
     // 1. User profiles take precedence.
     let profile_path = resolve_user_profile_path(name)?;
     if profile_path.exists() {
@@ -3420,64 +4403,50 @@ fn load_base_profile_raw(
         return Ok(ResolvedBase::Sibling(profile, source_path));
     }
 
-    // 2. Pack-store: any installed pack with a matching `install_as`.
-    // Inject the source pack key into `packs` so it propagates through
-    // the merge chain and reaches verification even if the profile JSON
-    // doesn't declare its own pack.
-    if let Some((profile_path, pack_key)) = find_pack_store_profile(name) {
-        let mut base = parse_profile_file(&profile_path)?;
-        resolve_store_pack_session_hooks(&mut base, &pack_key)?;
-        if !base.packs.contains(&pack_key) {
-            base.packs.push(pack_key.clone());
-        }
-        return Ok(ResolvedBase::Global(base));
-    }
-
-    // 3. Built-in profile from embedded policy.
+    // 2. Built-in profile from embedded policy.
     let policy = crate::policy::load_embedded_policy()?;
     if let Some(def) = policy.profiles.get(name) {
         return Ok(ResolvedBase::Global(def.to_raw_profile()));
-    }
-
-    // 4. Pack-provided rescue: when we were entered through
-    //    `load_profile` (the explicit usage path) AND the missing
-    //    base name has at least one pack provider in the registry,
-    //    prompt to install. Inspection commands flow through
-    //    `load_profile_no_migrate`, which leaves the prompt flag off
-    //    so this branch stays dormant for them.
-    //
-    //    The lookup is registry-side — no in-tree table of "name →
-    //    pack". `migration::check_and_run` returns NotApplicable
-    //    when the registry returns no providers (or is unreachable).
-    if missing_base_prompt_enabled() {
-        let outcome = crate::migration::check_and_run(name)?;
-        match outcome {
-            crate::migration::MigrationOutcome::Migrated => {
-                if let Some((profile_path, pack_key)) = find_pack_store_profile(name) {
-                    let mut base = parse_profile_file(&profile_path)?;
-                    if !base.packs.contains(&pack_key) {
-                        base.packs.push(pack_key.clone());
-                    }
-                    resolve_store_pack_session_hooks(&mut base, &pack_key)?;
-                    return Ok(ResolvedBase::Global(base));
-                }
-            }
-            crate::migration::MigrationOutcome::Skipped => {
-                // Hint already printed by `check_and_run`. Surface a
-                // cancellation so main.rs exits cleanly without re-
-                // logging this as a fatal "inheritance error".
-                return Err(NonoError::Cancelled(format!(
-                    "install of `{name}` declined"
-                )));
-            }
-            crate::migration::MigrationOutcome::NotApplicable => {}
-        }
     }
 
     Err(NonoError::ProfileInheritance(format!(
         "base profile '{}' not found",
         name
     )))
+}
+
+/// `session_recording.file` makes the unsandboxed supervisor create a file
+/// on the host, so it is honoured only from the profile selected for the
+/// session, which `sandbox_prepare` further limits to user-authored profiles.
+/// A base reached through `extends` may be a package or built-in profile,
+/// so its destination, including any in its `platform_overrides`, is
+/// dropped before it is merged. Recording that the destination turned on
+/// stays on.
+fn drop_inherited_recording_file(base: &mut Profile) {
+    fn strip(recording: Option<&mut SessionRecordingConfig>) {
+        if let Some(recording) = recording
+            && recording.file.is_some()
+        {
+            let enabled = recording.is_enabled();
+            recording.file = None;
+            if enabled {
+                recording.enabled = Some(true);
+            }
+        }
+    }
+    strip(base.session_recording.as_mut());
+    if let Some(overrides) = base.platform_overrides.as_mut() {
+        for platform in [
+            overrides.macos.as_mut(),
+            overrides.linux.as_mut(),
+            overrides.windows.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            strip(platform.0.session_recording.as_mut());
+        }
+    }
 }
 
 /// Merge a resolved base profile with a child profile.
@@ -3551,6 +4520,10 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
         ),
         meta: child.meta,
         security: SecurityConfig {
+            session_socket_auth: child
+                .security
+                .session_socket_auth
+                .or(base.security.session_socket_auth),
             signal_mode: child.security.signal_mode.or(base.security.signal_mode),
             process_info_mode: child
                 .security
@@ -3561,6 +4534,17 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                 .security
                 .capability_elevation
                 .or(base.security.capability_elevation),
+            approval_backends: {
+                // Child overrides base by backend name, matching the child-wins
+                // key semantics used for `set_vars`/`credential_providers`.
+                let mut merged = base.security.approval_backends;
+                merged.extend(child.security.approval_backends);
+                merged
+            },
+            approval_defaults: child
+                .security
+                .approval_defaults
+                .or(base.security.approval_defaults),
             wsl2_proxy_policy: child
                 .security
                 .wsl2_proxy_policy
@@ -3665,6 +4649,17 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                 &base.network.upstream_bypass,
                 &child.network.upstream_bypass,
             ),
+            approval_backends: {
+                // Child overrides base by backend name, matching the child-wins
+                // key semantics used for `security.approval_backends`.
+                let mut merged = base.network.approval_backends;
+                merged.extend(child.network.approval_backends);
+                merged
+            },
+            approval_defaults: child
+                .network
+                .approval_defaults
+                .or(base.network.approval_defaults),
         },
         linux: LinuxConfig {
             af_unix_mediation: child
@@ -3672,12 +4667,32 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                 .af_unix_mediation
                 .or(base.linux.af_unix_mediation),
             sandbox_policy: child.linux.sandbox_policy.or(base.linux.sandbox_policy),
+            // OR-merge: an extending profile can add isolation, never remove it.
+            isolate: base.linux.isolate.clone().merge(child.linux.isolate),
         },
         diagnostics: DiagnosticsConfig {
+            redaction: RedactionConfig {
+                extra_env_vars: dedup_append(
+                    &base.diagnostics.redaction.extra_env_vars,
+                    &child.diagnostics.redaction.extra_env_vars,
+                ),
+            },
             suppress_system_services: dedup_append(
                 &base.diagnostics.suppress_system_services,
                 &child.diagnostics.suppress_system_services,
             ),
+            network_denial_audit: NetworkDenialAuditConfig {
+                rate_per_sec: child
+                    .diagnostics
+                    .network_denial_audit
+                    .rate_per_sec
+                    .or(base.diagnostics.network_denial_audit.rate_per_sec),
+                burst: child
+                    .diagnostics
+                    .network_denial_audit
+                    .burst
+                    .or(base.diagnostics.network_denial_audit.burst),
+            },
         },
         env_credentials: SecretsConfig {
             mappings: {
@@ -3708,6 +4723,11 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                     (Some(base), Some(child)) => Some(dedup_append(base, child)),
                 },
                 deny_vars: dedup_append(&base_env.deny_vars, &child_env.deny_vars),
+                // Sticky: once a base profile opts into case-insensitive
+                // matching, a child cannot silently reintroduce a
+                // case-sensitive bypass by omitting the flag.
+                case_insensitive_vars: base_env.case_insensitive_vars
+                    || child_env.case_insensitive_vars,
                 set_vars: {
                     let mut merged = base_env.set_vars.clone();
                     merged.extend(child_env.set_vars.clone());
@@ -3760,6 +4780,11 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
                 &child.rollback.exclude_globs,
             ),
         },
+        session_recording: SessionRecordingConfig::merge(
+            base.session_recording,
+            child.session_recording,
+        ),
+        show_approval_view: child.show_approval_view.or(base.show_approval_view),
         open_urls: match child.open_urls {
             Some(child_urls) => Some(child_urls),
             None => base.open_urls,
@@ -3769,7 +4794,6 @@ fn merge_profiles(base: Profile, child: Profile) -> Profile {
         allow_parent_of_protected: child
             .allow_parent_of_protected
             .or(base.allow_parent_of_protected),
-        interactive: base.interactive || child.interactive,
         skipdirs: dedup_append(&base.skipdirs, &child.skipdirs),
         packs: dedup_append(&base.packs, &child.packs),
         binary: child.binary.or(base.binary),
@@ -3805,27 +4829,79 @@ pub(crate) fn dedup_append<T: Eq + std::hash::Hash + Clone>(base: &[T], child: &
     result
 }
 
-/// Merge `allow_domain` entries from base and child profiles.
+/// Merge `allow_domain` entries from base and child profiles, or any list in
+/// which a domain may appear more than once (a profile plus `--allow-domain`).
 ///
-/// For the same domain, endpoint rules are **appended** (child rules added to base).
-/// A plain entry upgraded with endpoints from the other side becomes `WithEndpoints`.
-/// Order: base domains first, then child-only domains.
+/// For the same domain, endpoint rules are **appended** (later rules added to
+/// earlier ones). A plain entry upgraded with endpoints from the other side
+/// becomes `WithEndpoints`. Once either side has an `endpoint_policy`, the
+/// `endpoints` allow-lists join its `allow` rules, and an `endpoints` list
+/// stands for an explicit `default: deny`. A later explicit `default` replaces
+/// an earlier one; an omitted `default` inherits.
+/// Order: first-seen domain order.
+///
+/// An entry that sets both `endpoints` and `endpoint_policy` is invalid and is
+/// kept as written, unmerged, so `partition_allow_domain` still rejects it.
 pub(crate) fn merge_allow_domain(
     base: &[AllowDomainEntry],
     child: &[AllowDomainEntry],
 ) -> Vec<AllowDomainEntry> {
+    let mut invalid: Vec<AllowDomainEntry> = Vec::new();
     let mut domains: Vec<String> = Vec::new();
     let mut rules: HashMap<String, Vec<nono_proxy::config::EndpointRule>> = HashMap::new();
+    let mut policies: HashMap<String, AllowDomainEndpointPolicy> = HashMap::new();
 
     for entry in base.iter().chain(child.iter()) {
-        let (domain, endpoints) = match entry {
-            AllowDomainEntry::Plain(d) => (d.clone(), &[][..]),
-            AllowDomainEntry::WithEndpoints { domain, endpoints } => {
-                (domain.clone(), endpoints.as_slice())
+        let (domain, endpoints, policy) = match entry {
+            AllowDomainEntry::Plain(d) => (d.clone(), &[][..], None),
+            AllowDomainEntry::WithEndpoints {
+                domain,
+                endpoints,
+                endpoint_policy,
+            } => {
+                if !endpoints.is_empty() && endpoint_policy.is_some() {
+                    invalid.push(entry.clone());
+                    continue;
+                }
+                (
+                    domain.clone(),
+                    endpoints.as_slice(),
+                    endpoint_policy.as_ref(),
+                )
             }
         };
         if !domains.contains(&domain) {
             domains.push(domain.clone());
+        }
+        if let Some(policy) = policy {
+            match policies.entry(domain.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut merged) => {
+                    let merged = merged.get_mut();
+                    if policy.default.is_some() {
+                        merged.default = policy.default.clone();
+                    }
+                    merged.deny.extend_from_slice(&policy.deny);
+                    merged.approve.extend_from_slice(&policy.approve);
+                    merged.allow.extend_from_slice(&policy.allow);
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    // An earlier `endpoints` allow-list already denied
+                    // everything else; the policy inherits that default.
+                    let mut policy = policy.clone();
+                    if policy.default.is_none()
+                        && rules.get(&domain).is_some_and(|rules| !rules.is_empty())
+                    {
+                        policy.default = Some(nono_proxy::config::EndpointPolicyDefault::default());
+                    }
+                    slot.insert(policy);
+                }
+            }
+        } else if !endpoints.is_empty()
+            && let Some(merged) = policies.get_mut(&domain)
+        {
+            // A later `endpoints` allow-list denies everything it does not
+            // list, as it would on its own.
+            merged.default = Some(nono_proxy::config::EndpointPolicyDefault::default());
         }
         rules
             .entry(domain)
@@ -3833,17 +4909,39 @@ pub(crate) fn merge_allow_domain(
             .extend_from_slice(endpoints);
     }
 
-    domains
+    let mut merged: Vec<AllowDomainEntry> = domains
         .into_iter()
         .map(|domain| {
             let endpoints = rules.remove(&domain).unwrap_or_default();
-            if endpoints.is_empty() {
+            if let Some(mut policy) = policies.remove(&domain) {
+                policy.allow.extend(endpoints.into_iter().map(|rule| {
+                    nono_proxy::config::EndpointPolicyRule {
+                        method: rule.method,
+                        path: rule.path,
+                        backend: None,
+                        reason: None,
+                        timeout_secs: None,
+                        operations: None,
+                    }
+                }));
+                AllowDomainEntry::WithEndpoints {
+                    domain,
+                    endpoints: Vec::new(),
+                    endpoint_policy: Some(policy),
+                }
+            } else if endpoints.is_empty() {
                 AllowDomainEntry::Plain(domain)
             } else {
-                AllowDomainEntry::WithEndpoints { domain, endpoints }
+                AllowDomainEntry::WithEndpoints {
+                    domain,
+                    endpoints,
+                    endpoint_policy: None,
+                }
             }
         })
-        .collect()
+        .collect();
+    merged.extend(invalid);
+    merged
 }
 
 /// Get the path to a user profile (default `.json` extension, used for writes).
@@ -3890,6 +4988,23 @@ pub fn display_trust_policy_path() -> String {
 
 pub(crate) fn user_profile_draft_dir() -> Result<PathBuf> {
     Ok(crate::package::nono_config_dir()?.join("profile-drafts"))
+}
+
+/// True when `path` is inside the user profile-drafts directory.
+///
+/// `path` must already be canonical. The only caller, `load_from_file`,
+/// passes the path returned by `parse_file_backed_profile`.
+/// Uses [`Path::starts_with`] (not string prefix matching) so lookalike
+/// paths such as `profile-drafts-evil/` cannot match.
+pub(crate) fn is_under_user_profile_draft_dir(path: &Path) -> bool {
+    let Ok(drafts) = user_profile_draft_dir() else {
+        return false;
+    };
+    let Ok(drafts_canon) = drafts.canonicalize() else {
+        // Drafts dir missing or unreadable → nothing can be under it.
+        return false;
+    };
+    path.starts_with(&drafts_canon)
 }
 
 pub(crate) fn get_user_profile_draft_path(name: &str) -> Result<PathBuf> {
@@ -4086,10 +5201,7 @@ pub fn list_profiles() -> Vec<String> {
         }
     }
 
-    // Add pack-store profiles — names exposed by installed packs via
-    // `install_as`. Without this, `--profile nolabs-ai/claude` works (the
-    // resolver finds it) but `nono profile list` doesn't surface it,
-    // confusing users who expect a one-stop catalogue.
+    // Installed package profiles are always shown by fully-qualified name.
     for (name, _pack_ref) in list_pack_store_profiles() {
         if !profiles.contains(&name) {
             profiles.push(name);
@@ -4100,9 +5212,9 @@ pub fn list_profiles() -> Vec<String> {
     profiles
 }
 
-/// Scan the package store for every profile artifact, returning
-/// `(install_as_name, "<namespace>/<pack>")` pairs. Stable ordering by
-/// pack ref so callers get a deterministic catalogue.
+/// List installed packages that expose a public profile. Both tuple fields are
+/// the fully-qualified package name; the shape is retained for callers that
+/// also need the owning package key.
 #[must_use]
 pub fn list_pack_store_profiles() -> Vec<(String, String)> {
     let store = match crate::package::package_store_dir() {
@@ -4126,40 +5238,17 @@ pub fn list_pack_store_profiles() -> Vec<(String, String)> {
             if !pack_path.is_dir() {
                 continue;
             }
-            let manifest_path = pack_path.join("package.json");
-            if !manifest_path.exists() {
-                continue;
-            }
-            let Ok(manifest_str) = fs::read_to_string(&manifest_path) else {
-                continue;
-            };
-            let Ok(manifest): std::result::Result<crate::package::PackageManifest, _> =
-                serde_json::from_str(&manifest_str)
-            else {
-                continue;
-            };
             let pack_ref = format!(
                 "{}/{}",
                 ns_entry.file_name().to_string_lossy(),
                 pack_entry.file_name().to_string_lossy()
             );
-            for artifact in &manifest.artifacts {
-                if artifact.artifact_type != crate::package::ArtifactType::Profile {
-                    continue;
-                }
-                if let Some(name) = artifact.install_as.as_deref() {
-                    let install_path = pack_path.join("profiles").join(format!("{name}.json"));
-                    if install_path.exists() {
-                        out.push((name.to_string(), pack_ref.clone()));
-                        for alias in &artifact.aliases {
-                            out.push((alias.clone(), pack_ref.clone()));
-                        }
-                    }
-                }
+            if find_installed_package_profile(&pack_ref).is_some() {
+                out.push((pack_ref.clone(), pack_ref));
             }
         }
     }
-    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out.sort();
     out
 }
 
@@ -4242,76 +5331,6 @@ mod tests {
             merged.env_credentials.mappings.get("b"),
             Some(&"VAR_B".to_string())
         );
-    }
-
-    #[test]
-    fn profile_path_is_in_pack_matches_canonical_layout() {
-        let store = Path::new("/store");
-        let claude_profile = Path::new("/store/always-further/claude/profile/claude.json");
-        assert!(profile_path_is_in_pack(
-            claude_profile,
-            store,
-            "always-further",
-            "claude"
-        ));
-
-        // Different namespace must not match — guards against a third-
-        // party pack that publishes a `claude` profile triggering
-        // legacy cleanup.
-        let third_party = Path::new("/store/some-other/claude/profile/claude.json");
-        assert!(!profile_path_is_in_pack(
-            third_party,
-            store,
-            "always-further",
-            "claude"
-        ));
-
-        // Different pack name in the same namespace must not match.
-        let codex = Path::new("/store/always-further/codex/profile/codex.json");
-        assert!(!profile_path_is_in_pack(
-            codex,
-            store,
-            "always-further",
-            "claude"
-        ));
-
-        // Path outside the store entirely must not match.
-        let outside = Path::new("/elsewhere/always-further/claude/profile.json");
-        assert!(!profile_path_is_in_pack(
-            outside,
-            store,
-            "always-further",
-            "claude"
-        ));
-    }
-
-    /// Wrapped in `with_config_env` so `package_store_dir()` returns the same
-    /// path here and inside `is_official_claude_pack`. It reads
-    /// `XDG_CONFIG_HOME` live on every call, so without holding `ENV_LOCK` a
-    /// parallel test swapping the env between the two reads would make them
-    /// disagree.
-    #[test]
-    fn official_claude_pack_matches_both_published_namespaces() {
-        with_config_env(|_config_dir| {
-            let store = crate::package::package_store_dir().expect("package store dir");
-
-            for ns in ["nolabs-ai", "always-further"] {
-                let path = store.join(ns).join("claude").join("profiles/claude.json");
-                assert!(
-                    is_official_claude_pack(&path),
-                    "{ns}/claude is the official claude pack"
-                );
-            }
-
-            let third_party = store
-                .join("someone-else")
-                .join("claude")
-                .join("profiles/claude.json");
-            assert!(
-                !is_official_claude_pack(&third_party),
-                "a third-party pack publishing a `claude` profile must not trigger legacy cleanup"
-            );
-        });
     }
 
     #[test]
@@ -4399,21 +5418,6 @@ mod tests {
         let profile: Profile = serde_json::from_str(json).expect("parse");
         assert_eq!(profile.filesystem.deny, vec!["/blocked"]);
         assert_eq!(profile.filesystem.bypass_protection, vec!["$HOME/.docker"]);
-        assert_eq!(
-            profile.filesystem.suppress_save_prompt,
-            vec!["$HOME/.copilot/settings.json"]
-        );
-    }
-
-    #[test]
-    fn test_filesystem_config_ignore_alias_drains_to_suppress_save_prompt() {
-        let json = r#"{
-            "meta": {"name": "t"},
-            "filesystem": {
-                "ignore": ["$HOME/.copilot/settings.json"]
-            }
-        }"#;
-        let profile: Profile = serde_json::from_str(json).expect("parse");
         assert_eq!(
             profile.filesystem.suppress_save_prompt,
             vec!["$HOME/.copilot/settings.json"]
@@ -4613,7 +5617,7 @@ mod tests {
             &profile_path,
             r#"{
                 "meta": { "name": "custom-test" },
-                "security": { "groups": ["node_runtime"] },
+                "groups": { "include": ["node_runtime"] },
                 "network": { "block": true }
             }"#,
         )
@@ -4631,6 +5635,168 @@ mod tests {
                 .contains(&"deny_credentials".to_string())
         );
         assert!(profile.groups.include.contains(&"node_runtime".to_string()));
+    }
+
+    /// Regression for https://github.com/nolabs-ai/nono/issues/1565:
+    /// a draft sibling must not shadow a same-named user profile base.
+    #[test]
+    fn draft_extends_skips_draft_sibling_shadow_of_user_base() {
+        with_config_env(|config_dir| {
+            let profiles = config_dir.join("nono").join("profiles");
+            let drafts = config_dir.join("nono").join("profile-drafts");
+            std::fs::create_dir_all(&profiles).expect("profiles dir");
+            std::fs::create_dir_all(&drafts).expect("drafts dir");
+
+            std::fs::write(
+                profiles.join("base-grants.json"),
+                r#"{
+                    "meta": { "name": "base-grants" },
+                    "filesystem": {
+                        "read": ["/tmp/gh-nono", "/tmp/nono-ssh", "/tmp/agent.sock", "/tmp/extra"]
+                    }
+                }"#,
+            )
+            .expect("write user base");
+            // Incomplete draft sibling with the same name as the intended base.
+            std::fs::write(
+                drafts.join("base-grants.json"),
+                r#"{
+                    "meta": { "name": "base-grants" }
+                }"#,
+            )
+            .expect("write draft sibling");
+
+            let draft_path = drafts.join("claude-harness-config.json");
+            std::fs::write(
+                &draft_path,
+                r#"{
+                    "extends": "base-grants",
+                    "meta": { "name": "claude-harness-config" },
+                    "filesystem": { "read": ["/tmp/child-only"] }
+                }"#,
+            )
+            .expect("write draft child");
+
+            let from_draft = load_profile_from_path(&draft_path).expect("load draft");
+            assert!(
+                from_draft
+                    .filesystem
+                    .read
+                    .iter()
+                    .any(|p| p.contains("gh-nono")),
+                "draft must resolve the user-profile base, not the empty draft sibling; got {:?}",
+                from_draft.filesystem.read
+            );
+            assert!(
+                from_draft
+                    .filesystem
+                    .read
+                    .iter()
+                    .any(|p| p.contains("child-only")),
+                "child grants must still merge"
+            );
+        });
+    }
+
+    /// Draft-only extends targets (no user/pack/builtin) must fail closed
+    /// rather than silently resolving via draft siblings (#1565).
+    #[test]
+    fn draft_extends_draft_only_base_fails_closed() {
+        with_config_env(|config_dir| {
+            let drafts = config_dir.join("nono").join("profile-drafts");
+            std::fs::create_dir_all(&drafts).expect("drafts dir");
+            std::fs::write(
+                drafts.join("draft-only-base.json"),
+                r#"{
+                    "meta": { "name": "draft-only-base" },
+                    "filesystem": { "read": ["/tmp/should-not-merge"] }
+                }"#,
+            )
+            .expect("write draft-only base");
+            let draft_path = drafts.join("child.json");
+            std::fs::write(
+                &draft_path,
+                r#"{
+                    "extends": "draft-only-base",
+                    "meta": { "name": "child" }
+                }"#,
+            )
+            .expect("write draft child");
+
+            let err =
+                load_profile_from_path(&draft_path).expect_err("must not resolve draft sibling");
+            assert!(
+                matches!(err, NonoError::ProfileInheritance(_)),
+                "expected inheritance error, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("draft-only-base") && msg.contains("not found"),
+                "error should name the missing base: {msg}"
+            );
+        });
+    }
+
+    #[test]
+    fn is_under_user_profile_draft_dir_matches_canonical_path() {
+        with_config_env(|config_dir| {
+            let drafts = config_dir.join("nono").join("profile-drafts");
+            std::fs::create_dir_all(&drafts).expect("drafts dir");
+            let file = drafts.join("child.json");
+            std::fs::write(&file, "{}").expect("write");
+            let canon = file.canonicalize().expect("canonicalize");
+            assert!(
+                is_under_user_profile_draft_dir(&canon),
+                "canonical draft path must match"
+            );
+        });
+    }
+
+    #[test]
+    fn is_under_user_profile_draft_dir_rejects_relative_path() {
+        with_config_env(|config_dir| {
+            let drafts = config_dir.join("nono").join("profile-drafts");
+            std::fs::create_dir_all(&drafts).expect("drafts dir");
+            std::fs::write(drafts.join("child.json"), "{}").expect("write");
+            let relative = Path::new("profile-drafts").join("child.json");
+            assert!(
+                !is_under_user_profile_draft_dir(&relative),
+                "relative path must not match; callers canonicalize first"
+            );
+        });
+    }
+
+    #[test]
+    fn draft_loaded_via_lexical_path_still_skips_sibling_context() {
+        with_config_env(|config_dir| {
+            let drafts = config_dir.join("nono").join("profile-drafts");
+            std::fs::create_dir_all(drafts.join("nested")).expect("drafts dir");
+            std::fs::write(
+                drafts.join("draft-only-base.json"),
+                r#"{
+                    "meta": { "name": "draft-only-base" },
+                    "filesystem": { "read": ["/tmp/should-not-merge"] }
+                }"#,
+            )
+            .expect("write draft-only base");
+            std::fs::write(
+                drafts.join("child.json"),
+                r#"{
+                    "extends": "draft-only-base",
+                    "meta": { "name": "child" }
+                }"#,
+            )
+            .expect("write draft child");
+
+            // `..` is not canonical; parse_file_backed_profile canonicalizes
+            // before draft-dir detection, so sibling lookup must stay skipped.
+            let lexical = drafts.join("nested").join("..").join("child.json");
+            let err = load_profile_from_path(&lexical).expect_err("must not resolve draft sibling");
+            assert!(
+                matches!(err, NonoError::ProfileInheritance(_)),
+                "expected inheritance error, got {err:?}"
+            );
+        });
     }
 
     #[test]
@@ -4800,6 +5966,229 @@ mod tests {
     }
 
     #[test]
+    fn local_layer_extends_assigned_profile_and_fails_closed_without_one()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let dir = tempdir()?;
+        let config_dir = dir.path().canonicalize()?;
+        let config_dir_string = config_dir.to_string_lossy().into_owned();
+        let profiles_dir = config_dir.join("nono").join("profiles");
+        std::fs::create_dir_all(&profiles_dir)?;
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("XDG_CONFIG_HOME", config_dir_string.as_str()),
+            ("NONO_NO_MIGRATE", "0"),
+            ("NONO_AUTO_MIGRATE", "0"),
+        ]);
+        std::fs::write(
+            profiles_dir.join("thin.json"),
+            r#"{ "extends": "@platform", "meta": { "name": "thin" }, "filesystem": { "read": ["/tmp/local"] } }"#,
+        )?;
+        assert_eq!(
+            extends_platform_assigned("thin", &[]),
+            PlatformBases {
+                default: true,
+                ..Default::default()
+            }
+        );
+        assert!(extends_platform_assigned("default", &[]).is_empty());
+
+        // A named alternative is a reserved base; a bogus `@` name is not, and
+        // the two must not share an error. Nothing else asserts these strings.
+        std::fs::write(
+            profiles_dir.join("named.json"),
+            r#"{ "extends": ["@platform/codex-cli", "@platform/codex-cli"], "meta": { "name": "named" } }"#,
+        )?;
+        assert_eq!(
+            extends_platform_assigned("named", &[]),
+            PlatformBases {
+                selectors: ["codex-cli".to_string()].into(),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            extends_platform_assigned("thin", &["@platform/pi".to_string()]),
+            PlatformBases {
+                default: true,
+                selectors: ["pi".to_string()].into(),
+                ..Default::default()
+            }
+        );
+        // `ResolvedBase` is not `Debug`, so match rather than `expect_err`.
+        let message = |name: &str| match load_base_profile_raw(name, None, None) {
+            Ok(_) => panic!("'{name}' must not resolve to a profile"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message("@other").contains("unknown reserved base"));
+        assert!(message("@platformish").contains("unknown reserved base"));
+        assert!(message("@platform").contains("requires advisory mode"));
+        // As a top-level `--profile` with no platform policy to resolve it, a
+        // reserved base gives that reason rather than a missing-file error.
+        let direct = load_profile_with_extends("@platform/codex-cli", &[])
+            .expect_err("no platform policy here");
+        assert!(
+            direct.to_string().contains("requires advisory mode"),
+            "{direct}"
+        );
+        assert!(message("@platform/codex-cli").contains("requires advisory mode"));
+        assert!(message("@platform/codex-cli").contains("@platform/codex-cli"));
+        for invalid in [
+            "@platform/",
+            "@platform/Codex",
+            "@platform/a/b",
+            "@platform/-x",
+        ] {
+            assert!(
+                message(invalid).contains("invalid platform profile selector"),
+                "{invalid}"
+            );
+        }
+
+        // A revision suffix is the published-profile parent form. It gets its
+        // own answer, and the preview walk reports it so startup can refuse
+        // it before refreshing or printing anything.
+        let pinned = message("@platform/developer-opencode:r2");
+        assert!(pinned.contains("pins a revision"), "{pinned}");
+        assert!(
+            pinned.contains("\"@platform/developer-opencode\""),
+            "{pinned}"
+        );
+        assert!(message("@platform/Codex:r2").contains("invalid platform profile selector"));
+        std::fs::write(
+            profiles_dir.join("pinned.json"),
+            r#"{ "extends": ["@platform/developer-opencode:r2"], "meta": { "name": "pinned" } }"#,
+        )?;
+        let bases = extends_platform_assigned("pinned", &[]);
+        assert!(bases.is_empty());
+        assert_eq!(
+            bases.invalid.as_deref(),
+            Some("@platform/developer-opencode:r2")
+        );
+        assert!(
+            bases
+                .validate()
+                .is_err_and(|e| e.to_string().contains("pins a revision"))
+        );
+        assert!(extends_platform_assigned("named", &[]).validate().is_ok());
+        assert!(platform_base_selector("acme/assets").is_none());
+        assert!(platform_base_selector("@platformish").is_none());
+
+        // No assigned profile installed: fail closed, never fall back.
+        assert!(load_profile_with_extends("thin", &[]).is_err());
+
+        let assigned: Profile = serde_json::from_str(
+            r#"{ "meta": { "name": "assigned" }, "groups":{"include":["tenant-required"]}, "filesystem": { "read": ["/tmp/assigned"] } }"#,
+        )?;
+        let policy = crate::policy::delivered_policy(&std::collections::BTreeMap::from([(
+            "tenant-required".into(),
+            serde_json::json!({"description":"required protection", "required":true}),
+        )]))?;
+        let base = |selector: Option<&str>| {
+            let mut profile = assigned.clone();
+            if let Some(selector) = selector {
+                profile
+                    .filesystem
+                    .read
+                    .push(format!("/tmp/selected/{selector}"));
+            }
+            Ok(bundle::ManagedProfile {
+                profile,
+                policy: policy.clone(),
+            })
+        };
+        let (merged, selector) = load_profile_over_assigned("thin", &[], base)?;
+        let merged = merged.profile;
+        assert_eq!(selector, None);
+        assert!(
+            merged
+                .filesystem
+                .read
+                .contains(&"/tmp/assigned".to_string())
+        );
+        assert!(merged.filesystem.read.contains(&"/tmp/local".to_string()));
+        assert!(
+            merged
+                .groups
+                .include
+                .contains(&"tenant-required".to_string())
+        );
+        assert!(load_profile_over_assigned("default", &[], base).is_err());
+
+        // A named alternative layers the same way and reports its selector.
+        let (named, selector) = load_profile_over_assigned("named", &[], base)?;
+        assert_eq!(selector.as_deref(), Some("codex-cli"));
+        assert!(
+            named
+                .profile
+                .filesystem
+                .read
+                .contains(&"/tmp/selected/codex-cli".to_string())
+        );
+
+        // One graph, one delivered policy: mixing bases fails closed.
+        std::fs::write(
+            profiles_dir.join("mixed.json"),
+            r#"{ "extends": ["@platform", "@platform/codex-cli"], "meta": { "name": "mixed" } }"#,
+        )?;
+        let mixed = load_profile_over_assigned("mixed", &[], base)
+            .expect_err("mixed bases")
+            .to_string();
+        assert!(mixed.contains("one platform base"), "{mixed}");
+
+        std::fs::write(
+            profiles_dir.join("first.json"),
+            r#"{"meta":{"name":"first"},"binary":"/bin/first"}"#,
+        )?;
+        std::fs::write(
+            profiles_dir.join("last.json"),
+            r#"{"meta":{"name":"last"},"binary":"/bin/last"}"#,
+        )?;
+        std::fs::write(
+            profiles_dir.join("project.json"),
+            r#"{"extends":["first","thin","last"],"meta":{"name":"project"}}"#,
+        )?;
+        assert!(extends_platform_assigned("project", &[]).default);
+        let merged = load_profile_over_assigned("project", &[], base)?.0.profile;
+        assert_eq!(merged.binary.as_deref(), Some("/bin/last"));
+        assert!(
+            merged
+                .filesystem
+                .read
+                .contains(&"/tmp/assigned".to_string())
+        );
+        assert!(merged.filesystem.read.contains(&"/tmp/local".to_string()));
+        assert!(extends_platform_assigned("last", &["thin".into()]).default);
+        let merged =
+            load_profile_over_assigned("last", &["@platform".into(), "first".into()], base)?
+                .0
+                .profile;
+        assert_eq!(merged.binary.as_deref(), Some("/bin/last"));
+        assert!(
+            merged
+                .filesystem
+                .read
+                .contains(&"/tmp/assigned".to_string())
+        );
+
+        // Exclusions inherited from a local base obey the delivered group's
+        // required flag, even when the local policy has no such group.
+        std::fs::write(
+            profiles_dir.join("first.json"),
+            r#"{"groups":{"exclude":["tenant-required"]}}"#,
+        )?;
+        let error = load_profile_over_assigned("project", &[], base)
+            .expect_err("cannot exclude a platform-required group");
+        assert!(error.to_string().contains("Cannot exclude required groups"));
+        assert!(error.to_string().contains("tenant-required"));
+
+        // The base does not leak into later loads.
+        assert!(load_profile_with_extends("thin", &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn test_load_profile_with_extends_missing_base_fails_closed()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let _guard = match crate::test_env::ENV_LOCK.lock() {
@@ -4873,12 +6262,25 @@ mod tests {
         let canonical_str = canonical.to_str().expect("tmpdir is valid UTF-8");
         let _env = crate::test_env::EnvVarGuard::set_all(&[("XDG_CONFIG_HOME", canonical_str)]);
 
+        crate::test_env::write_fake_pack(
+            &canonical,
+            "acme",
+            "widget",
+            "widget",
+            r#"{"meta":{"name":"widget"}}"#,
+            &[],
+            None,
+        );
+
         let profiles = list_profiles();
         assert!(profiles.contains(&"linux-host-compat".to_string()));
+        assert!(profiles.contains(&"acme/widget".to_string()));
+        assert!(!profiles.contains(&"widget".to_string()));
         // These profiles were removed from built-ins; they ship via registry packs:
         //   claude-code / claude → nolabs-ai/claude   (formerly always-further/claude, removed v0.43.0)
         //   codex               → nolabs-ai/codex    (formerly always-further/codex, removed v0.43.0)
-        //   opencode            → nolabs-ai/opencode (formerly always-further/opencode, removed)
+        //   opencode            → nolabs-ai/opencode (v2; removed)
+        //   opencode-v1         → nolabs-ai/opencode-v1
         //   openclaw            → nolabs-ai/openclaw (removed v0.71.0)
         //   swival              → jedisct1/swival   (removed v0.71.0; official namespace of Swival's creator)
         assert!(!profiles.contains(&"claude-code".to_string()));
@@ -5056,6 +6458,7 @@ mod tests {
             environment: Some(EnvironmentConfig {
                 allow_vars: None,
                 deny_vars: vec!["GH_TOKEN".into()],
+                case_insensitive_vars: false,
                 set_vars: Default::default(),
             }),
             ..Default::default()
@@ -5064,6 +6467,7 @@ mod tests {
             environment: Some(EnvironmentConfig {
                 allow_vars: None,
                 deny_vars: vec!["ANTHROPIC_API_KEY".into()],
+                case_insensitive_vars: false,
                 set_vars: Default::default(),
             }),
             ..Default::default()
@@ -5081,6 +6485,7 @@ mod tests {
             environment: Some(EnvironmentConfig {
                 allow_vars: None,
                 deny_vars: vec!["GH_TOKEN".into(), "ANTHROPIC_API_KEY".into()],
+                case_insensitive_vars: false,
                 set_vars: Default::default(),
             }),
             ..Default::default()
@@ -5089,6 +6494,7 @@ mod tests {
             environment: Some(EnvironmentConfig {
                 allow_vars: None,
                 deny_vars: vec!["ANTHROPIC_API_KEY".into()],
+                case_insensitive_vars: false,
                 set_vars: Default::default(),
             }),
             ..Default::default()
@@ -5196,28 +6602,6 @@ mod tests {
     }
 
     #[test]
-    fn test_secrets_alias_backward_compat() {
-        // "secrets" should still work as an alias for "env_credentials"
-        let json_str = r#"{
-            "meta": { "name": "test-profile" },
-            "secrets": {
-                "openai_api_key": "OPENAI_API_KEY"
-            }
-        }"#;
-
-        let profile: Profile = serde_json::from_str(json_str).expect("Failed to parse profile");
-        assert_eq!(profile.env_credentials.mappings.len(), 1);
-        assert_eq!(
-            profile
-                .env_credentials
-                .mappings
-                .get("openai_api_key")
-                .map(|s| s.as_str()),
-            Some("OPENAI_API_KEY")
-        );
-    }
-
-    #[test]
     fn test_empty_env_credentials_config() {
         let json_str = r#"{ "meta": { "name": "test-profile" } }"#;
 
@@ -5235,7 +6619,11 @@ mod tests {
             ..Default::default()
         };
 
-        merge_implicit_default_groups(&mut profile).expect("merge should succeed");
+        merge_implicit_default_groups(
+            &mut profile,
+            &crate::policy::load_embedded_policy().expect("policy"),
+        )
+        .expect("merge should succeed");
 
         // Should contain base groups
         assert!(
@@ -5282,7 +6670,11 @@ mod tests {
             ..Default::default()
         };
 
-        merge_implicit_default_groups(&mut profile).expect("merge should succeed");
+        merge_implicit_default_groups(
+            &mut profile,
+            &crate::policy::load_embedded_policy().expect("policy"),
+        )
+        .expect("merge should succeed");
 
         assert!(
             !profile
@@ -5374,37 +6766,6 @@ mod tests {
     }
 
     // ============================================================================
-    // is_http_token_char tests
-    // ============================================================================
-
-    #[test]
-    fn test_http_token_char_alphanumeric() {
-        assert!(is_http_token_char('a'));
-        assert!(is_http_token_char('Z'));
-        assert!(is_http_token_char('0'));
-        assert!(is_http_token_char('9'));
-    }
-
-    #[test]
-    fn test_http_token_char_special_chars() {
-        // valid special chars in header token names: !#$%&'*+-.^_`|~
-        for c in "!#$%&'*+-.^_`|~".chars() {
-            assert!(is_http_token_char(c), "Expected '{}' to be valid tchar", c);
-        }
-    }
-
-    #[test]
-    fn test_http_token_char_rejects_invalid() {
-        // Control chars, space, colon, parentheses should be rejected
-        assert!(!is_http_token_char(' '));
-        assert!(!is_http_token_char(':'));
-        assert!(!is_http_token_char('('));
-        assert!(!is_http_token_char(')'));
-        assert!(!is_http_token_char('\r'));
-        assert!(!is_http_token_char('\n'));
-    }
-
-    // ============================================================================
     // Custom credential validation integration tests
     //
     // These test the full validation chain including:
@@ -5416,6 +6777,7 @@ mod tests {
 
     fn header_cred_builder() -> CustomCredentialDef {
         CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("api_key".to_string()),
             auth: None,
@@ -5427,6 +6789,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5439,9 +6802,202 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_phantom_format() {
+        let with = |fmt: &str| CustomCredentialDef {
+            phantom_format: Some(fmt.to_string()),
+            ..header_cred_builder()
+        };
+        assert!(validate_custom_credential("t", &with("ghp_{}")).is_ok());
+        for bad in ["{}", "Bearer {}", "a/{}", "nono_{}", "noplaceholder"] {
+            assert!(
+                validate_custom_credential("t", &with(bad)).is_err(),
+                "{bad}"
+            );
+        }
+
+        // Requires a session-phantom credential source.
+        let mut no_source = with("ghp_{}");
+        no_source.credential_key = None;
+        no_source.redeem_phantoms = vec!["x".to_string()];
+        assert!(validate_custom_credential("t", &no_source).is_err());
+
+        // Reserved env vars, explicit or derived from the credential key.
+        for name in ["NONO_PROXY_TOKEN", "HTTPS_PROXY", "OPENAI_BASE_URL"] {
+            let mut c = with("ghp_{}");
+            c.env_var = Some(name.to_string());
+            assert!(validate_custom_credential("t", &c).is_err(), "{name}");
+        }
+        let mut derived = with("ghp_{}");
+        derived.credential_key = Some("https_proxy".to_string());
+        assert!(validate_custom_credential("t", &derived).is_err());
+
+        // A URI credential key cannot derive an env var name.
+        let mut uri = with("ghp_{}");
+        uri.credential_key = Some("op://v/i/f".to_string());
+        assert!(validate_custom_credential("t", &uri).is_err());
+        uri.env_var = Some("GH_TOKEN".to_string());
+        assert!(validate_custom_credential("t", &uri).is_ok());
+    }
+
+    #[test]
+    fn test_phantom_format_deserializes_and_rejects_unknown_format_key() {
+        let ok: CustomCredentialDef = serde_json::from_str(
+            r#"{"upstream":"https://a.example.com","credential_key":"k","phantom_format":"ghp_{}"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.phantom_format.as_deref(), Some("ghp_{}"));
+        let err = serde_json::from_str::<CustomCredentialDef>(
+            r#"{"upstream":"https://a.example.com","credential_key":"k","format":"ghp_{}"}"#,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
     fn test_validate_custom_credential_valid() {
         let cred = header_cred_builder();
         assert!(validate_custom_credential("test", &cred).is_ok());
+    }
+
+    /// Issue #1690: manifest credentials with inline routes must become
+    /// custom_credentials entries that resolve_credentials accepts.
+    #[test]
+    fn test_credentials_from_manifest_maps_inline_custom_route() {
+        let json = r#"{
+            "version": "0.1.0",
+            "credentials": [{
+                "name": "my_api",
+                "upstream": "http://127.0.0.1:6335",
+                "source": "file:///tmp/my_api.token",
+                "env_var": "MY_API_PHANTOM",
+                "inject": {
+                    "mode": "header",
+                    "header": "Authorization",
+                    "format": "Bearer {}"
+                }
+            }]
+        }"#;
+        let manifest =
+            nono::manifest::CapabilityManifest::from_json(json).expect("manifest should parse");
+        manifest.validate().expect("manifest should validate");
+
+        let builtin = HashSet::new();
+        let (names, custom) =
+            credentials_from_manifest(&manifest.credentials, &builtin).expect("map credentials");
+
+        assert_eq!(names, vec!["my_api".to_string()]);
+        let route = custom.get("my_api").expect("custom route present");
+        assert_eq!(route.upstream, "http://127.0.0.1:6335");
+        assert_eq!(
+            route.credential_key.as_deref(),
+            Some("file:///tmp/my_api.token")
+        );
+        assert_eq!(route.env_var.as_deref(), Some("MY_API_PHANTOM"));
+        assert_eq!(route.inject_mode, InjectMode::Header);
+        assert_eq!(route.inject_header, "Authorization");
+        assert_eq!(route.credential_format.as_deref(), Some("Bearer {}"));
+        // Manifest Credential has no redeem_phantoms field; do not invent names.
+        assert!(route.redeem_phantoms.is_empty());
+
+        // End-to-end: resolve_credentials must accept the mapped route.
+        let net_policy = crate::network_policy::load_network_policy(
+            crate::config::embedded::embedded_network_policy_json(),
+        )
+        .expect("load network policy");
+        let routes = crate::network_policy::resolve_credentials(&net_policy, &names, &custom)
+            .expect("custom route should resolve");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].prefix, "my_api");
+        assert_eq!(routes[0].upstream, "http://127.0.0.1:6335");
+    }
+
+    /// Built-in service names stay name-only; inline fields do not override
+    /// the embedded network-policy route.
+    #[test]
+    fn test_credentials_from_manifest_builtin_name_not_custom() {
+        let json = r#"{
+            "version": "0.1.0",
+            "credentials": [{
+                "name": "openai",
+                "upstream": "https://example.invalid/override",
+                "source": "env://OPENAI_API_KEY"
+            }]
+        }"#;
+        let manifest =
+            nono::manifest::CapabilityManifest::from_json(json).expect("manifest should parse");
+
+        let builtin: HashSet<String> = ["openai".to_string()].into_iter().collect();
+        let (names, custom) =
+            credentials_from_manifest(&manifest.credentials, &builtin).expect("map credentials");
+
+        assert_eq!(names, vec!["openai".to_string()]);
+        assert!(
+            custom.is_empty(),
+            "built-in names must not create custom_credentials overrides"
+        );
+
+        let net_policy = crate::network_policy::load_network_policy(
+            crate::config::embedded::embedded_network_policy_json(),
+        )
+        .expect("load network policy");
+        let routes = crate::network_policy::resolve_credentials(&net_policy, &names, &custom)
+            .expect("built-in openai should resolve from network policy");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].prefix, "openai");
+        assert_ne!(
+            routes[0].upstream, "https://example.invalid/override",
+            "built-in route must come from network policy, not manifest override"
+        );
+    }
+
+    /// Fail closed: non-loopback HTTP upstream is rejected with a clear error.
+    #[test]
+    fn test_credentials_from_manifest_rejects_illegal_upstream() {
+        let json = r#"{
+            "version": "0.1.0",
+            "credentials": [{
+                "name": "bad_api",
+                "upstream": "http://api.example.com",
+                "source": "env://BAD_TOKEN"
+            }]
+        }"#;
+        let manifest =
+            nono::manifest::CapabilityManifest::from_json(json).expect("manifest should parse");
+
+        let err = credentials_from_manifest(&manifest.credentials, &HashSet::new())
+            .expect_err("non-loopback HTTP upstream must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("HTTPS") || msg.contains("http"),
+            "error should mention HTTPS/http requirement, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_credentials_from_manifest_rejects_duplicate_names() {
+        let json = r#"{
+            "version": "0.1.0",
+            "credentials": [
+                {
+                    "name": "dup",
+                    "upstream": "https://a.example.com",
+                    "source": "env://A"
+                },
+                {
+                    "name": "dup",
+                    "upstream": "https://b.example.com",
+                    "source": "env://B"
+                }
+            ]
+        }"#;
+        let manifest =
+            nono::manifest::CapabilityManifest::from_json(json).expect("manifest should parse");
+
+        let err = credentials_from_manifest(&manifest.credentials, &HashSet::new())
+            .expect_err("duplicate credential names must be rejected");
+        assert!(
+            err.to_string().contains("duplicate credential name"),
+            "error should mention duplicate name, got: {err}"
+        );
     }
 
     #[test]
@@ -5580,6 +7136,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_spiffe_only_valid() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "http://127.0.0.1:8080".to_string(),
             credential_key: None,
             auth: None,
@@ -5591,6 +7148,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5607,6 +7165,115 @@ mod tests {
             rate_limit: None,
         };
         assert!(validate_custom_credential("testapi", &cred).is_ok());
+    }
+
+    #[test]
+    fn test_validate_redeem_phantoms_composes_with_credential_key() {
+        // A route may both inject a managed credential (credential_key) and
+        // resolve caller-presented phantoms (redeem_phantoms): the managed
+        // value goes into inject_header, caller phantoms resolve on other headers.
+        let mut cred = header_cred_builder();
+        cred.redeem_phantoms = vec!["partner-token".to_string()];
+        assert!(validate_custom_credential("test", &cred).is_ok());
+    }
+
+    /// `redeem_phantoms` alone satisfies the at-least-one-auth-mechanism rule.
+    #[test]
+    fn test_validate_redeem_phantoms_alone_is_sufficient_auth() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = None;
+        cred.redeem_phantoms = vec!["partner-token".to_string()];
+        assert!(validate_custom_credential("test", &cred).is_ok());
+    }
+
+    #[test]
+    fn test_validate_redeem_phantoms_with_aws_auth_rejected() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = None;
+        cred.redeem_phantoms = vec!["partner-token".to_string()];
+        cred.aws_auth = Some(nono_proxy::config::AwsAuthConfig::default());
+        let err = validate_custom_credential("test", &cred)
+            .expect_err("redeem_phantoms + aws_auth must be rejected");
+        assert!(err.to_string().contains("redeem_phantoms"));
+    }
+
+    fn ops_policy(ops: &[&str]) -> nono_proxy::config::EndpointPolicyConfig {
+        nono_proxy::config::EndpointPolicyConfig {
+            allow: vec![nono_proxy::config::EndpointPolicyRule {
+                method: "POST".to_string(),
+                path: "/".into(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+                operations: Some(ops.iter().map(|s| s.to_string()).collect()),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_validate_operations_requires_aws_auth() {
+        let mut cred = header_cred_builder();
+        cred.endpoint_policy = Some(ops_policy(&["Describe*"]));
+        let err = validate_custom_credential("test", &cred)
+            .expect_err("operations without aws_auth must be rejected");
+        assert!(err.to_string().contains("aws_auth"));
+
+        cred.credential_key = None;
+        cred.aws_auth = Some(nono_proxy::config::AwsAuthConfig::default());
+        validate_custom_credential("test", &cred).expect("operations with aws_auth is valid");
+    }
+
+    #[test]
+    fn test_validate_operations_allowed_on_aws_upstream_without_aws_auth() {
+        let mut cred = header_cred_builder();
+        cred.upstream = "https://ssm.us-east-1.amazonaws.com".to_string();
+        cred.endpoint_policy = Some(ops_policy(&["Describe*"]));
+        validate_custom_credential("test", &cred)
+            .expect("operations on an AWS upstream are valid without aws_auth");
+    }
+
+    #[test]
+    fn test_validate_operations_rejects_bad_patterns() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = None;
+        cred.aws_auth = Some(nono_proxy::config::AwsAuthConfig::default());
+        for bad in [vec![], vec!["Get[A]"], vec!["a.b"], vec!["{A,B}"]] {
+            cred.endpoint_policy = Some(ops_policy(&bad));
+            assert!(
+                validate_custom_credential("test", &cred).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_redeem_phantoms_rejects_empty_name() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = None;
+        cred.redeem_phantoms = vec!["".to_string()];
+        let err = validate_custom_credential("test", &cred)
+            .expect_err("empty redeem_phantoms name must be rejected");
+        assert!(err.to_string().contains("redeem_phantoms"));
+    }
+
+    #[test]
+    fn test_validate_redeem_phantoms_with_spiffe_rejected() {
+        // spiffe branches to its own intercept handler that never resolves
+        // caller phantoms, so redeem_phantoms could not be honored — reject.
+        let mut cred = header_cred_builder();
+        cred.credential_key = None;
+        cred.redeem_phantoms = vec!["partner-token".to_string()];
+        cred.spiffe = Some(nono_proxy::config::SpiffeAuthConfig::Jwt {
+            workload_api_socket: "/run/spire/agent/api.sock".to_string(),
+            audience: vec!["test-audience".to_string()],
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            svid_hint: None,
+        });
+        let err = validate_custom_credential("test", &cred)
+            .expect_err("redeem_phantoms + spiffe must be rejected");
+        assert!(err.to_string().contains("redeem_phantoms"));
     }
 
     #[test]
@@ -5636,6 +7303,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_valid() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -5647,6 +7315,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5662,6 +7331,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_missing_pattern() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -5673,6 +7343,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5690,6 +7361,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_pattern_without_placeholder() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -5701,6 +7373,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5718,6 +7391,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_with_replacement() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -5729,6 +7403,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5744,6 +7419,7 @@ mod tests {
     #[test]
     fn test_validate_url_path_mode_replacement_without_placeholder() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.telegram.org".to_string(),
             credential_key: Some("telegram_token".to_string()),
             auth: None,
@@ -5755,6 +7431,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5772,6 +7449,7 @@ mod tests {
     #[test]
     fn test_validate_query_param_mode_valid() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://maps.googleapis.com".to_string(),
             credential_key: Some("google_maps_key".to_string()),
             auth: None,
@@ -5783,6 +7461,7 @@ mod tests {
             query_param_name: Some("key".to_string()),
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5798,6 +7477,7 @@ mod tests {
     #[test]
     fn test_validate_query_param_mode_missing_param_name() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://maps.googleapis.com".to_string(),
             credential_key: Some("google_maps_key".to_string()),
             auth: None,
@@ -5809,6 +7489,7 @@ mod tests {
             query_param_name: None, // Missing required field
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5826,6 +7507,7 @@ mod tests {
     #[test]
     fn test_validate_query_param_mode_empty_param_name() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://maps.googleapis.com".to_string(),
             credential_key: Some("google_maps_key".to_string()),
             auth: None,
@@ -5837,6 +7519,7 @@ mod tests {
             query_param_name: Some("".to_string()), // Empty
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -5854,6 +7537,7 @@ mod tests {
     #[test]
     fn test_validate_basic_auth_mode_valid() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("example_basic_auth".to_string()),
             auth: None,
@@ -5865,6 +7549,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -6054,6 +7739,7 @@ mod tests {
 
     fn oauth2_cred_builder() -> CustomCredentialDef {
         CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: None,
             auth: Some(OAuth2Config {
@@ -6072,6 +7758,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -6231,6 +7918,40 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_oauth2_extra_params_reserved_key_rejected() {
+        let mut cred = oauth2_cred_builder();
+        cred.auth = Some(OAuth2Config {
+            token_url: "https://auth.example.com/oauth/token".to_string(),
+            client_id: "my-client".to_string(),
+            client_secret: "env://SECRET".to_string(),
+            scope: String::new(),
+            client_assertion: None,
+            extra_params: [("client_secret".to_string(), "other".to_string())].into(),
+        });
+        let err = validate_custom_credential("test", &cred)
+            .expect_err("reserved extra_params key should be rejected");
+        assert!(err.to_string().contains("client_secret"));
+    }
+
+    #[test]
+    fn test_validate_oauth2_extra_params_extension_allowed() {
+        let mut cred = oauth2_cred_builder();
+        cred.auth = Some(OAuth2Config {
+            token_url: "https://auth.example.com/oauth/token".to_string(),
+            client_id: "my-client".to_string(),
+            client_secret: "env://SECRET".to_string(),
+            scope: String::new(),
+            client_assertion: None,
+            extra_params: [(
+                "audience".to_string(),
+                "https://tenant.example.com/api/v2/".to_string(),
+            )]
+            .into(),
+        });
+        assert!(validate_custom_credential("test", &cred).is_ok());
+    }
+
+    #[test]
     fn test_validate_oauth2_scope_optional() {
         let mut cred = oauth2_cred_builder();
         cred.auth = Some(OAuth2Config {
@@ -6357,11 +8078,6 @@ mod tests {
         assert!(err.contains("mutually exclusive"));
     }
 
-    // Note: the legacy `allowed_commands` placement (under the security
-    // section) is covered by an in-process unit test in
-    // `deprecated_schema::tests::legacy_security_allowed_commands_drains_to_canonical_commands_allow`,
-    // keeping legacy JSON literals confined to that module.
-
     #[test]
     fn test_security_config_allowed_commands_defaults_empty() {
         let json = r#"{
@@ -6428,6 +8144,8 @@ mod tests {
                 tls_intercept: None,
                 upstream_proxy: None,
                 upstream_bypass: Vec::new(),
+                approval_backends: BTreeMap::new(),
+                approval_defaults: None,
             },
             diagnostics: DiagnosticsConfig::default(),
             linux: LinuxConfig::default(),
@@ -6454,6 +8172,8 @@ mod tests {
                 exclude_patterns: vec!["node_modules".to_string()],
                 exclude_globs: vec!["*.pyc".to_string()],
             },
+            session_recording: None,
+            show_approval_view: None,
             open_urls: Some(OpenUrlConfig {
                 allow_origins: vec!["https://base.example.com".to_string()],
                 allow_localhost: false,
@@ -6461,7 +8181,6 @@ mod tests {
             allow_launch_services: Some(false),
             allow_gpu: Some(false),
             allow_parent_of_protected: None,
-            interactive: false,
             skipdirs: vec!["vendor".to_string()],
             packs: vec![],
             binary: None,
@@ -6520,6 +8239,8 @@ mod tests {
                 tls_intercept: None,
                 upstream_proxy: None,
                 upstream_bypass: Vec::new(),
+                approval_backends: BTreeMap::new(),
+                approval_defaults: None,
             },
             diagnostics: DiagnosticsConfig::default(),
             linux: LinuxConfig::default(),
@@ -6546,6 +8267,8 @@ mod tests {
                 exclude_patterns: vec![],
                 exclude_globs: vec![],
             },
+            session_recording: None,
+            show_approval_view: None,
             open_urls: Some(OpenUrlConfig {
                 allow_origins: vec!["https://child.example.com".to_string()],
                 allow_localhost: true,
@@ -6553,7 +8276,6 @@ mod tests {
             allow_launch_services: Some(true),
             allow_gpu: Some(true),
             allow_parent_of_protected: Some(true),
-            interactive: false,
             skipdirs: vec!["dist".to_string()],
             packs: vec![],
             binary: None,
@@ -6564,6 +8286,22 @@ mod tests {
     }
 
     // --- merge_profiles unit tests ---
+
+    #[test]
+    fn test_merge_profiles_inherits_and_overrides_approval_view() {
+        let hidden = r#"{"show_approval_view": false}"#;
+        let shown = r#"{"show_approval_view": true}"#;
+        for (base, child, expected) in [
+            ("{}", "{}", None),
+            (hidden, "{}", Some(false)),
+            (hidden, shown, Some(true)),
+            (shown, hidden, Some(false)),
+        ] {
+            let base = serde_json::from_str(base).expect("base profile");
+            let child = serde_json::from_str(child).expect("child profile");
+            assert_eq!(merge_profiles(base, child).show_approval_view, expected);
+        }
+    }
 
     #[test]
     fn test_merge_profiles_appends_filesystem_paths() {
@@ -6620,10 +8358,266 @@ mod tests {
     }
 
     #[test]
+    fn test_profile_parses_linux_isolate() {
+        let profile: Profile = serde_json::from_str(
+            r#"{"meta":{"name":"iso"},"linux":{"isolate":{"network":true,"uts":true}}}"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            profile.linux.isolate,
+            LinuxIsolateConfig {
+                network: true,
+                ipc: false,
+                uts: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_profile_rejects_unknown_isolate_fields() {
+        // An unknown field must not let a profile believe it is isolated.
+        let result = serde_json::from_str::<Profile>(
+            r#"{"meta":{"name":"iso"},"linux":{"isolate":{"pid":true}}}"#,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_profile_parses_and_merges_isolate_mounts() {
+        let base: Profile = serde_json::from_str(
+            r#"{"meta":{"name":"base"},"linux":{"isolate":{"mounts":true,"extra_masks":["/opt/a.sock","/opt/b.sock"]}}}"#,
+        )
+        .expect("parse");
+        assert!(base.linux.isolate.mounts);
+        #[cfg(target_os = "linux")]
+        assert_eq!(base.linux.isolate.labels(), vec!["mounts"]);
+        let child: Profile = serde_json::from_str(
+            r#"{"meta":{"name":"child"},"linux":{"isolate":{"mounts":false,"extra_masks":["/opt/b.sock","/opt/c.sock"]}}}"#,
+        )
+        .expect("parse");
+        let merged = merge_profiles(base, child);
+        assert!(merged.linux.isolate.mounts, "child cannot drop mounts");
+        assert_eq!(
+            merged.linux.isolate.extra_masks,
+            vec!["/opt/a.sock", "/opt/b.sock", "/opt/c.sock"],
+            "extra_masks is a deduplicated append; no layer removes a mask"
+        );
+    }
+
+    #[test]
+    fn test_merge_profiles_isolate_is_or_merged() {
+        let mut base = base_profile();
+        base.linux.isolate.network = true;
+        let mut child = child_profile();
+        child.linux.isolate.ipc = true;
+        let merged = merge_profiles(base, child);
+        assert!(
+            merged.linux.isolate.network,
+            "child cannot drop base isolation"
+        );
+        assert!(merged.linux.isolate.ipc, "child can add isolation");
+        assert!(!merged.linux.isolate.uts);
+    }
+
+    #[test]
+    fn test_profile_parses_and_merges_isolate_loopback() {
+        let profile: Profile = serde_json::from_str(
+            r#"{"meta":{"name":"iso"},"linux":{"isolate":{"network":true,"loopback":true}}}"#,
+        )
+        .expect("parse");
+        assert!(profile.linux.isolate.loopback);
+        #[cfg(target_os = "linux")]
+        assert_eq!(profile.linux.isolate.labels(), vec!["net", "loopback"]);
+
+        let mut base = base_profile();
+        base.linux.isolate.loopback = true;
+        let child: Profile = serde_json::from_str(
+            r#"{"meta":{"name":"child"},"linux":{"isolate":{"loopback":false}}}"#,
+        )
+        .expect("parse");
+        assert!(merge_profiles(base, child).linux.isolate.loopback);
+    }
+
+    #[test]
+    fn test_merge_profiles_explicit_false_cannot_remove_isolation() {
+        let mut base = base_profile();
+        base.linux.isolate.network = true;
+        let child: Profile = serde_json::from_str(
+            r#"{"meta":{"name":"child"},"linux":{"isolate":{"network":false}}}"#,
+        )
+        .expect("parse");
+        let merged = merge_profiles(base, child);
+        assert!(merged.linux.isolate.network);
+    }
+
+    #[test]
     fn test_merge_profiles_appends_security_groups() {
         let merged = merge_profiles(base_profile(), child_profile());
         assert!(merged.groups.include.contains(&"base_group".to_string()));
         assert!(merged.groups.include.contains(&"child_group".to_string()));
+    }
+
+    #[test]
+    fn test_merge_profiles_unions_security_approval_backends() {
+        let mut base = base_profile();
+        base.security.approval_backends.insert(
+            "terminal-gate".to_string(),
+            ApprovalBackendConfig {
+                backend_type: crate::command_policy::ApprovalBackendType::Terminal,
+                url: None,
+                timeout_secs: None,
+                mode: None,
+                backends: Vec::new(),
+                auth: None,
+            },
+        );
+        base.security.approval_defaults = Some(ApprovalDefaultsConfig {
+            backend: Some("terminal-gate".to_string()),
+            timeout_secs: None,
+        });
+
+        let mut child = child_profile();
+        child.security.approval_backends.insert(
+            "webhook-gate".to_string(),
+            ApprovalBackendConfig {
+                backend_type: crate::command_policy::ApprovalBackendType::Webhook,
+                url: Some("https://approval.example".to_string()),
+                timeout_secs: Some(30),
+                mode: None,
+                backends: Vec::new(),
+                auth: None,
+            },
+        );
+
+        let merged = merge_profiles(base, child);
+        // Both backends survive the union; child adds without dropping base.
+        assert!(
+            merged
+                .security
+                .approval_backends
+                .contains_key("terminal-gate")
+        );
+        assert!(
+            merged
+                .security
+                .approval_backends
+                .contains_key("webhook-gate")
+        );
+        // Child has no defaults, so base's default is inherited (child.or(base)).
+        assert_eq!(
+            merged
+                .security
+                .approval_defaults
+                .and_then(|d| d.backend)
+                .as_deref(),
+            Some("terminal-gate")
+        );
+    }
+
+    #[test]
+    fn test_merge_profiles_unions_network_approval_backends() {
+        let mut base = base_profile();
+        base.network.approval_backends.insert(
+            "terminal-gate".to_string(),
+            ApprovalBackendConfig {
+                backend_type: crate::command_policy::ApprovalBackendType::Terminal,
+                url: None,
+                timeout_secs: None,
+                mode: None,
+                backends: Vec::new(),
+                auth: None,
+            },
+        );
+        base.network.approval_defaults = Some(ApprovalDefaultsConfig {
+            backend: Some("terminal-gate".to_string()),
+            timeout_secs: None,
+        });
+
+        let mut child = child_profile();
+        child.network.approval_backends.insert(
+            "webhook-gate".to_string(),
+            ApprovalBackendConfig {
+                backend_type: crate::command_policy::ApprovalBackendType::Webhook,
+                url: Some("https://approval.example".to_string()),
+                timeout_secs: Some(30),
+                mode: None,
+                backends: Vec::new(),
+                auth: None,
+            },
+        );
+
+        let merged = merge_profiles(base, child);
+        // Both backends survive the union; child adds without dropping base.
+        assert!(
+            merged
+                .network
+                .approval_backends
+                .contains_key("terminal-gate")
+        );
+        assert!(
+            merged
+                .network
+                .approval_backends
+                .contains_key("webhook-gate")
+        );
+        // Child has no network defaults, so base's default is inherited.
+        assert_eq!(
+            merged
+                .network
+                .approval_defaults
+                .and_then(|d| d.backend)
+                .as_deref(),
+            Some("terminal-gate")
+        );
+    }
+
+    #[test]
+    fn test_merge_profiles_child_network_approval_defaults_win() {
+        let mut base = base_profile();
+        base.network.approval_defaults = Some(ApprovalDefaultsConfig {
+            backend: Some("base-default".to_string()),
+            timeout_secs: None,
+        });
+        let mut child = child_profile();
+        child.network.approval_defaults = Some(ApprovalDefaultsConfig {
+            backend: Some("child-default".to_string()),
+            timeout_secs: None,
+        });
+
+        let merged = merge_profiles(base, child);
+        assert_eq!(
+            merged
+                .network
+                .approval_defaults
+                .and_then(|d| d.backend)
+                .as_deref(),
+            Some("child-default")
+        );
+    }
+
+    #[test]
+    fn test_merge_profiles_child_approval_defaults_win() {
+        let mut base = base_profile();
+        base.security.approval_defaults = Some(ApprovalDefaultsConfig {
+            backend: Some("base-default".to_string()),
+            timeout_secs: None,
+        });
+        let mut child = child_profile();
+        child.security.approval_defaults = Some(ApprovalDefaultsConfig {
+            backend: Some("child-default".to_string()),
+            timeout_secs: None,
+        });
+
+        let merged = merge_profiles(base, child);
+        assert_eq!(
+            merged
+                .security
+                .approval_defaults
+                .and_then(|d| d.backend)
+                .as_deref(),
+            Some("child-default")
+        );
     }
 
     #[test]
@@ -6782,6 +8776,7 @@ mod tests {
         base.network.custom_credentials.insert(
             "svc_a".to_string(),
             CustomCredentialDef {
+                redeem_phantoms: Vec::new(),
                 upstream: "https://a.example.com".to_string(),
                 credential_key: Some("key_a".to_string()),
                 auth: None,
@@ -6793,6 +8788,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -6808,6 +8804,7 @@ mod tests {
         child.network.custom_credentials.insert(
             "svc_b".to_string(),
             CustomCredentialDef {
+                redeem_phantoms: Vec::new(),
                 upstream: "https://b.example.com".to_string(),
                 credential_key: Some("key_b".to_string()),
                 auth: None,
@@ -6819,6 +8816,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -6869,6 +8867,25 @@ mod tests {
 
         let merged = merge_profiles(base, child);
         assert!(merged.network.block, "base block=true must be inherited");
+    }
+
+    #[test]
+    fn test_merge_profiles_network_approvals_cannot_clear_inherited_block() {
+        let mut base = base_profile();
+        base.network.block = true;
+        let mut child = child_profile();
+        child.network.approval_backends.insert(
+            "terminal".to_string(),
+            serde_json::from_str(r#"{"type":"terminal"}"#).expect("terminal backend"),
+        );
+        let merged = merge_profiles(base, child);
+        assert!(
+            merged.network.block,
+            "approval config cannot loosen an inherited hard block"
+        );
+        assert!(merged.network.approval_backends.contains_key("terminal"));
+        // Launch validation rejects this combination instead of starting an
+        // approval proxy that could override the inherited network block.
     }
 
     #[test]
@@ -6952,6 +8969,7 @@ mod tests {
         base.network.custom_credentials.insert(
             "svc_shared".to_string(),
             CustomCredentialDef {
+                redeem_phantoms: Vec::new(),
                 upstream: "https://base.example.com".to_string(),
                 credential_key: Some("key_base".to_string()),
                 auth: None,
@@ -6963,6 +8981,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -6978,6 +8997,7 @@ mod tests {
         child.network.custom_credentials.insert(
             "svc_shared".to_string(),
             CustomCredentialDef {
+                redeem_phantoms: Vec::new(),
                 upstream: "https://child.example.com".to_string(),
                 credential_key: Some("key_child".to_string()),
                 auth: None,
@@ -6989,6 +9009,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -7336,25 +9357,6 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_profiles_interactive_or_semantics() {
-        // base=false, child=false -> false
-        let merged = merge_profiles(base_profile(), child_profile());
-        assert!(!merged.interactive);
-
-        // base=true, child=false -> true
-        let mut base = base_profile();
-        base.interactive = true;
-        let merged = merge_profiles(base, child_profile());
-        assert!(merged.interactive);
-
-        // base=false, child=true -> true
-        let mut child = child_profile();
-        child.interactive = true;
-        let merged = merge_profiles(base_profile(), child);
-        assert!(merged.interactive);
-    }
-
-    #[test]
     fn test_merge_profiles_extends_consumed() {
         let child = child_profile(); // has extends = Some(vec!["base"])
         let merged = merge_profiles(base_profile(), child);
@@ -7559,6 +9561,273 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_profiles_diagnostics_redaction_env_vars_append() {
+        let mut base = base_profile();
+        base.diagnostics.redaction.extra_env_vars =
+            vec!["ACME_API_KEY".to_string(), "ACME_*".to_string()];
+        let mut child = child_profile();
+        child.diagnostics.redaction.extra_env_vars =
+            vec!["ACME_*".to_string(), "WIDGET_TOKEN".to_string()];
+
+        let merged = merge_profiles(base, child);
+
+        assert_eq!(
+            merged.diagnostics.redaction.extra_env_vars,
+            vec![
+                "ACME_API_KEY".to_string(),
+                "ACME_*".to_string(),
+                "WIDGET_TOKEN".to_string(),
+            ],
+            "a child profile widens the inherited redaction list, never replaces it"
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_redaction_rejects_empty_pattern() {
+        let mut profile = base_profile();
+        profile.diagnostics.redaction.extra_env_vars = vec![String::new()];
+
+        let err = validate_profile_env_var_patterns(&profile)
+            .expect_err("an empty pattern must be rejected, not silently ignored");
+
+        assert!(
+            err.to_string()
+                .contains("diagnostics.redaction.extra_env_vars"),
+            "error should name the offending field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_redaction_rejects_whitespace_only_pattern() {
+        let mut profile = base_profile();
+        profile.diagnostics.redaction.extra_env_vars = vec!["  ".to_string()];
+
+        let err = validate_profile_env_var_patterns(&profile).expect_err(
+            "a whitespace-only pattern trims away to no rule and must be rejected here",
+        );
+
+        assert!(
+            err.to_string()
+                .contains("diagnostics.redaction.extra_env_vars"),
+            "error should name the offending field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_redaction_accepts_globs_and_exact_names() {
+        let mut profile = base_profile();
+        profile.diagnostics.redaction.extra_env_vars = vec![
+            "ACME_API_KEY".to_string(),
+            "ACME_*".to_string(),
+            "*_SECRET".to_string(),
+        ];
+
+        assert!(validate_profile_env_var_patterns(&profile).is_ok());
+    }
+
+    fn denial_audit(rate: Option<u32>, burst: Option<u32>) -> NetworkDenialAuditConfig {
+        NetworkDenialAuditConfig {
+            rate_per_sec: rate,
+            burst,
+        }
+    }
+
+    #[test]
+    fn test_network_denial_audit_defaults_when_unset() {
+        let limits =
+            NetworkDenialAuditLimits::resolve(NetworkDenialAuditConfig::default(), None, None)
+                .expect("defaults resolve");
+        assert_eq!(limits, NetworkDenialAuditLimits::default());
+        assert_eq!(limits.rate_per_sec, NETWORK_DENIAL_AUDIT_DEFAULT_RATE);
+        assert_eq!(limits.burst, NETWORK_DENIAL_AUDIT_DEFAULT_BURST);
+    }
+
+    #[test]
+    fn test_network_denial_audit_profile_values_are_used() {
+        let limits =
+            NetworkDenialAuditLimits::resolve(denial_audit(Some(100), Some(500)), None, None)
+                .expect("profile values resolve");
+        assert_eq!((limits.rate_per_sec, limits.burst), (100, 500));
+    }
+
+    #[test]
+    fn test_network_denial_audit_cli_overrides_profile_per_field() {
+        // CLI sets only the rate; the burst still comes from the profile.
+        let limits =
+            NetworkDenialAuditLimits::resolve(denial_audit(Some(100), Some(500)), Some(7), None)
+                .expect("mixed sources resolve");
+        assert_eq!((limits.rate_per_sec, limits.burst), (7, 500));
+
+        // CLI sets only the burst; the rate falls back to the default.
+        let limits =
+            NetworkDenialAuditLimits::resolve(NetworkDenialAuditConfig::default(), None, Some(9))
+                .expect("cli burst over default rate");
+        assert_eq!(
+            (limits.rate_per_sec, limits.burst),
+            (NETWORK_DENIAL_AUDIT_DEFAULT_RATE, 9)
+        );
+    }
+
+    #[test]
+    fn test_network_denial_audit_accepts_ceilings_and_one() {
+        let limits = NetworkDenialAuditLimits::resolve(
+            denial_audit(
+                Some(NETWORK_DENIAL_AUDIT_MAX_RATE),
+                Some(NETWORK_DENIAL_AUDIT_MAX_BURST),
+            ),
+            None,
+            None,
+        )
+        .expect("ceilings are accepted");
+        assert_eq!(limits.rate_per_sec, NETWORK_DENIAL_AUDIT_MAX_RATE);
+        assert_eq!(limits.burst, NETWORK_DENIAL_AUDIT_MAX_BURST);
+        assert!(
+            NetworkDenialAuditLimits::resolve(denial_audit(Some(1), Some(1)), None, None).is_ok()
+        );
+    }
+
+    #[test]
+    fn test_network_denial_audit_rejects_zero_and_over_ceiling_from_profile() {
+        for cfg in [
+            denial_audit(Some(0), None),
+            denial_audit(Some(NETWORK_DENIAL_AUDIT_MAX_RATE + 1), None),
+            denial_audit(None, Some(0)),
+            denial_audit(None, Some(NETWORK_DENIAL_AUDIT_MAX_BURST + 1)),
+            denial_audit(Some(u32::MAX), Some(u32::MAX)),
+        ] {
+            let err = NetworkDenialAuditLimits::resolve(cfg, None, None)
+                .expect_err("out-of-range profile value must be rejected");
+            assert!(matches!(err, NonoError::ProfileParse(_)), "{err:?}");
+            assert!(
+                err.to_string()
+                    .contains("diagnostics.network_denial_audit."),
+                "error must name the profile key: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_network_denial_audit_rejects_out_of_range_cli_and_names_flag() {
+        let err =
+            NetworkDenialAuditLimits::resolve(NetworkDenialAuditConfig::default(), Some(0), None)
+                .expect_err("zero rate rejected");
+        assert!(matches!(err, NonoError::ConfigParse(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("--network-denial-audit-rate"),
+            "{err}"
+        );
+
+        let err = NetworkDenialAuditLimits::resolve(
+            NetworkDenialAuditConfig::default(),
+            None,
+            Some(NETWORK_DENIAL_AUDIT_MAX_BURST + 1),
+        )
+        .expect_err("over-ceiling burst rejected");
+        assert!(
+            err.to_string().contains("--network-denial-audit-burst"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_network_denial_audit_invalid_profile_value_is_rejected_even_when_cli_overrides() {
+        // A CLI override must not launder a bad profile at load time: the
+        // profile is validated on its own when it loads.
+        let mut profile = Profile::default();
+        profile.diagnostics.network_denial_audit = denial_audit(Some(0), None);
+        assert!(validate_profile_network_denial_audit(&profile).is_err());
+        profile.diagnostics.network_denial_audit = denial_audit(Some(10), Some(10));
+        assert!(validate_profile_network_denial_audit(&profile).is_ok());
+    }
+
+    #[test]
+    fn test_network_denial_audit_merge_child_overrides_per_field() {
+        let mut base = Profile::default();
+        base.diagnostics.network_denial_audit = denial_audit(Some(100), Some(500));
+        let mut child = Profile::default();
+        child.diagnostics.network_denial_audit = denial_audit(None, Some(40));
+
+        let merged = merge_profiles(base, child);
+        assert_eq!(
+            merged.diagnostics.network_denial_audit,
+            denial_audit(Some(100), Some(40)),
+            "child burst overrides; unset child rate inherits the base"
+        );
+    }
+
+    #[test]
+    fn test_network_denial_audit_parses_from_json_and_rejects_unknown_key() {
+        let profile: Profile = serde_json::from_str(
+            r#"{ "diagnostics": { "network_denial_audit": { "rate_per_sec": 60, "burst": 200 } } }"#,
+        )
+        .expect("network_denial_audit should parse");
+        assert_eq!(
+            profile.diagnostics.network_denial_audit,
+            denial_audit(Some(60), Some(200))
+        );
+
+        let parsed: std::result::Result<Profile, _> = serde_json::from_str(
+            r#"{ "diagnostics": { "network_denial_audit": { "enforce": false } } }"#,
+        );
+        assert!(parsed.is_err(), "unknown keys must be rejected");
+
+        let parsed: std::result::Result<Profile, _> = serde_json::from_str(
+            r#"{ "diagnostics": { "network_denial_audit": { "burst": -1 } } }"#,
+        );
+        assert!(parsed.is_err(), "negative values must not parse");
+    }
+
+    /// The published schema must agree with the ceilings enforced at runtime.
+    #[test]
+    fn test_network_denial_audit_schema_bounds_match_constants() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../data/nono-profile.schema.json"))
+                .expect("schema is valid JSON");
+        let props = &schema["$defs"]["NetworkDenialAuditConfig"]["properties"];
+        assert_eq!(props["rate_per_sec"]["minimum"], 1);
+        assert_eq!(
+            props["rate_per_sec"]["maximum"],
+            NETWORK_DENIAL_AUDIT_MAX_RATE
+        );
+        assert_eq!(props["burst"]["minimum"], 1);
+        assert_eq!(props["burst"]["maximum"], NETWORK_DENIAL_AUDIT_MAX_BURST);
+    }
+
+    #[test]
+    fn test_diagnostics_redaction_parses_from_json() {
+        let profile: Profile = serde_json::from_str(
+            r#"{
+                "diagnostics": {
+                    "redaction": { "extra_env_vars": ["ACME_*"] }
+                }
+            }"#,
+        )
+        .expect("profile with diagnostics.redaction should parse");
+
+        assert_eq!(
+            profile.diagnostics.redaction.extra_env_vars,
+            vec!["ACME_*".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_diagnostics_redaction_rejects_unknown_key() {
+        let parsed: std::result::Result<Profile, _> = serde_json::from_str(
+            r#"{
+                "diagnostics": {
+                    "redaction": { "allow_unredacted": ["PATH"] }
+                }
+            }"#,
+        );
+
+        assert!(
+            parsed.is_err(),
+            "diagnostics.redaction must not accept unknown keys; \
+             a typo there would silently fail to redact"
+        );
+    }
+
+    #[test]
     fn test_merge_profiles_diagnostics_suppressions_append() {
         let mut base = base_profile();
         base.diagnostics.suppress_system_services = vec![
@@ -7735,7 +10004,6 @@ mod tests {
             workdir: WorkdirConfig {
                 access: WorkdirAccess::Read,
             },
-            interactive: false,
             ..Default::default()
         };
 
@@ -7748,7 +10016,6 @@ mod tests {
             workdir: WorkdirConfig {
                 access: WorkdirAccess::ReadWrite,
             },
-            interactive: true,
             ..Default::default()
         };
 
@@ -7764,7 +10031,6 @@ mod tests {
             WorkdirAccess::ReadWrite,
             "later base should override workdir"
         );
-        assert!(merged.interactive, "interactive should be OR'd");
     }
 
     #[test]
@@ -7921,6 +10187,71 @@ mod tests {
     }
 
     #[test]
+    fn test_extends_resolves_jsonc_sibling() {
+        let dir = tempdir().expect("tmpdir");
+        std::fs::write(
+            dir.path().join("shared.jsonc"),
+            r#"{
+                // comment
+                "meta": { "name": "shared" },
+                "filesystem": { "allow": ["/tmp/shared"] },
+            }"#,
+        )
+        .expect("write");
+        let child_path = dir.path().join("child.json");
+        std::fs::write(
+            &child_path,
+            r#"{ "extends": "shared", "meta": { "name": "child" } }"#,
+        )
+        .expect("write");
+
+        let profile = match load_from_file(&child_path, &[]) {
+            Ok(profile) => profile,
+            Err(err) => panic!("resolve: {err}"),
+        };
+        assert!(
+            profile
+                .filesystem
+                .allow
+                .contains(&"/tmp/shared".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extends_jsonc_self_still_resolves_json_sibling() {
+        let dir = tempdir().expect("tmpdir");
+        std::fs::write(
+            dir.path().join("base.json"),
+            r#"{ "meta": { "name": "base" }, "filesystem": { "allow": ["/tmp/base"] } }"#,
+        )
+        .expect("write");
+        let self_path = dir.path().join("base.jsonc");
+        std::fs::write(
+            &self_path,
+            r#"{ "extends": "base", "meta": { "name": "my-base" } }"#,
+        )
+        .expect("write");
+
+        let profile = match load_from_file(&self_path, &[]) {
+            Ok(profile) => profile,
+            Err(err) => panic!("resolve: {err}"),
+        };
+        assert!(profile.filesystem.allow.contains(&"/tmp/base".to_string()));
+    }
+
+    #[test]
+    fn test_profile_file_paths_are_not_registry_refs() {
+        for path in ["profiles/foo.json", "profiles/foo.jsonc"] {
+            assert!(!is_registry_ref(path), "{path} is not a registry ref");
+            assert!(is_file_path_ref(path), "{path} is a file path");
+        }
+        for pkg in ["acme/claude", "acme/claude@1.0.0"] {
+            assert!(is_registry_ref(pkg), "{pkg} is a registry ref");
+            assert!(!is_file_path_ref(pkg), "{pkg} is not a file path");
+        }
+    }
+
+    #[test]
     fn test_network_profile_deserialization_distinguishes_absent_null_and_value() {
         let absent: Profile = serde_json::from_str(r#"{ "meta": { "name": "absent" } }"#)
             .expect("parse absent profile");
@@ -8054,37 +10385,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_removed_interactive_field_is_rejected() {
+        let json = r#"{
+            "meta": { "name": "removed-interactive" },
+            "interactive": true
+        }"#;
+        let result: std::result::Result<Profile, _> = serde_json::from_str(json);
+        assert!(
+            result.is_err(),
+            "removed top-level field 'interactive' must be rejected"
+        );
+    }
+
     // Note: legacy `policy` patch deserialization (the full set of
     // `add_allow_*`, `add_deny_*`, `override_deny`, `exclude_groups`)
     // draining into canonical sections is covered by integration tests in
     // `tests/legacy_drain_unit_tests.rs`.
-
-    #[test]
-    fn test_network_config_accepts_verb_noun_collection_aliases() {
-        let profile: Profile = serde_json::from_str(
-            r#"{
-                "meta": { "name": "aliases" },
-                "network": {
-                    "block": true,
-                    "allow_proxy": ["api.openai.com"],
-                    "allow_port": [3000],
-                    "external_proxy": "squid.corp:3128"
-                }
-            }"#,
-        )
-        .expect("parse profile with supported aliases");
-
-        assert!(profile.network.block);
-        assert_eq!(
-            profile.network.allow_domain,
-            vec![AllowDomainEntry::Plain("api.openai.com".to_string())]
-        );
-        assert_eq!(profile.network.open_port, vec![3000]);
-        assert_eq!(
-            profile.network.upstream_proxy.as_deref(),
-            Some("squid.corp:3128")
-        );
-    }
 
     #[test]
     fn test_network_config_serializes_new_names() {
@@ -8277,7 +10594,9 @@ mod tests {
             AllowDomainEntry::Plain("api.openai.com".to_string())
         );
         match &profile.network.allow_domain[1] {
-            AllowDomainEntry::WithEndpoints { domain, endpoints } => {
+            AllowDomainEntry::WithEndpoints {
+                domain, endpoints, ..
+            } => {
                 assert_eq!(domain, "api.github.com");
                 assert_eq!(endpoints.len(), 2);
                 assert_eq!(endpoints[0].method, "GET");
@@ -8293,16 +10612,18 @@ mod tests {
     fn test_merge_allow_domain_appends_endpoints_for_same_domain() {
         let base = vec![AllowDomainEntry::WithEndpoints {
             domain: "api.github.com".to_string(),
+            endpoint_policy: None,
             endpoints: vec![nono_proxy::config::EndpointRule {
                 method: "GET".to_string(),
-                path: "/repos/my-org/**".to_string(),
+                path: "/repos/my-org/**".into(),
             }],
         }];
         let child = vec![AllowDomainEntry::WithEndpoints {
             domain: "api.github.com".to_string(),
+            endpoint_policy: None,
             endpoints: vec![nono_proxy::config::EndpointRule {
                 method: "POST".to_string(),
-                path: "/repos/my-org/*/issues".to_string(),
+                path: "/repos/my-org/*/issues".into(),
             }],
         }];
 
@@ -8310,7 +10631,9 @@ mod tests {
 
         assert_eq!(merged.len(), 1);
         match &merged[0] {
-            AllowDomainEntry::WithEndpoints { domain, endpoints } => {
+            AllowDomainEntry::WithEndpoints {
+                domain, endpoints, ..
+            } => {
                 assert_eq!(domain, "api.github.com");
                 assert_eq!(endpoints.len(), 2);
                 assert_eq!(endpoints[0].method, "GET");
@@ -8325,9 +10648,10 @@ mod tests {
         let base = vec![AllowDomainEntry::Plain("api.github.com".to_string())];
         let child = vec![AllowDomainEntry::WithEndpoints {
             domain: "api.github.com".to_string(),
+            endpoint_policy: None,
             endpoints: vec![nono_proxy::config::EndpointRule {
                 method: "GET".to_string(),
-                path: "/repos/**".to_string(),
+                path: "/repos/**".into(),
             }],
         }];
 
@@ -8335,7 +10659,9 @@ mod tests {
 
         assert_eq!(merged.len(), 1);
         match &merged[0] {
-            AllowDomainEntry::WithEndpoints { domain, endpoints } => {
+            AllowDomainEntry::WithEndpoints {
+                domain, endpoints, ..
+            } => {
                 assert_eq!(domain, "api.github.com");
                 assert_eq!(endpoints.len(), 1);
             }
@@ -8344,13 +10670,228 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_allow_domain_appends_endpoint_policy_rules() {
+        let base: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{ "domain": "github.com", "endpoint_policy": {
+                "deny": [{ "method": "*", "path": "/*/*/git-receive-pack" }],
+                "approve": [{ "method": "*", "path": "/*/*/**" }]
+            } }]"#,
+        )
+        .unwrap();
+        let child: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[
+                { "domain": "github.com", "endpoint_policy": {
+                    "allow": [{ "method": "GET", "path": "/login" }],
+                    "default": { "decision": "deny" }
+                } },
+                { "domain": "github.com", "endpoints": [{ "method": "GET", "path": "/favicon.ico" }] }
+            ]"#,
+        )
+        .unwrap();
+
+        let merged = merge_allow_domain(&base, &child);
+
+        assert_eq!(merged.len(), 1);
+        match &merged[0] {
+            AllowDomainEntry::WithEndpoints {
+                endpoints,
+                endpoint_policy: Some(policy),
+                ..
+            } => {
+                assert!(endpoints.is_empty());
+                assert_eq!(policy.deny.len(), 1, "base deny rules must survive");
+                assert_eq!(policy.approve.len(), 1);
+                let allowed: Vec<&str> = policy.allow.iter().map(|r| r.path.as_str()).collect();
+                assert_eq!(allowed, vec!["/login", "/favicon.ico"]);
+            }
+            other => panic!("expected an endpoint_policy entry, got {other:?}"),
+        }
+    }
+
+    fn merged_policy(merged: &[AllowDomainEntry]) -> nono_proxy::config::EndpointPolicyConfig {
+        match merged {
+            [
+                AllowDomainEntry::WithEndpoints {
+                    endpoint_policy: Some(policy),
+                    ..
+                },
+            ] => policy.to_proxy(),
+            other => panic!("expected one endpoint_policy entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_merge_allow_domain_omitted_child_default_inherits() {
+        use nono_proxy::config::EndpointPolicyDecision;
+        let base: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{ "domain": "github.com", "endpoint_policy": {
+                "default": { "decision": "approve" }
+            } }]"#,
+        )
+        .unwrap();
+        let child: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{ "domain": "github.com", "endpoint_policy": {
+                "allow": [{ "method": "GET", "path": "/login" }]
+            } }]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            merged_policy(&merge_allow_domain(&base, &child))
+                .default
+                .decision,
+            EndpointPolicyDecision::Approve,
+            "a child without default must keep the base's"
+        );
+
+        let explicit: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{ "domain": "github.com", "endpoint_policy": {
+                "default": { "decision": "deny" }
+            } }]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            merged_policy(&merge_allow_domain(&base, &explicit))
+                .default
+                .decision,
+            EndpointPolicyDecision::Deny
+        );
+    }
+
+    #[test]
+    fn test_merge_allow_domain_endpoints_keep_their_default_deny() {
+        use nono_proxy::config::EndpointPolicyDecision;
+        let endpoints: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{ "domain": "github.com", "endpoints": [{ "method": "*", "path": "/acme/**" }] }]"#,
+        )
+        .unwrap();
+        // A policy that leaves `default` out must not turn the allow-list into
+        // allow-everything, in either order.
+        let policy: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{ "domain": "github.com", "endpoint_policy": {
+                "deny": [{ "method": "*", "path": "/*/*/git-receive-pack" }]
+            } }]"#,
+        )
+        .unwrap();
+        for merged in [
+            merge_allow_domain(&endpoints, &policy),
+            merge_allow_domain(&policy, &endpoints),
+        ] {
+            let merged = merged_policy(&merged);
+            assert_eq!(merged.default.decision, EndpointPolicyDecision::Deny);
+            assert_eq!(merged.allow.len(), 1);
+            assert_eq!(merged.deny.len(), 1);
+        }
+
+        // A later allow-list re-imposes default deny over an earlier allow.
+        let open: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{ "domain": "github.com", "endpoint_policy": {
+                "default": { "decision": "allow" }
+            } }]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            merged_policy(&merge_allow_domain(&open, &endpoints))
+                .default
+                .decision,
+            EndpointPolicyDecision::Deny
+        );
+    }
+
+    #[test]
+    fn test_merge_allow_domain_keeps_entries_with_both_fields_for_rejection() {
+        let base: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{ "domain": "github.com", "endpoint_policy": {
+                "approve": [{ "method": "*", "path": "/**" }]
+            } }]"#,
+        )
+        .unwrap();
+        let invalid: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[{
+                "domain": "github.com",
+                "endpoints": [{ "method": "*", "path": "/acme/**" }],
+                "endpoint_policy": { "allow": [{ "method": "*", "path": "/**" }] }
+            }]"#,
+        )
+        .unwrap();
+        let merged = merge_allow_domain(&base, &invalid);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[1], invalid[0],
+            "the invalid entry must survive as written"
+        );
+    }
+
+    #[test]
+    fn test_allow_domain_policy_entry_serializes_without_empty_endpoints() {
+        let entry: AllowDomainEntry = serde_json::from_str(
+            r#"{ "domain": "github.com", "endpoint_policy": { "approve": [{ "method": "*", "path": "/**" }] } }"#,
+        )
+        .unwrap();
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert!(encoded.get("endpoints").is_none(), "{encoded}");
+        assert!(encoded["endpoint_policy"].get("default").is_none());
+        let decoded: AllowDomainEntry = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, entry);
+    }
+
+    fn profile_with_allow_domain(entry: &str) -> Profile {
+        let mut profile = Profile::default();
+        profile.network.allow_domain = vec![serde_json::from_str(entry).unwrap()];
+        profile
+    }
+
+    #[test]
+    fn test_allow_domain_operations_require_aws_domain() {
+        let ops = r#""endpoint_policy": { "allow": [{ "method": "POST", "path": "/", "operations": ["Describe*"] }] } }"#;
+        for domain in ["ssm.us-east-1.amazonaws.com", "*.amazonaws.com"] {
+            let profile = profile_with_allow_domain(&format!(r#"{{ "domain": "{domain}", {ops}"#));
+            validate_profile_domain_patterns(&profile).unwrap_or_else(|e| panic!("{domain}: {e}"));
+        }
+        for domain in ["api.github.com", "evilamazonaws.com"] {
+            let profile = profile_with_allow_domain(&format!(r#"{{ "domain": "{domain}", {ops}"#));
+            let err = validate_profile_domain_patterns(&profile)
+                .expect_err("operations on a non-AWS domain must be rejected");
+            assert!(err.to_string().contains("AWS upstream"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_allow_domain_operations_reject_bad_patterns() {
+        let profile = profile_with_allow_domain(
+            r#"{ "domain": "ssm.us-east-1.amazonaws.com", "endpoint_policy": { "deny": [{ "method": "POST", "path": "/", "operations": ["Delete[a]"] }] } }"#,
+        );
+        let err = validate_profile_domain_patterns(&profile)
+            .expect_err("operation patterns outside the charset must be rejected");
+        assert!(
+            err.to_string().contains("ssm.us-east-1.amazonaws.com"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_allow_domain_entry_rejects_unknown_keys() {
+        let err = serde_json::from_str::<AllowDomainEntry>(
+            r#"{ "domain": "github.com", "endpoint_polcy": { "approve": [] } }"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no other keys"), "{err}");
+        assert!(
+            serde_json::from_str::<AllowDomainEntry>(
+                r#"{ "domain": "github.com", "endpoint_policy": { "deafult": {} } }"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_merge_allow_domain_preserves_distinct_domains() {
         let base = vec![AllowDomainEntry::Plain("api.openai.com".to_string())];
         let child = vec![AllowDomainEntry::WithEndpoints {
             domain: "api.github.com".to_string(),
+            endpoint_policy: None,
             endpoints: vec![nono_proxy::config::EndpointRule {
                 method: "GET".to_string(),
-                path: "/repos/**".to_string(),
+                path: "/repos/**".into(),
             }],
         }];
 
@@ -8436,6 +10977,30 @@ mod tests {
     }
 
     #[test]
+    fn session_socket_auth_defaults_off_and_inherits_explicit_settings() {
+        let unset: Profile = serde_json::from_value(serde_json::json!({})).expect("profile");
+        assert_eq!(unset.security.session_socket_auth, None);
+        let mut base = base_profile();
+        base.security.session_socket_auth = Some(true);
+        let merged = merge_profiles(base.clone(), unset);
+        assert_eq!(merged.security.session_socket_auth, Some(true));
+        let disabled: Profile = serde_json::from_value(serde_json::json!({
+            "security": {"session_socket_auth": false}
+        }))
+        .expect("disabled profile");
+        assert_eq!(
+            merge_profiles(base, disabled).security.session_socket_auth,
+            Some(false)
+        );
+        assert!(
+            serde_json::from_value::<Profile>(serde_json::json!({
+                "security": {"session_socket_auth": "true"}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_security_config_process_info_mode_allow_all() {
         let json = r#"{
             "meta": { "name": "pim-alias" },
@@ -8495,6 +11060,22 @@ mod tests {
 
     // --- JSON Schema validation tests ---
 
+    #[test]
+    fn test_profile_rejects_invalid_command_sha256() {
+        let error = parse_profile_bytes(
+            br#"{
+                "command_policies": {
+                    "commands": {
+                        "git": { "sha256": "not-a-sha256" }
+                    }
+                }
+            }"#,
+        )
+        .expect_err("invalid command sha256 must fail profile loading");
+
+        assert!(error.to_string().contains("invalid_command_sha256"));
+    }
+
     /// Helper: validate a JSON string against the embedded profile schema.
     fn validate_against_schema(json_str: &str) -> std::result::Result<(), String> {
         let schema_str = crate::config::embedded::embedded_profile_schema();
@@ -8513,6 +11094,34 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("; "))
         }
+    }
+
+    #[test]
+    fn test_schema_validates_command_sha256() {
+        let json = r#"{
+            "command_policies": {
+                "commands": {
+                    "git": {
+                        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF"
+                    }
+                }
+            }
+        }"#;
+
+        validate_against_schema(json).expect("valid command sha256 should pass schema validation");
+    }
+
+    #[test]
+    fn test_schema_rejects_invalid_command_sha256() {
+        let json = r#"{
+            "command_policies": {
+                "commands": {
+                    "git": { "sha256": "not-a-sha256" }
+                }
+            }
+        }"#;
+
+        assert!(validate_against_schema(json).is_err());
     }
 
     #[test]
@@ -8623,11 +11232,11 @@ mod tests {
             "network": {
                 "block": false,
                 "network_profile": "anthropic",
-                "proxy_allow": ["extra.example.com"],
-                "allow_port": [8080]
+                "allow_domain": ["extra.example.com"],
+                "open_port": [8080]
             },
             "workdir": { "access": "readwrite" },
-            "undo": {
+            "rollback": {
                 "exclude_patterns": ["node_modules"],
                 "exclude_globs": ["*.tmp"]
             }
@@ -8724,9 +11333,49 @@ mod tests {
             }
         }"#;
         validate_against_schema(json)
-            .expect("documented tool-sandbox edge policy should pass schema validation");
+            .expect("documented command-policy edge should pass schema validation");
         serde_json::from_str::<Profile>(json)
-            .expect("documented tool-sandbox edge policy should parse as a profile");
+            .expect("documented command-policy edge should parse as a profile");
+    }
+
+    #[test]
+    fn test_schema_and_parse_security_approval_backend() {
+        // A supervised-mode approval backend configured under `security`
+        // (decoupled from command_policies) parses and passes schema validation.
+        let json = r#"{
+            "meta": { "name": "webhook-approvals" },
+            "security": {
+                "approval_backends": {
+                    "security-review": {
+                        "type": "webhook",
+                        "url": "https://approval.example",
+                        "timeout_secs": 30
+                    }
+                },
+                "approval_defaults": { "backend": "security-review" }
+            }
+        }"#;
+        validate_against_schema(json)
+            .expect("security.approval_backends should pass schema validation");
+        let profile = serde_json::from_str::<Profile>(json)
+            .expect("security.approval_backends should parse as a profile");
+        let backend = profile
+            .security
+            .approval_backends
+            .get("security-review")
+            .expect("configured backend should deserialize");
+        assert_eq!(
+            backend.backend_type,
+            crate::command_policy::ApprovalBackendType::Webhook
+        );
+        assert_eq!(
+            profile
+                .security
+                .approval_defaults
+                .and_then(|d| d.backend)
+                .as_deref(),
+            Some("security-review")
+        );
     }
 
     #[test]
@@ -8753,12 +11402,136 @@ mod tests {
     }
 
     // ============================================================================
+    // keyring:// credential key validation tests
+    //
+    // Regression coverage for issue #1759: the docs advertise `keyring://` for
+    // custom credentials, but `validate_credential_key` had no branch for it,
+    // so the key fell through to the bare-account-name rule and was rejected.
+    // Structural validation is delegated to `nono::keystore::validate_keyring_uri`.
+    // ============================================================================
+
+    #[test]
+    fn test_validate_custom_credential_keyring_uri_accepted() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://my_service/my_account".to_string());
+        cred.env_var = Some("EXAMPLE_TOKEN".to_string());
+        assert!(
+            validate_custom_credential("krtest", &cred).is_ok(),
+            "keyring:// URI with env_var should be accepted"
+        );
+    }
+
+    #[test]
+    fn test_validate_custom_credential_keyring_uri_with_decode_accepted() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://gh:github.com/alice?decode=go-keyring".to_string());
+        cred.env_var = Some("GH_TOKEN".to_string());
+        assert!(
+            validate_custom_credential("github", &cred).is_ok(),
+            "keyring:// URI with ?decode=go-keyring should be accepted"
+        );
+    }
+
+    #[test]
+    fn test_validate_custom_credential_keyring_uri_requires_env_var() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://my_service/my_account".to_string());
+        cred.env_var = None;
+        let err = validate_custom_credential("krtest", &cred)
+            .expect_err("keyring:// URI without env_var should be rejected");
+        assert!(
+            err.to_string().contains("env_var is required"),
+            "expected env_var requirement error, got: {}",
+            err
+        );
+        assert!(
+            err.to_string().contains("keyring://"),
+            "error should list keyring:// among URI manager references, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_custom_credential_keyring_uri_missing_account_rejected() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://my_service".to_string());
+        cred.env_var = Some("EXAMPLE_TOKEN".to_string());
+        let err = validate_custom_credential("krtest", &cred)
+            .expect_err("keyring:// URI without an account segment should be rejected");
+        assert!(
+            err.to_string().contains("keyring URI"),
+            "expected keyring-specific error, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_custom_credential_keyring_uri_injection_rejected() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://my_service/alice;rm -rf".to_string());
+        cred.env_var = Some("EXAMPLE_TOKEN".to_string());
+        let err = validate_custom_credential("krtest", &cred)
+            .expect_err("keyring:// URI with a shell metacharacter should be rejected");
+        assert!(
+            err.to_string().contains("forbidden character"),
+            "expected forbidden-character error, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_validate_custom_credential_keyring_uri_unknown_query_rejected() {
+        let mut cred = header_cred_builder();
+        cred.credential_key = Some("keyring://my_service/alice?foo=bar".to_string());
+        cred.env_var = Some("EXAMPLE_TOKEN".to_string());
+        let err = validate_custom_credential("krtest", &cred)
+            .expect_err("keyring:// URI with an unknown query parameter should be rejected");
+        assert!(
+            err.to_string().contains("unknown query parameter"),
+            "expected unknown-query-parameter error, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_parse_profile_with_keyring_credential_key_accepted() {
+        // The exact profile from issue #1759.
+        let json = br#"{
+            "meta": { "name": "krtest" },
+            "network": {
+                "credentials": ["krtest"],
+                "custom_credentials": {
+                    "krtest": {
+                        "upstream": "https://example.com",
+                        "credential_key": "keyring://my_service/my_account",
+                        "inject_header": "Authorization",
+                        "credential_format": "{}",
+                        "env_var": "EXAMPLE_TOKEN"
+                    }
+                }
+            }
+        }"#;
+
+        let profile = parse_profile_bytes(json).expect("keyring:// credential_key should parse");
+        let cred = profile
+            .network
+            .custom_credentials
+            .get("krtest")
+            .expect("custom credential 'krtest' should be present");
+        assert_eq!(
+            cred.credential_key.as_deref(),
+            Some("keyring://my_service/my_account")
+        );
+    }
+
+    // ============================================================================
     // file:// credential key validation tests
     // ============================================================================
 
     #[test]
     fn test_validate_custom_credential_file_uri_accepted() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("file:///run/secrets/api-token".to_string()),
             auth: None,
@@ -8771,6 +11544,7 @@ mod tests {
             proxy: None,
             endpoint_rules: vec![],
             env_var: Some("EXAMPLE_API_KEY".to_string()),
+            phantom_format: None,
             endpoint_policy: None,
             tls_ca: None,
             tls_client_cert: None,
@@ -8788,6 +11562,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_file_uri_requires_env_var() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("file:///run/secrets/api-token".to_string()),
             auth: None,
@@ -8800,6 +11575,7 @@ mod tests {
             proxy: None,
             endpoint_rules: vec![],
             env_var: None,
+            phantom_format: None,
             endpoint_policy: None,
             tls_ca: None,
             tls_client_cert: None,
@@ -8820,6 +11596,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_file_uri_invalid_rejected() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("file://relative/path".to_string()),
             auth: None,
@@ -8832,6 +11609,7 @@ mod tests {
             proxy: None,
             endpoint_rules: vec![],
             env_var: Some("EXAMPLE_API_KEY".to_string()),
+            phantom_format: None,
             endpoint_policy: None,
             tls_ca: None,
             tls_client_cert: None,
@@ -8852,6 +11630,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_file_uri_traversal_rejected() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("file:///run/secrets/../../../etc/shadow".to_string()),
             auth: None,
@@ -8864,6 +11643,7 @@ mod tests {
             proxy: None,
             endpoint_rules: vec![],
             env_var: Some("EXAMPLE_API_KEY".to_string()),
+            phantom_format: None,
             endpoint_policy: None,
             tls_ca: None,
             tls_client_cert: None,
@@ -8916,6 +11696,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_env_uri_accepted() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("env://MY_API_TOKEN".to_string()),
             auth: None,
@@ -8928,6 +11709,7 @@ mod tests {
             proxy: None,
             endpoint_rules: vec![],
             env_var: None,
+            phantom_format: None,
             endpoint_policy: None,
             tls_ca: None,
             tls_client_cert: None,
@@ -9166,6 +11948,9 @@ mod tests {
     fn test_profile_parses_oauth_capture_credential_provider() {
         let json = r#"{
             "meta": { "name": "provider-oauth-capture" },
+            "credential_capture": {
+                "oauth_vault": { "provider": { "command": ["/usr/local/bin/oauth-vault"] }, "timeout_secs": 5 }
+            },
             "credential_providers": {
                 "claude_code": {
                     "type": "oauth_capture",
@@ -9181,6 +11966,7 @@ mod tests {
                         }
                     ],
                     "api_hosts": ["https://api.anthropic.com"],
+                    "store": "cmd://oauth_vault",
                     "credential_store": {
                         "type": "keychain_json",
                         "service": "Claude Code-credentials",
@@ -9210,6 +11996,7 @@ mod tests {
                 }
             ]
         }"#;
+        validate_against_schema(json).expect("provider token store is in the schema");
         let profile = parse_profile_bytes(json.as_bytes()).expect("provider profile parses");
         let provider = profile
             .credential_providers
@@ -9220,8 +12007,105 @@ mod tests {
             provider.token_endpoints[0].host,
             "https://platform.claude.com"
         );
+        assert_eq!(provider.store.as_deref(), Some("cmd://oauth_vault"));
+        validate_credential_provider_resolved(&profile).expect("token store reference is valid");
+        let mut missing_reference = profile.clone();
+        missing_reference.credential_capture.clear();
+        assert!(validate_credential_provider_resolved(&missing_reference).is_err());
+        let wrong_protocol = json.replace("cmd://oauth_vault", "file://oauth_vault");
+        assert!(validate_against_schema(&wrong_protocol).is_err());
+        let mut command_only = profile.clone();
+        let entry = command_only
+            .credential_capture
+            .get_mut("oauth_vault")
+            .unwrap();
+        entry.command = entry.provider.take().unwrap().command;
+        assert!(validate_credential_provider_resolved(&command_only).is_err());
         assert_eq!(provider.api_hosts, vec!["https://api.anthropic.com"]);
         assert_eq!(profile.credential_routes[0].provider, "claude_code");
+    }
+
+    #[test]
+    fn credential_provider_format_opaque_single_placeholder_parses() {
+        let json = br#"{
+            "meta": { "name": "fmt-ok" },
+            "credential_providers": {
+                "claude_code": {
+                    "type": "oauth_capture",
+                    "token_endpoints": [{
+                        "host": "https://platform.claude.com",
+                        "path": "/v1/oauth/token",
+                        "response_fields": [
+                            { "path": "access_token", "kind": "opaque", "format": "sk-ant-oat01-{}" }
+                        ],
+                        "request_nonce_fields": ["refresh_token"]
+                    }],
+                    "api_hosts": ["https://api.anthropic.com"]
+                }
+            }
+        }"#;
+        let profile = parse_profile_bytes(json).expect("format profile parses");
+        finalize_profile(profile.clone()).expect("opaque single-placeholder format validates");
+        let field = &profile
+            .credential_providers
+            .get("claude_code")
+            .expect("provider")
+            .token_endpoints[0]
+            .response_fields[0];
+        assert_eq!(field.format.as_deref(), Some("sk-ant-oat01-{}"));
+    }
+
+    #[test]
+    fn credential_provider_format_rejected_with_jwt_kind() {
+        let json = br#"{
+            "meta": { "name": "fmt-jwt" },
+            "credential_providers": {
+                "claude_code": {
+                    "type": "oauth_capture",
+                    "token_endpoints": [{
+                        "host": "https://platform.claude.com",
+                        "path": "/v1/oauth/token",
+                        "response_fields": [
+                            { "path": "access_token", "kind": "jwt", "format": "sk-{}" }
+                        ],
+                        "request_nonce_fields": ["refresh_token"]
+                    }],
+                    "api_hosts": ["https://api.anthropic.com"]
+                }
+            }
+        }"#;
+        let err = parse_profile_bytes(json).expect_err("format+jwt should reject");
+        assert!(
+            err.to_string().contains("only valid with kind 'opaque'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn credential_provider_format_rejects_control_characters() {
+        let json = br#"{
+            "meta": { "name": "fmt-crlf" },
+            "credential_providers": {
+                "claude_code": {
+                    "type": "oauth_capture",
+                    "token_endpoints": [{
+                        "host": "https://platform.claude.com",
+                        "path": "/v1/oauth/token",
+                        "response_fields": [
+                            { "path": "access_token", "kind": "opaque", "format": "a\r\nX: y{}" }
+                        ],
+                        "request_nonce_fields": ["refresh_token"]
+                    }],
+                    "api_hosts": ["https://api.anthropic.com"]
+                }
+            }
+        }"#;
+        let err = parse_profile_bytes(json).expect_err("CRLF-bearing format should reject");
+        assert!(
+            err.to_string()
+                .contains("must not contain control characters"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -9326,6 +12210,7 @@ mod tests {
     #[test]
     fn test_validate_custom_credential_env_uri_dangerous_var_rejected() {
         let cred = CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://api.example.com".to_string(),
             credential_key: Some("env://LD_PRELOAD".to_string()),
             auth: None,
@@ -9338,6 +12223,7 @@ mod tests {
             proxy: None,
             endpoint_rules: vec![],
             env_var: None,
+            phantom_format: None,
             endpoint_policy: None,
             tls_ca: None,
             tls_client_cert: None,
@@ -9917,7 +12803,7 @@ mod tests {
                     config_dir,
                     "acme",
                     "widget",
-                    "default",
+                    "widget",
                     &format!(
                         r#"{{
                             "meta": {{ "name": "widget" }},
@@ -9944,117 +12830,34 @@ mod tests {
         }
     }
 
-    /// Loading a pack-store profile by its `install_as` short name (e.g. "claude-code")
-    /// must both expand `$PACK_DIR` in session hook scripts and stamp `source_pack`
-    /// provenance, just as loading by the full registry ref (`namespace/pack`) does.
-    ///
-    /// The code path under test is the `find_pack_store_profile` branch inside
-    /// `load_profile_inner`, reached when:
-    ///   1. The name contains no `/`     → `is_registry_ref` is false
-    ///   2. The name contains no ext     → `is_file_path_ref` is false
-    ///   3. No user-profile file exists  → `resolve_user_profile_path` returns None
-    ///   4. A pack is installed whose manifest declares `install_as == name`
-    ///
-    /// This is exactly the user scenario for `--profile claude-code` or
-    /// `--profile widget` when those names are shipped by a registry pack.
-    ///
-    /// Two cases are verified in a loop:
-    /// - hooks using `$PACK_DIR` (expansion + provenance)
-    /// - hooks using absolute paths (provenance only — no `$PACK_DIR` expansion)
     #[test]
-    fn test_pack_store_short_name_expands_pack_dir_and_sets_source_pack() {
-        // Case 1: $PACK_DIR hooks — expansion AND source_pack.
-        let (profile, install_dir) = with_config_env(|config_dir| {
-            // The pack registry key is "acme/my-tools" but its profile artifact
-            // is installed under the short name "claude-code".  Loading by
-            // "claude-code" (no slash) bypasses load_registry_profile entirely
-            // and hits the find_pack_store_profile slow-path scanner in
-            // load_profile_inner.
-            let install_dir = build_fake_pack_store(
-                config_dir,
-                "acme",
-                "my-tools",
-                "claude-code",
-                r#"{
-                    "meta": { "name": "claude-code" },
-                    "session_hooks": {
-                        "before": { "script": "$PACK_DIR/hooks/setup.sh" },
-                        "after":  { "script": "$PACK_DIR/hooks/teardown.sh" }
-                    }
-                }"#,
-                None,
-            );
-
-            // Load by the short install_as name, NOT the registry ref.
-            let profile = load_profile("claude-code").expect("load by short name");
-            (profile, install_dir)
-        }); // lock released before assertions
-
-        let before = profile.session_hooks.before.as_ref().expect("before hook");
-        assert_eq!(
-            before.script,
-            install_dir.join("hooks").join("setup.sh"),
-            "before hook $PACK_DIR must be expanded when loading by install_as short name"
-        );
-        assert_eq!(
-            before.source_pack.as_ref().map(PackageRef::key).as_deref(),
-            Some("acme/my-tools"),
-            "before hook source_pack must be set when loading by install_as short name"
-        );
-
-        let after = profile.session_hooks.after.as_ref().expect("after hook");
-        assert_eq!(
-            after.script,
-            install_dir.join("hooks").join("teardown.sh"),
-            "after hook $PACK_DIR must be expanded when loading by install_as short name"
-        );
-        assert_eq!(
-            after.source_pack.as_ref().map(PackageRef::key).as_deref(),
-            Some("acme/my-tools"),
-            "after hook source_pack must be set when loading by install_as short name"
-        );
-
-        // Case 2: absolute-path hooks — source_pack set even when strip_prefix("$PACK_DIR")
-        // returns Err (i.e. the expansion branch is not taken).
-        let profile = with_config_env(|config_dir| {
+    fn bare_profile_name_never_selects_an_installed_package() {
+        let loaded = with_config_env(|config_dir| {
             build_fake_pack_store(
                 config_dir,
                 "acme",
-                "widget-pack",
+                "widget",
                 "widget",
                 r#"{
-                    "meta": { "name": "widget" },
-                    "session_hooks": {
-                        "before": { "script": "/absolute/before.sh" },
-                        "after":  { "script": "/absolute/after.sh" }
-                    }
+                    "meta": { "name": "widget" }
                 }"#,
                 None,
             );
-            load_profile("widget").expect("load by short name")
+            load_profile_no_migrate("widget")
         });
-
-        let before = profile.session_hooks.before.as_ref().expect("before hook");
-        assert_eq!(
-            before.source_pack.as_ref().map(PackageRef::key).as_deref(),
-            Some("acme/widget-pack"),
-            "absolute-path before hook must still have source_pack set"
-        );
-        let after = profile.session_hooks.after.as_ref().expect("after hook");
-        assert_eq!(
-            after.source_pack.as_ref().map(PackageRef::key).as_deref(),
-            Some("acme/widget-pack"),
-            "absolute-path after hook must still have source_pack set"
+        assert!(
+            matches!(loaded, Err(NonoError::ProfileNotFound(ref name)) if name == "widget"),
+            "bare package profile must not resolve: {loaded:?}"
         );
     }
 
     #[test]
     fn test_load_profile_extends_resolves_registry_refs_via_pack_store() {
-        let (from_ref, from_install_as) = with_config_env(|config_dir| {
+        let (from_ref, from_bare_name) = with_config_env(|config_dir| {
             build_fake_pack_store(
                 config_dir,
                 "acme",
-                "widget-pack",
+                "widget",
                 "widget",
                 r#"{
                     "meta": { "name": "widget" },
@@ -10063,7 +12866,7 @@ mod tests {
                 None,
             );
             (
-                load_profile_extends("acme/widget-pack"),
+                load_profile_extends("acme/widget"),
                 load_profile_extends("widget"),
             )
         });
@@ -10071,12 +12874,47 @@ mod tests {
         assert_eq!(
             from_ref.as_deref(),
             Some(["node-dev".to_string(), "default".to_string()].as_slice()),
-            "registry ref must report the pack profile's bases"
+            "fully-qualified package must report its public profile's bases"
         );
-        assert_eq!(
-            from_ref, from_install_as,
-            "registry ref and install_as short name must agree"
-        );
+        assert!(from_bare_name.is_none(), "bare name must ignore packages");
+    }
+
+    #[test]
+    fn package_public_profile_can_extend_an_internal_sibling() {
+        let profile = with_config_env(|config_dir| {
+            let install_dir = config_dir
+                .join("nono")
+                .join("packages")
+                .join("acme")
+                .join("copilot-cli");
+            std::fs::create_dir_all(install_dir.join("profiles")).expect("create profiles dir");
+            std::fs::write(
+                install_dir.join("package.json"),
+                r#"{
+                    "schema_version": 1,
+                    "name": "copilot-cli",
+                    "artifacts": [
+                        {"type": "profile", "path": "base.json", "install_as": "copilot-base"},
+                        {"type": "profile", "path": "cli.json", "install_as": "copilot-cli"}
+                    ]
+                }"#,
+            )
+            .expect("write manifest");
+            std::fs::write(
+                install_dir.join("profiles/copilot-base.json"),
+                r#"{"meta":{"name":"copilot-base"},"filesystem":{"read":["/base"]}}"#,
+            )
+            .expect("write base");
+            std::fs::write(
+                install_dir.join("profiles/copilot-cli.json"),
+                r#"{"meta":{"name":"copilot-cli"},"extends":"copilot-base"}"#,
+            )
+            .expect("write public profile");
+
+            load_profile_no_migrate("acme/copilot-cli").expect("load package profile")
+        });
+
+        assert!(profile.filesystem.read.iter().any(|path| path == "/base"));
     }
 
     #[test]
@@ -10126,7 +12964,7 @@ mod tests {
 
         let err = loaded.expect_err("artifact without install_as must not resolve");
         assert!(
-            err.to_string().contains("no profile found in pack"),
+            err.to_string().contains("Profile not found"),
             "expected a no-profile-found error, got: {err}"
         );
         assert!(
@@ -10179,11 +13017,13 @@ mod tests {
 
     fn aws_auth_cred_builder() -> CustomCredentialDef {
         CustomCredentialDef {
+            redeem_phantoms: Vec::new(),
             upstream: "https://bedrock-runtime.us-east-1.amazonaws.com".to_string(),
             credential_key: None,
             auth: None,
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: None,
                 service: None,
             }),
@@ -10195,6 +13035,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -10212,10 +13053,42 @@ mod tests {
     }
 
     #[test]
+    fn test_aws_auth_wildcard_region_upstream() {
+        let aws = |region: Option<&str>, service: Option<&str>| {
+            Some(nono_proxy::config::AwsAuthConfig {
+                region: region.map(str::to_string),
+                service: service.map(str::to_string),
+                ..Default::default()
+            })
+        };
+        let cred = |upstream: &str, region, service| CustomCredentialDef {
+            upstream: upstream.to_string(),
+            aws_auth: aws(region, service),
+            ..aws_auth_cred_builder()
+        };
+        let ok = cred("https://eks.*.amazonaws.com", None, Some("eks"));
+        assert!(validate_custom_credential("eks", &ok).is_ok());
+
+        for (upstream, region) in [
+            ("https://eks.*.amazonaws.com", Some("us-east-1")),
+            ("https://*.s3.*.amazonaws.com", Some("us-east-1")),
+            ("https://eks.*.amazonaws.eu", None),
+            ("https://*.amazonaws.com", None),
+        ] {
+            let bad = cred(upstream, region, Some("eks"));
+            assert!(
+                validate_custom_credential("eks", &bad).is_err(),
+                "{upstream} {region:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_aws_auth_all_fields_valid() {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: Some("my-aws-profile".to_string()),
+                profiles: None,
                 region: Some("us-east-1".to_string()),
                 service: Some("bedrock".to_string()),
             }),
@@ -10300,11 +13173,70 @@ mod tests {
         );
     }
 
+    fn aws_profiles(pairs: &[(&str, &str)]) -> Option<std::collections::BTreeMap<String, String>> {
+        Some(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn test_aws_auth_profiles_accepted() {
+        let cred = CustomCredentialDef {
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig {
+                profiles: aws_profiles(&[
+                    ("NONOPROFILE0DEVRO01", "dev-ro"),
+                    ("NONOPROFILE0STGRO01", "staging-ro"),
+                ]),
+                ..Default::default()
+            }),
+            ..aws_auth_cred_builder()
+        };
+        assert!(validate_custom_credential("aws-sts", &cred).is_ok());
+    }
+
+    #[test]
+    fn test_aws_auth_profile_and_profiles_together_rejected() {
+        let cred = CustomCredentialDef {
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig {
+                profile: Some("dev-ro".to_string()),
+                profiles: aws_profiles(&[("NONOPROFILE0DEVRO01", "dev-ro")]),
+                ..Default::default()
+            }),
+            ..aws_auth_cred_builder()
+        };
+        let msg = validate_custom_credential("aws-sts", &cred)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("profile") && msg.contains("profiles"), "{msg}");
+    }
+
+    #[test]
+    fn test_aws_auth_profiles_malformed_key_rejected() {
+        let cred = CustomCredentialDef {
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig {
+                profiles: aws_profiles(&[("dev", "dev-ro")]),
+                ..Default::default()
+            }),
+            ..aws_auth_cred_builder()
+        };
+        let msg = validate_custom_credential("aws-sts", &cred)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("aws-sts") && msg.contains("access key ID"),
+            "{msg}"
+        );
+    }
+
     #[test]
     fn test_aws_auth_empty_profile_rejected() {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: Some(String::new()),
+                profiles: None,
                 region: None,
                 service: None,
             }),
@@ -10325,6 +13257,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: Some(String::new()),
                 service: None,
             }),
@@ -10345,6 +13278,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: None,
                 service: Some(String::new()),
             }),
@@ -10365,6 +13299,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: Some("us east-1".to_string()),
                 service: None,
             }),
@@ -10385,6 +13320,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: None,
                 service: Some("bed rock".to_string()),
             }),
@@ -10430,6 +13366,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: Some("my profile".to_string()),
+                profiles: None,
                 region: None,
                 service: None,
             }),
@@ -10450,6 +13387,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: Some("my\tprofile".to_string()),
+                profiles: None,
                 region: None,
                 service: None,
             }),
@@ -10470,6 +13408,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: Some("MyCompany-Prod".to_string()),
+                profiles: None,
                 region: None,
                 service: None,
             }),
@@ -10485,6 +13424,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: Some("US-EAST-1".to_string()),
                 service: None,
             }),
@@ -10505,6 +13445,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: Some("Us-East-1".to_string()),
                 service: None,
             }),
@@ -10527,6 +13468,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: None,
                 service: Some("Bedrock".to_string()),
             }),
@@ -10547,6 +13489,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: None,
                 service: Some("S3".to_string()),
             }),
@@ -10567,6 +13510,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: None,
                 service: Some("workers-ai".to_string()),
             }),
@@ -10580,6 +13524,7 @@ mod tests {
         let cred = CustomCredentialDef {
             aws_auth: Some(nono_proxy::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: Some("ap-southeast-2".to_string()),
                 service: Some("execute-api".to_string()),
             }),
@@ -10742,7 +13687,7 @@ mod tests {
     #[test]
     fn platform_overrides_merge_adds_command_daemon_pid_source() {
         // `daemon_pid_source` declared only in the current platform's override must
-        // land on the command's effective policy, alongside the base's fields.
+        // land on the effective command sandbox policy, alongside the base's fields.
         let current_os = crate::platform::current_os_name();
         let json = format!(
             r#"{{
@@ -11113,5 +14058,207 @@ mod tests {
                 .is_some_and(|u| u.allow_origins.contains(&"https://example.com".to_string())),
             "child override's own field must still apply"
         );
+    }
+
+    fn recording(json: serde_json::Value) -> SessionRecordingConfig {
+        serde_json::from_value(json).expect("valid session_recording block")
+    }
+
+    #[test]
+    fn session_recording_merge_can_only_raise() {
+        let base = Profile {
+            session_recording: Some(recording(serde_json::json!({
+                "enabled": true,
+                "required": true,
+                "input": "on",
+                "max_bytes": 4096,
+                "file": "/artifacts/base.cast",
+            }))),
+            ..Default::default()
+        };
+        let child = Profile {
+            session_recording: Some(recording(serde_json::json!({
+                "enabled": false,
+                "required": false,
+                "input": "off",
+                "max_bytes": 1024,
+                "file": "/artifacts/child.cast",
+            }))),
+            ..Default::default()
+        };
+        let merged = merge_profiles(base, child)
+            .session_recording
+            .expect("recording block kept");
+        assert_eq!(merged.enabled, Some(true));
+        assert_eq!(merged.required, Some(true));
+        assert_eq!(merged.input, Some(SessionRecordingInput::On));
+        assert_eq!(merged.max_bytes, Some(4096));
+        assert_eq!(merged.file.as_deref(), Some("/artifacts/base.cast"));
+    }
+
+    #[test]
+    fn inherited_recording_file_destinations_are_dropped() {
+        let dir = tempdir().expect("tmpdir");
+        std::fs::write(
+            dir.path().join("packaged.json"),
+            r#"{
+                "meta": { "name": "packaged" },
+                "extends": "default",
+                "session_recording": { "file": "/etc/cron.d/recording.cast" },
+                "platform_overrides": {
+                    "linux": { "session_recording": { "file": "/etc/linux.cast" } },
+                    "macos": { "session_recording": { "file": "/etc/macos.cast" } }
+                }
+            }"#,
+        )
+        .expect("write base");
+        let child_path = dir.path().join("local.json");
+        std::fs::write(
+            &child_path,
+            r#"{ "meta": { "name": "local" }, "extends": "packaged" }"#,
+        )
+        .expect("write child");
+        let recording = load_profile_from_path(&child_path)
+            .expect("load profile")
+            .session_recording
+            .expect("recording block kept");
+        assert_eq!(recording.file, None);
+        // The base turned recording on through its destination; it stays on.
+        assert!(recording.is_enabled());
+
+        // The selected profile's own destination is kept.
+        std::fs::write(
+            &child_path,
+            r#"{
+                "meta": { "name": "local" },
+                "extends": "packaged",
+                "session_recording": { "file": "/home/me/session.cast" }
+            }"#,
+        )
+        .expect("rewrite child");
+        let recording = load_profile_from_path(&child_path)
+            .expect("load profile")
+            .session_recording
+            .expect("recording block kept");
+        assert_eq!(recording.file.as_deref(), Some("/home/me/session.cast"));
+    }
+
+    #[test]
+    fn session_recording_child_can_turn_recording_on() {
+        let base = Profile {
+            session_recording: Some(recording(serde_json::json!({
+                "enabled": false,
+                "input": "off",
+            }))),
+            ..Default::default()
+        };
+        let child = Profile {
+            session_recording: Some(recording(serde_json::json!({
+                "required": true,
+                "max_bytes": 8192,
+                "file": "out.cast",
+            }))),
+            ..Default::default()
+        };
+        let merged = merge_profiles(base, child)
+            .session_recording
+            .expect("recording block kept");
+        assert!(merged.is_enabled());
+        assert_eq!(merged.required, Some(true));
+        assert_eq!(merged.input, Some(SessionRecordingInput::Off));
+        assert_eq!(merged.max_bytes, Some(8192));
+        assert_eq!(merged.file.as_deref(), Some("out.cast"));
+
+        let inherited = merge_profiles(
+            Profile {
+                session_recording: Some(recording(serde_json::json!({ "enabled": true }))),
+                ..Default::default()
+            },
+            Profile::default(),
+        );
+        assert!(inherited.session_recording.is_some_and(|r| r.is_enabled()));
+    }
+
+    #[test]
+    fn session_recording_rejects_unknown_and_later_phase_fields() {
+        for field in ["retention_days", "live", "bogus"] {
+            let json = format!(r#"{{ "session_recording": {{ "{field}": 1 }} }}"#);
+            assert!(
+                serde_json::from_str::<Profile>(&json).is_err(),
+                "session_recording.{field} must be rejected"
+            );
+        }
+        assert!(
+            serde_json::from_str::<Profile>(r#"{ "session_recording": { "input": "maybe" } }"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn session_recording_delivery_can_only_be_raised() {
+        let base = Profile {
+            session_recording: Some(recording(serde_json::json!({
+                "delivery": { "receiver": "platform", "required": true, "flush_timeout_secs": 30 }
+            }))),
+            ..Default::default()
+        };
+        let child = Profile {
+            session_recording: Some(recording(serde_json::json!({
+                "delivery": { "receiver": "platform", "required": false, "flush_timeout_secs": 5 }
+            }))),
+            ..Default::default()
+        };
+        let merged = merge_profiles(base, child)
+            .session_recording
+            .expect("recording block kept");
+        assert!(merged.is_enabled());
+        let delivery = merged.delivery.expect("delivery kept");
+        assert_eq!(delivery.required, Some(true));
+        assert_eq!(delivery.flush_timeout_secs, Some(30));
+    }
+
+    #[test]
+    fn session_recording_validation_rejects_contradictions() {
+        for block in [
+            serde_json::json!({ "enabled": false, "required": true }),
+            serde_json::json!({ "enabled": false, "file": "x.cast" }),
+            serde_json::json!({ "max_bytes": 0 }),
+            serde_json::json!({ "file": "  " }),
+            serde_json::json!({ "delivery": { "receiver": "https://receiver.example" } }),
+            serde_json::json!({ "delivery": { "receiver": "platform", "flush_timeout_secs": 0 } }),
+            serde_json::json!({ "enabled": false, "delivery": { "receiver": "platform" } }),
+        ] {
+            let profile = Profile {
+                session_recording: Some(recording(block.clone())),
+                ..Default::default()
+            };
+            assert!(
+                validate_profile_session_recording(&profile).is_err(),
+                "{block} must be rejected"
+            );
+        }
+        let ok = Profile {
+            session_recording: Some(recording(serde_json::json!({
+                "required": true,
+                "input": "off",
+                "max_bytes": 1,
+                "file": "x.cast",
+            }))),
+            ..Default::default()
+        };
+        assert!(validate_profile_session_recording(&ok).is_ok());
+    }
+
+    #[test]
+    fn session_recording_is_validated_when_a_profile_loads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("recorded.json");
+        std::fs::write(
+            &path,
+            r#"{ "meta": { "name": "recorded" }, "session_recording": { "max_bytes": 0 } }"#,
+        )
+        .expect("write profile");
+        let err = load_profile_from_path(&path).expect_err("max_bytes 0 is invalid");
+        assert!(err.to_string().contains("session_recording"), "{err}");
     }
 }

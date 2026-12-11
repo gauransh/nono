@@ -149,6 +149,155 @@ fn supervised_denies_path_outside_grant() {
         .assert_stdout_lacks("root:");
 }
 
+/// Read one HTTP request (headers and `Content-Length` body) from `stream`.
+#[cfg(target_os = "linux")]
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut buf).expect("read approval request");
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&data);
+        if let Some(header_end) = text.find("\r\n\r\n") {
+            let body_len = text[..header_end]
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if data.len() >= header_end + 4 + body_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
+/// While one file-open approval waits on a slow webhook, the rest of the
+/// sandbox keeps opening files.
+///
+/// The webhook holds its answer until the sandbox creates a `release` file.
+/// Creating it takes ordinary, already-granted opens. If a pending approval
+/// stalled every trapped open, the file would never appear and the webhook
+/// would give up waiting.
+#[test]
+#[cfg(target_os = "linux")]
+fn pending_webhook_approval_does_not_stall_other_opens() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let t = nono_test!("approval-no-stall");
+    let outside = t.home().join("needs-approval.txt");
+    fs::write(&outside, "outside the grant").expect("write outside file");
+    let workspace = t.workspace().to_path_buf();
+    let holding = workspace.join("webhook-holding");
+    let release = workspace.join("release");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind approval webhook");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking approval webhook");
+    let url = format!(
+        "http://{}/",
+        listener.local_addr().expect("approval webhook address")
+    );
+    let server = {
+        let holding = holding.clone();
+        let release = release.clone();
+        std::thread::spawn(move || -> std::result::Result<String, String> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err("the approval webhook was never called".to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(e) => return Err(format!("accept approval request: {e}")),
+                }
+            };
+            stream.set_nonblocking(false).expect("blocking stream");
+            let request = read_http_request(&mut stream);
+            fs::write(&holding, "").expect("mark webhook as holding");
+            let hold_until = Instant::now() + Duration::from_secs(10);
+            let released = loop {
+                if release.exists() {
+                    break true;
+                }
+                if Instant::now() >= hold_until {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let body = r#"{"decision":"deny","reason":"test"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if released {
+                Ok(request)
+            } else {
+                Err("granted opens stalled while an approval was pending".to_string())
+            }
+        })
+    };
+
+    let profile = t.write_profile(
+        "approval-no-stall",
+        &format!(
+            r#"{{
+                "meta": {{ "name": "approval-no-stall-test" }},
+                "filesystem": {{ "allow": ["{workspace}"] }},
+                "network": {{ "block": true }},
+                "security": {{
+                    "capability_elevation": true,
+                    "approval_backends": {{
+                        "review": {{ "type": "webhook", "url": "{url}", "timeout_secs": 30 }}
+                    }},
+                    "approval_defaults": {{ "backend": "review" }}
+                }}
+            }}"#,
+            workspace = workspace.display(),
+        ),
+    );
+    let script = format!(
+        r#"cat '{outside}' >/dev/null 2>&1 &
+pending=$!
+for i in $(seq 1 400); do [ -e '{holding}' ] && break; sleep 0.05; done
+[ -e '{holding}' ] || exit 3
+echo during > '{during}' && cat '{during}' >/dev/null && : > '{release}'
+if wait "$pending"; then echo "the denied open succeeded" >&2; exit 4; fi"#,
+        outside = outside.display(),
+        holding = holding.display(),
+        during = workspace.join("during").display(),
+        release = release.display(),
+    );
+
+    t.run()
+        .profile(&profile)
+        .no_rollback()
+        .exec(Argv::new("bash").arg("-c").arg(&script))
+        .assert_success("granted file operations finish while an approval is pending");
+    let request = server
+        .join()
+        .expect("approval webhook thread")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        request.contains("needs-approval.txt"),
+        "the webhook was asked about the file outside the grant: {request}"
+    );
+}
+
 /// Positive control: reading a file inside the granted set must succeed.
 #[test]
 fn granted_path_exits_zero() {
@@ -239,7 +388,7 @@ fn env_credentials_with_command_policies_non_shim_entry_succeeds() {
 }
 
 /// A script written into a writable grant-dir (cwd) must still execute under
-/// an active `command_policies` outer exec gate.
+/// an active `command_policies` execute gate on the session sandbox.
 #[test]
 #[cfg(target_os = "linux")]
 fn command_policies_allows_script_exec_in_writable_grant_dir() {
@@ -260,8 +409,69 @@ fn command_policies_allows_script_exec_in_writable_grant_dir() {
         .assert_stdout_contains("ok");
 }
 
+/// Nix-style wrapper with a package-specific interpreter.
+#[test]
+#[cfg(target_os = "linux")]
+fn command_policies_allows_immutable_store_shebang_wrapper() {
+    let t = nono_test!("cmd-policies-store-wrapper");
+    let store_dir = t.root().join("nix-store-like");
+    fs::create_dir(&store_dir).expect("create immutable store fixture");
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700))
+        .expect("seal immutable store fixture");
+
+    let interpreter = store_dir.join("bash");
+    fs::copy("/bin/sh", &interpreter).expect("copy package-specific interpreter");
+    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o500))
+        .expect("seal package-specific interpreter");
+
+    let wrapped = store_dir.join(".pi-wrapped");
+    fs::write(
+        &wrapped,
+        format!(
+            "#!{}\nexec /usr/bin/printf 'wrapped ok\\n'\n",
+            interpreter.display()
+        ),
+    )
+    .expect("write wrapped executable");
+    fs::set_permissions(&wrapped, fs::Permissions::from_mode(0o500))
+        .expect("seal wrapped executable");
+
+    let wrapper = store_dir.join("pi");
+    fs::write(
+        &wrapper,
+        format!("#!{}\nexec {}\n", interpreter.display(), wrapped.display()),
+    )
+    .expect("write wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o500)).expect("seal wrapper");
+
+    let profile = t.write_profile(
+        "cmd-policies-store-wrapper",
+        &format!(
+            r#"{{
+                "meta": {{ "name": "cmd-policies-store-wrapper-test" }},
+                "filesystem": {{ "allow": ["{workspace}"], "read": ["{store_dir}"] }},
+                "network": {{ "block": true }},
+                "command_policies": {{
+                    "commands": {{
+                        "cat": {{ "executable": "/bin/cat" }}
+                    }}
+                }}
+            }}"#,
+            workspace = t.workspace().display(),
+            store_dir = store_dir.display(),
+        ),
+    );
+
+    t.run()
+        .profile(&profile)
+        .no_rollback()
+        .exec(Argv::new(wrapper.as_os_str()))
+        .assert_success("an immutable package-specific shebang wrapper executes")
+        .assert_stdout_contains("wrapped ok");
+}
+
 /// Same as above but for a binary compiled at runtime, so it wasn't on disk
-/// when the outer exec gate was set up.
+/// when the session sandbox execute gate was set up.
 #[test]
 #[cfg(target_os = "linux")]
 fn command_policies_allows_compiled_binary_exec_in_writable_grant_dir() {
@@ -299,7 +509,30 @@ fn command_policies_allows_compiled_binary_exec_in_writable_grant_dir() {
         .assert_stdout_contains("ok");
 }
 
-/// Workspace-only profile with an active `command_policies` outer exec gate.
+/// Same-FS rename from a child directory to its parent must succeed under
+/// `command_policies`. The session sandbox execute gate must grant Landlock Refer (#1689).
+#[test]
+#[cfg(target_os = "linux")]
+fn command_policies_allows_same_fs_rename_from_child_dir() {
+    let t = nono_test!("cmd-policies-refer-rename");
+    let profile = command_policies_profile(&t, "cmd-policies-refer-rename");
+
+    let script = "set -e
+mkdir -p pending
+echo '{}' > pending/result.json
+mv pending/result.json result.json
+test -f result.json
+echo rename succeeded";
+
+    t.run()
+        .profile(&profile)
+        .no_rollback()
+        .exec(Argv::new("bash").arg("-c").arg(script))
+        .assert_success("same-FS rename pending/result.json -> result.json under command_policies")
+        .assert_stdout_contains("rename succeeded");
+}
+
+/// Workspace-only profile with an active `command_policies` execute gate on the session sandbox.
 #[cfg(target_os = "linux")]
 fn command_policies_profile(t: &NonoTest, name: &str) -> Profile {
     t.write_profile(

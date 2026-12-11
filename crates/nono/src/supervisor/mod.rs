@@ -40,7 +40,7 @@ use crate::error::Result;
 /// Trait for pluggable approval backends.
 ///
 /// Implementors decide whether to grant or deny an [`ApprovalRequest`], which
-/// covers filesystem capability expansion, network access, and Tool Sandbox  command
+/// covers filesystem capability expansion, network access, and command-policy
 /// launch (the `Approve` intercept action).
 ///
 /// # Built-in implementations (in nono-cli)
@@ -82,7 +82,7 @@ pub trait ApprovalBackend: Send + Sync {
     /// Decide whether to grant or deny an approval request.
     ///
     /// The request may be a filesystem capability expansion, a network access
-    /// request, or an Tool Sandbox  command-launch request. This may block (e.g.,
+    /// request, or a command-policy launch request. This may block (e.g.,
     /// waiting for user input or a webhook response). The supervisor should
     /// apply a timeout and treat expiry as a denial.
     ///
@@ -92,14 +92,105 @@ pub trait ApprovalBackend: Send + Sync {
     /// or internal error. The supervisor treats errors as denials.
     fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision>;
 
+    /// Decide before an absolute caller deadline, including time spent queued
+    /// before this call. Interactive backends should override this method and
+    /// bound their reads by the earlier of this deadline and their own timeout.
+    /// Composite backends must forward the same deadline to each child.
+    ///
+    /// The compatibility implementation rejects expired attempts and late
+    /// results, but cannot interrupt an already-running legacy backend. Callers
+    /// must retain their outer timeout as a fail-closed backstop.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying backend error, as with `request_approval`.
+    fn request_approval_with_deadline(
+        &self,
+        request: &ApprovalRequest,
+        deadline: std::time::Instant,
+    ) -> Result<ApprovalDecision> {
+        if std::time::Instant::now() >= deadline {
+            return Ok(ApprovalDecision::Timeout);
+        }
+        let decision = self.request_approval(request);
+        if std::time::Instant::now() >= deadline {
+            return Ok(ApprovalDecision::Timeout);
+        }
+        decision
+    }
+
     /// Human-readable name for this backend (used in audit logs).
     fn backend_name(&self) -> &str;
+
+    /// Optional hint of the maximum wall-clock time this backend may take to
+    /// answer a single request.
+    ///
+    /// Callers that impose their own backstop deadline (e.g. the proxy's
+    /// network-approval path, which runs the blocking `request_approval` on a
+    /// worker pool under a `timeout`) use this to size that backstop so it never
+    /// preempts a legitimately longer-configured timeout. `None` means the
+    /// backend is effectively unbounded, and the caller should apply its own
+    /// floor. Interactive backends should enforce a finite timeout and honor
+    /// `request_approval_with_deadline` so expired prompts release their reader.
+    fn approval_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::capability::AccessMode;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn endpoint_request_operation_serde_round_trip() {
+        for operation in [None, Some("Unknown"), Some("DescribeInstances")] {
+            let request = ApprovalRequest::Endpoint {
+                request_id: "r".to_string(),
+                route_id: "ssm".to_string(),
+                credential_route: Some("ssm".to_string()),
+                upstream: "https://ssm.us-east-1.amazonaws.com".to_string(),
+                method: "POST".to_string(),
+                path: "/".to_string(),
+                rule_label: "endpoint_policy.approve[POST /]".to_string(),
+                operation: operation.map(str::to_string),
+                reason: None,
+                child_pid: 0,
+                session_id: "s".to_string(),
+            };
+            let json = serde_json::to_value(&request).unwrap();
+            // Always serialized, `null` for non-AWS routes.
+            assert!(json.get("operation").is_some());
+            let back: ApprovalRequest = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                serde_json::to_value(&back).unwrap()["operation"],
+                serde_json::json!(operation)
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn endpoint_request_without_operation_field_deserializes() {
+        let json = serde_json::json!({
+            "capability_type": "endpoint",
+            "request_id": "r",
+            "route_id": "api",
+            "upstream": "https://api.example.com",
+            "method": "GET",
+            "path": "/",
+            "rule_label": "endpoint_policy.default",
+            "reason": null,
+            "child_pid": 0,
+            "session_id": "s"
+        });
+        let request: ApprovalRequest = serde_json::from_value(json).unwrap();
+        match request {
+            ApprovalRequest::Endpoint { operation, .. } => assert_eq!(operation, None),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     struct TestDenyBackend;
 
@@ -195,10 +286,12 @@ mod tests {
         let endpoint = ApprovalRequest::Endpoint {
             request_id: "endpoint-001".to_string(),
             route_id: "internal-api".to_string(),
+            credential_route: None,
             upstream: "https://api.internal.example".to_string(),
             method: "POST".to_string(),
             path: "/v1/tasks/1/comments".to_string(),
             rule_label: "endpoint_policy.approve[POST /v1/tasks/*/comments]".to_string(),
+            operation: None,
             reason: None,
             child_pid: 42,
             session_id: "sess-004".to_string(),
@@ -218,6 +311,32 @@ mod tests {
         };
         assert_eq!(cmd.request_id(), "cmd-001");
         assert_eq!(cmd.session_id(), "sess-003");
+    }
+
+    #[test]
+    fn endpoint_request_credential_route_is_null_or_named() {
+        let json = serde_json::json!({
+            "capability_type": "endpoint",
+            "request_id": "endpoint-002",
+            "route_id": "_ep_github.com",
+            "upstream": "https://github.com",
+            "method": "GET",
+            "path": "/torvalds/linux/info/refs",
+            "rule_label": "endpoint_policy.approve[GET /torvalds/linux/**]",
+            "reason": null,
+            "child_pid": 0,
+            "session_id": "sess-005"
+        });
+        let request: ApprovalRequest =
+            serde_json::from_value(json).expect("endpoint request deserializes");
+        match &request {
+            ApprovalRequest::Endpoint {
+                credential_route, ..
+            } => assert_eq!(credential_route, &None),
+            other => panic!("expected endpoint request, got {other:?}"),
+        }
+        let encoded = serde_json::to_value(&request).expect("endpoint request serializes");
+        assert_eq!(encoded["credential_route"], serde_json::Value::Null);
     }
 
     #[test]

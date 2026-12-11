@@ -15,6 +15,7 @@ use crate::config::{
     SpiffeAuthConfig,
 };
 use crate::error::{ProxyError, Result};
+use crate::token::PhantomTemplate;
 use nono::undo::{NetworkAuditAuthMechanism, NetworkAuditInjectionMode};
 use rustls::pki_types::pem::PemObject;
 use std::collections::HashMap;
@@ -78,6 +79,18 @@ pub struct LoadedRoute {
     /// authentication itself rather than accept agent-provided credentials.
     pub requires_managed_credential: bool,
 
+    /// AWS SigV4 is currently supported only by the HTTP/1.1 intercept path.
+    /// Retained even when credential loading fails.
+    pub requires_http1: bool,
+
+    /// `true` if the route signs requests with AWS SigV4 (`aws_auth`). Only
+    /// these routes may use `operations` in their endpoint policy.
+    pub aws_auth: bool,
+
+    /// Wildcard-region shape of an `aws_auth` upstream.
+    /// `Some` means the SigV4 region is derived from each request's host.
+    pub aws_wildcard: Option<crate::aws::endpoints::AwsUpstreamPattern>,
+
     /// Audit auth mechanism implied by the managed credential configuration.
     /// Kept even if credential material failed to load so fail-closed denial
     /// events can describe what auth shape the route expected.
@@ -97,6 +110,31 @@ pub struct LoadedRoute {
     /// route is unlimited. Shared behind an `Arc` because the limiter carries
     /// interior-mutable token-bucket state consulted on every request.
     pub rate_limiter: Option<std::sync::Arc<crate::rate_limit::RouteRateLimiter>>,
+    /// See [`crate::config::RouteConfig::redeem_phantoms`].
+    pub redeem_phantoms: Vec<String>,
+    /// Parsed [`crate::config::RouteConfig::phantom_format`].
+    pub phantom_template: Option<PhantomTemplate>,
+}
+
+impl LoadedRoute {
+    /// `true` if requests on this route must have their AWS operation
+    /// resolved before policy evaluation: `aws_auth` routes, and routes whose
+    /// policy has `operations` rules (load validation allows those only on
+    /// `aws_auth` routes and AWS upstreams).
+    #[must_use]
+    pub fn resolves_aws_operation(&self) -> bool {
+        self.aws_auth || self.endpoint_policy.has_operation_rules()
+    }
+
+    /// The phantom value a client must present on this route: the session token
+    /// wrapped in the route's template, or the bare token when none is set.
+    #[must_use]
+    pub fn expected_phantom(&self, session_token: &Zeroizing<String>) -> Zeroizing<String> {
+        match &self.phantom_template {
+            Some(t) => Zeroizing::new(t.render(session_token.as_str())),
+            None => session_token.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for LoadedRoute {
@@ -109,13 +147,17 @@ impl std::fmt::Debug for LoadedRoute {
             .field("upgrade_rules", &self.upgrade_rules)
             .field("has_custom_tls_ca", &self.tls_connector.is_some())
             .field("requires_intercept", &self.requires_intercept)
+            .field("requires_http1", &self.requires_http1)
+            .field("aws_auth", &self.aws_auth)
             .field(
                 "requires_managed_credential",
                 &self.requires_managed_credential,
             )
             .field("managed_auth_mechanism", &self.managed_auth_mechanism)
             .field("managed_injection_mode", &self.managed_injection_mode)
-            .field("has_rate_limiter", &self.rate_limiter.is_some());
+            .field("has_rate_limiter", &self.rate_limiter.is_some())
+            .field("redeem_phantoms", &self.redeem_phantoms)
+            .field("phantom_template", &self.phantom_template);
         let managed_auth_type = self.managed_auth.as_ref().map(|a| match a.as_ref() {
             crate::auth::ManagedUpstreamAuth::SpiffeJwt(_) => "spiffe_jwt",
         });
@@ -201,12 +243,41 @@ impl RouteStore {
     /// does a regex match, not a glob compile. Routes with a `tls_ca` field
     /// get a per-route TLS connector built from the custom CA certificate.
     pub async fn load(routes: &[RouteConfig]) -> Result<Self> {
+        Self::load_with_registry(routes, None).await
+    }
+
+    /// Like [`Self::load`], additionally registering every SPIFFE JWT-SVID the
+    /// proxy injects on a route in `secret_registry` (NEP-0010 §3.1). `None`
+    /// behaves exactly like `load`.
+    pub async fn load_with_registry(
+        routes: &[RouteConfig],
+        secret_registry: Option<&crate::secret_registry::SecretRegistry>,
+    ) -> Result<Self> {
         let mut loaded = HashMap::new();
 
         let base_root_store = build_base_root_store();
 
+        // Two different routes under one prefix would leave only the last one
+        // loaded, silently dropping the other's endpoint policy. Identical
+        // repeats are harmless and skipped.
+        let mut seen: HashMap<String, serde_json::Value> = HashMap::new();
+
         for route in routes {
             let normalized_prefix = route.prefix.trim_matches('/').to_string();
+            let fingerprint = serde_json::to_value(route)
+                .map_err(|e| ProxyError::Config(format!("route '{}': {}", normalized_prefix, e)))?;
+            match seen.get(&normalized_prefix) {
+                Some(existing) if *existing == fingerprint => continue,
+                Some(_) => {
+                    return Err(ProxyError::Config(format!(
+                        "route '{}' is configured more than once with different settings",
+                        normalized_prefix
+                    )));
+                }
+                None => {
+                    seen.insert(normalized_prefix.clone(), fingerprint);
+                }
+            }
 
             debug!(
                 "Loading route '{}' -> {}",
@@ -220,6 +291,13 @@ impl RouteStore {
                 &route.endpoint_rules,
             )
             .map_err(|e| ProxyError::Config(format!("route '{}': {}", normalized_prefix, e)))?;
+            if endpoint_policy.has_operation_rules() {
+                crate::aws::endpoints::validate_operations_upstream(
+                    &route.upstream,
+                    route.aws_auth.is_some(),
+                )
+                .map_err(|e| ProxyError::Config(format!("route '{}': {e}", normalized_prefix)))?;
+            }
             let upgrade_rules = CompiledUpgradeRules::compile(&route.upgrades)
                 .map_err(|e| ProxyError::Config(format!("route '{}': {}", normalized_prefix, e)))?;
 
@@ -275,6 +353,56 @@ impl RouteStore {
                 )));
             }
 
+            // `aws_auth` and `spiffe` replace the auth header wholesale instead
+            // of running the phantom-resolution loop, so a caller-presented
+            // phantom would be dropped rather than redeemed.
+            if !route.redeem_phantoms.is_empty()
+                && (route.aws_auth.is_some() || route.spiffe.is_some())
+            {
+                return Err(ProxyError::Config(format!(
+                    "route '{}': `redeem_phantoms` cannot combine with `aws_auth` or `spiffe`",
+                    normalized_prefix
+                )));
+            }
+
+            if let Some(oauth2) = &route.oauth2 {
+                crate::config::validate_oauth2_extra_params(&oauth2.extra_params).map_err(|e| {
+                    ProxyError::Config(format!("route '{}': {}", normalized_prefix, e))
+                })?;
+            }
+
+            // A session phantom is only validated on routes that inject a
+            // credential; elsewhere the field would be silently ignored.
+            let phantom_template = match route.phantom_format.as_deref() {
+                None => None,
+                Some(fmt) => {
+                    if route.credential_key.is_none() && route.oauth2.is_none() {
+                        return Err(ProxyError::Config(format!(
+                            "route '{}': `phantom_format` requires `credential_key` or `oauth2` (not valid with `aws_auth`, `spiffe`, or `redeem_phantoms` alone)",
+                            normalized_prefix
+                        )));
+                    }
+                    Some(PhantomTemplate::parse_route(fmt).map_err(|e| {
+                        ProxyError::Config(format!("route '{}': {e}", normalized_prefix))
+                    })?)
+                }
+            };
+
+            // A multi-profile route selects its identity from the agent's
+            // access key ID; reject maps that could never match, and a
+            // `profile` that would otherwise be silently ignored.
+            if let Some(profiles) = route.aws_auth.as_ref().and_then(|a| a.profiles.as_ref()) {
+                if route.aws_auth.as_ref().is_some_and(|a| a.profile.is_some()) {
+                    return Err(ProxyError::Config(format!(
+                        "route '{}': `aws_auth.profile` and `aws_auth.profiles` are mutually exclusive",
+                        normalized_prefix
+                    )));
+                }
+                crate::config::validate_aws_auth_profiles(profiles).map_err(|e| {
+                    ProxyError::Config(format!("route '{}': {}", normalized_prefix, e))
+                })?;
+            }
+
             // Connect to the SPIRE Workload API for SPIFFE routes. This blocks
             // startup (fail-closed) if the socket is unreachable within the
             // initial_sync_timeout configured on the source builder.
@@ -302,6 +430,12 @@ impl RouteStore {
                     .map_err(|e| {
                         ProxyError::Config(format!("route '{}': {e}", normalized_prefix))
                     })?;
+                    let src = match secret_registry {
+                        Some(registry) => {
+                            src.with_secret_registry(registry.clone(), &normalized_prefix)
+                        }
+                        None => src,
+                    };
                     Some(Arc::new(crate::auth::ManagedUpstreamAuth::SpiffeJwt(
                         Arc::new(src),
                     )))
@@ -314,8 +448,20 @@ impl RouteStore {
                 || route.aws_auth.is_some()
                 || route.spiffe.is_some();
             let requires_intercept = requires_managed_credential
+                || !route.redeem_phantoms.is_empty()
                 || !endpoint_policy.allows_all_without_l7()
                 || !upgrade_rules.is_empty();
+            let aws_wildcard = match &route.aws_auth {
+                Some(aws_auth) => {
+                    crate::aws::endpoints::validate_aws_upstream(&route.upstream, aws_auth)
+                        .map_err(|e| {
+                            ProxyError::Config(format!("route '{}': {e}", normalized_prefix))
+                        })?
+                }
+                None => None,
+            };
+            // Operations are resolved only on the HTTP/1.1 path.
+            let requires_http1 = route.aws_auth.is_some() || endpoint_policy.has_operation_rules();
             let managed_auth_mechanism = auth_mechanism_for_route(route);
             let managed_injection_mode = injection_mode_for_route(route);
 
@@ -341,10 +487,15 @@ impl RouteStore {
                     tls_config_key,
                     requires_intercept,
                     requires_managed_credential,
+                    requires_http1,
+                    aws_auth: route.aws_auth.is_some(),
+                    aws_wildcard,
                     managed_auth_mechanism,
                     managed_injection_mode,
                     managed_auth,
                     rate_limiter,
+                    redeem_phantoms: route.redeem_phantoms.clone(),
+                    phantom_template,
                 },
             );
         }
@@ -428,6 +579,52 @@ impl RouteStore {
         matches
     }
 
+    /// Return all routes whose endpoint policy can constrain a plain-HTTP
+    /// forward-proxy request to `host:port`.
+    ///
+    /// The absolute-form forward path (`handle_forward_http`) sees
+    /// `http://host:port/…` targets. A route is a candidate when its upstream
+    /// host matches (wildcard-aware, same grammar as the host filter) and
+    /// either its upstream port equals the request port, or the request uses
+    /// the plain-HTTP default port 80 and the route is the port-443 `https`
+    /// upstream of the same host: `allow_domain` entries with endpoints (and
+    /// URL-form `--allow-domain 'https://host/path'`) always compile to
+    /// `https` upstreams, so without that alias every `http://` request would
+    /// bypass the rules entirely (issue #2174). Loopback routes keep their
+    /// explicit port (often an `http://` upstream on a non-default port), so
+    /// different local services on the same host never gate each other.
+    #[must_use]
+    pub fn lookup_forward_endpoint_candidates(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Vec<(&str, &LoadedRoute)> {
+        let normalised_host = match host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(v4)) => v4.to_string(),
+            Ok(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+            Err(_) => nono::net_filter::HostFilter::normalize_authority_host(host),
+        };
+        let request_port = port.to_string();
+        let mut matches: Vec<_> = self
+            .routes
+            .iter()
+            .filter(|(_, route)| {
+                route
+                    .upstream_host_port
+                    .as_ref()
+                    .and_then(|hp| hp.rsplit_once(':'))
+                    .is_some_and(|(pattern_host, pattern_port)| {
+                        nono::net_filter::host_pattern_matches(pattern_host, &normalised_host)
+                            && (pattern_port == request_port
+                                || (port == 80 && pattern_port == "443"))
+                    })
+            })
+            .map(|(prefix, route)| (prefix.as_str(), route))
+            .collect();
+        matches.sort_by_key(|(prefix, _)| *prefix);
+        matches
+    }
+
     /// Whether any route for `host:port` requires TLS interception.
     #[must_use]
     pub fn has_intercept_route(&self, host_port: &str) -> bool {
@@ -439,6 +636,14 @@ impl RouteStore {
                 .is_some_and(|hp| host_port_matches(hp, &normalised))
                 && route.requires_intercept
         })
+    }
+
+    /// Whether any configured route matching this authority requires HTTP/1.1.
+    #[must_use]
+    pub fn requires_http1(&self, host_port: &str) -> bool {
+        self.lookup_all_by_upstream(host_port)
+            .iter()
+            .any(|(_, route)| route.requires_http1)
     }
 
     /// All unique upstream `host:port` strings across loaded routes.
@@ -669,6 +874,9 @@ pub(crate) fn format_host_port(host: &str, port: u16) -> String {
             std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
         }
     } else {
+        // Mirror HostFilter's normalization so route matching agrees with
+        // network authorization on what a hostname is.
+        let host = nono::net_filter::HostFilter::normalize_authority_host(&host);
         format!("{host}:{port}")
     }
 }
@@ -707,12 +915,13 @@ fn route_tls_config_key(route: &RouteConfig) -> Option<String> {
     ))
 }
 
+/// `pattern` and `target` are `host:port` strings. Uses nono's shared
+/// hostname wildcard grammar (see [`nono::net_filter::host_pattern_matches`])
+/// for the host part, so route matching can never drift from network
+/// allow/deny matching.
 pub(crate) fn host_port_matches(pattern: &str, target: &str) -> bool {
     if pattern == target {
         return true;
-    }
-    if !pattern.starts_with("*.") {
-        return false;
     }
 
     let Some((pattern_host, pattern_port)) = pattern.rsplit_once(':') else {
@@ -721,16 +930,7 @@ pub(crate) fn host_port_matches(pattern: &str, target: &str) -> bool {
     let Some((target_host, target_port)) = target.rsplit_once(':') else {
         return false;
     };
-    if pattern_port != target_port {
-        return false;
-    }
-
-    let Some(suffix) = pattern_host.strip_prefix("*.") else {
-        return false;
-    };
-    target_host
-        .strip_suffix(suffix)
-        .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+    pattern_port == target_port && nono::net_filter::host_pattern_matches(pattern_host, target_host)
 }
 
 /// Read a PEM file, producing a clear `ProxyError::Config` for common failure modes.
@@ -929,6 +1129,61 @@ fn build_tls_connector_with_ca(ca_path: &str) -> Result<tokio_rustls::TlsConnect
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    fn phantom_route(phantom_format: Option<&str>, credential_key: Option<&str>) -> RouteConfig {
+        RouteConfig {
+            prefix: "github".to_string(),
+            upstream: "https://api.github.com".to_string(),
+            credential_key: credential_key.map(str::to_string),
+            phantom_format: phantom_format.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_phantom_format_loads_and_renders() {
+        let store = RouteStore::load(&[phantom_route(Some("ghp_{}"), Some("env://GH"))])
+            .await
+            .unwrap();
+        let route = store.get("github").unwrap();
+        let token = Zeroizing::new("t".repeat(64));
+        assert_eq!(
+            route.expected_phantom(&token).as_str(),
+            format!("ghp_{}", "t".repeat(64))
+        );
+        let dbg = format!("{route:?}");
+        assert!(!dbg.contains(&"t".repeat(64)));
+    }
+
+    #[tokio::test]
+    async fn test_no_phantom_format_expects_bare_token() {
+        let store = RouteStore::load(&[phantom_route(None, Some("env://GH"))])
+            .await
+            .unwrap();
+        let token = Zeroizing::new("tok".to_string());
+        assert_eq!(
+            store
+                .get("github")
+                .unwrap()
+                .expected_phantom(&token)
+                .as_str(),
+            "tok"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_phantom_format_rejects_bad_template_and_credentialless_route() {
+        assert!(
+            RouteStore::load(&[phantom_route(Some("Bearer {}"), Some("env://GH"))])
+                .await
+                .is_err()
+        );
+        assert!(
+            RouteStore::load(&[phantom_route(Some("ghp_{}"), None)])
+                .await
+                .is_err()
+        );
+    }
     use super::*;
     use crate::config::EndpointRule;
 
@@ -944,6 +1199,7 @@ mod tests {
     async fn test_load_routes_without_credentials() {
         // Routes without credential_key should still be loaded into RouteStore
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "/openai".to_string(),
             upstream: "https://api.openai.com".to_string(),
             credential_key: None,
@@ -955,14 +1211,15 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![
                 EndpointRule {
                     method: "POST".to_string(),
-                    path: "/v1/chat/completions".to_string(),
+                    path: "/v1/chat/completions".into(),
                 },
                 EndpointRule {
                     method: "GET".to_string(),
-                    path: "/v1/models".to_string(),
+                    path: "/v1/models".into(),
                 },
             ],
             endpoint_policy: None,
@@ -997,6 +1254,7 @@ mod tests {
     #[tokio::test]
     async fn test_load_routes_normalises_prefix() {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "/anthropic/".to_string(),
             upstream: "https://api.anthropic.com".to_string(),
             credential_key: None,
@@ -1008,6 +1266,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -1028,6 +1287,7 @@ mod tests {
     #[tokio::test]
     async fn test_is_route_upstream() {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "openai".to_string(),
             upstream: "https://api.openai.com".to_string(),
             credential_key: None,
@@ -1039,6 +1299,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -1056,10 +1317,81 @@ mod tests {
         assert!(!store.is_route_upstream("github.com:443"));
     }
 
+    /// Candidates for the plain-HTTP forward path (issue #2174): exact-port
+    /// matches always apply; port-80 requests also see the port-443 `https`
+    /// upstream of the same host; other ports on the same host do not gate
+    /// each other (loopback services on distinct ports stay independent).
+    #[tokio::test]
+    async fn test_forward_endpoint_candidates() {
+        fn route(prefix: &str, upstream: &str) -> RouteConfig {
+            RouteConfig {
+                redeem_phantoms: Vec::new(),
+                prefix: prefix.to_string(),
+                upstream: upstream.to_string(),
+                credential_key: None,
+                inject_mode: Default::default(),
+                inject_header: "Authorization".to_string(),
+                credential_format: None,
+                path_pattern: None,
+                path_replacement: None,
+                query_param_name: None,
+                proxy: None,
+                env_var: None,
+                phantom_format: None,
+                endpoint_rules: vec![EndpointRule {
+                    method: "GET".to_string(),
+                    path: "/get".into(),
+                }],
+                endpoint_policy: None,
+                tls_ca: None,
+                tls_client_cert: None,
+                tls_client_key: None,
+                oauth2: None,
+                aws_auth: None,
+                spiffe: None,
+                upgrades: vec![],
+                rate_limit: None,
+            }
+        }
+
+        let routes = vec![
+            route("api", "https://api.example.com"),
+            route("local", "http://127.0.0.1:3000"),
+            route("wild", "https://*.example.com"),
+        ];
+        let store = RouteStore::load(&routes).await.unwrap();
+
+        let prefixes = |host: &str, port: u16| -> Vec<String> {
+            store
+                .lookup_forward_endpoint_candidates(host, port)
+                .into_iter()
+                .map(|(prefix, _)| prefix.to_string())
+                .collect()
+        };
+
+        // Exact upstream port match.
+        assert_eq!(prefixes("api.example.com", 443), vec!["api", "wild"]);
+        // Plain-HTTP default port 80 sees the https (443) upstream of the
+        // same host — the issue #2174 bypass.
+        assert_eq!(prefixes("api.example.com", 80), vec!["api", "wild"]);
+        // Wildcard route upstreams match subdomains.
+        assert_eq!(prefixes("other.example.com", 80), vec!["wild"]);
+        // Unrelated hosts never match.
+        assert!(prefixes("example.org", 80).is_empty());
+        // Other ports on the same host don't gate each other (loopback
+        // services on distinct ports stay independent).
+        assert!(prefixes("api.example.com", 8080).is_empty());
+        // Loopback route keeps its explicit port.
+        assert_eq!(prefixes("127.0.0.1", 3000), vec!["local"]);
+        assert!(prefixes("127.0.0.1", 80).is_empty());
+        assert!(prefixes("127.0.0.1", 9999).is_empty());
+    }
+
     #[tokio::test]
     async fn test_route_upstream_hosts() {
         let routes = vec![
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 credential_key: None,
@@ -1071,6 +1403,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -1083,6 +1416,7 @@ mod tests {
                 rate_limit: None,
             },
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "anthropic".to_string(),
                 upstream: "https://api.anthropic.com".to_string(),
                 credential_key: None,
@@ -1094,6 +1428,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -1169,6 +1504,7 @@ mod tests {
     #[tokio::test]
     async fn test_route_store_matches_bracketed_ipv6_authority() -> Result<()> {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "local".to_string(),
             upstream: "http://[::1]:8080/v1".to_string(),
             credential_key: Some("local".to_string()),
@@ -1180,6 +1516,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -1214,6 +1551,7 @@ mod tests {
             "https://api.openai.com:notaport",
         ] {
             let routes = vec![RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "bad".to_string(),
                 upstream: upstream.to_string(),
                 credential_key: None,
@@ -1225,6 +1563,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -1269,8 +1608,129 @@ mod tests {
     }
 
     #[test]
+    fn test_format_host_port_strips_trailing_fqdn_dot() {
+        assert_eq!(
+            format_host_port("example.com.", 443),
+            format_host_port("example.com", 443)
+        );
+        assert!(host_port_matches(
+            &format_host_port("example.com", 443),
+            &format_host_port("example.com.", 443)
+        ));
+    }
+
+    #[test]
+    fn test_host_port_matches_non_leading_wildcard_label() {
+        assert!(host_port_matches(
+            "jenkins.*.ci.example.com:443",
+            "jenkins.prod.ci.example.com:443"
+        ));
+        assert!(!host_port_matches(
+            "jenkins.*.ci.example.com:443",
+            "jenkins.ci.example.com:443"
+        ));
+        assert!(!host_port_matches(
+            "jenkins.*.ci.example.com:443",
+            "jenkins.foo.bar.ci.example.com:443"
+        ));
+        assert!(!host_port_matches(
+            "jenkins.*.ci.example.com:8443",
+            "jenkins.prod.ci.example.com:443"
+        ));
+    }
+
+    #[tokio::test]
+    async fn aws_auth_profiles_misconfiguration_rejected_by_route_store() {
+        // The library validates aws_auth.profiles itself: a direct consumer of
+        // nono-proxy must not get a silently-ignored `profile` or an
+        // unmatchable map.
+        for aws_auth in [
+            serde_json::json!({
+                "profile": "dev-ro",
+                "profiles": {"NONOPROFILE0DEVRO01": "dev-ro"}
+            }),
+            serde_json::json!({ "profiles": {} }),
+            serde_json::json!({ "profiles": {"nonoprofile0devro01": "dev-ro"} }),
+        ] {
+            let route: RouteConfig = serde_json::from_value(serde_json::json!({
+                "prefix": "sts",
+                "upstream": "https://sts.us-east-1.amazonaws.com",
+                "aws_auth": aws_auth,
+            }))
+            .unwrap();
+            let err = RouteStore::load(&[route]).await.err();
+            assert!(
+                matches!(err, Some(ProxyError::Config(ref m)) if m.contains("profiles")),
+                "{aws_auth}: expected config error, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth2_reserved_extra_params_rejected_by_route_store() {
+        let route: RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "api",
+            "upstream": "https://api.example.com",
+            "oauth2": {
+                "token_url": "https://auth.example.com/oauth/token",
+                "client_id": "cid",
+                "client_secret": "env://SECRET",
+                "extra_params": {"grant_type": "password"},
+            },
+        }))
+        .unwrap();
+        let err = RouteStore::load(&[route]).await.err();
+        assert!(
+            matches!(err, Some(ProxyError::Config(ref m)) if m.contains("grant_type")),
+            "expected config error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http1_required_for_all_matching_aws_routes() {
+        let aws: RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "z-aws",
+            "upstream": "https://*.example.com",
+            "aws_auth": {"region": "us-east-1", "service": "bedrock"},
+            "endpoint_rules": [{"method": "POST", "path": "/aws/**"}]
+        }))
+        .unwrap();
+
+        let other: RouteConfig = serde_json::from_value(serde_json::json!({
+            "prefix": "a-other",
+            "upstream": "https://api.example.com",
+            "endpoint_rules": [{"method": "GET", "path": "/other/**"}]
+        }))
+        .unwrap();
+
+        // Only route configuration is loaded, with no credential store at all.
+        for routes in [vec![other.clone(), aws.clone()], vec![aws, other]] {
+            let store = RouteStore::load(&routes).await.unwrap();
+
+            assert!(store.requires_http1("API.EXAMPLE.COM:443"));
+            assert!(store.requires_http1("another.example.com:443"));
+            assert!(!store.requires_http1("api.example.com:8443"));
+            assert!(!store.requires_http1("unrelated.test:443"));
+            assert!(!store.requires_http1("example.com:443"));
+            assert!(!store.requires_http1("api.example.com.evil:443"));
+        }
+
+        let store = RouteStore::load(&[serde_json::from_value(serde_json::json!({
+            "prefix": "other",
+            "upstream": "https://api.example.com"
+        }))
+        .unwrap()])
+        .await
+        .unwrap();
+
+        assert!(!store.requires_http1("api.example.com:443"));
+    }
+
+    #[test]
     fn test_loaded_route_debug() {
         let route = LoadedRoute {
+            redeem_phantoms: Vec::new(),
+            phantom_template: None,
             upstream: "https://api.openai.com".to_string(),
             upstream_host_port: Some("api.openai.com:443".to_string()),
             endpoint_rules: CompiledEndpointRules::compile(&[]).unwrap(),
@@ -1281,6 +1741,9 @@ mod tests {
             tls_config_key: None,
             requires_intercept: false,
             requires_managed_credential: false,
+            requires_http1: false,
+            aws_auth: false,
+            aws_wildcard: None,
             managed_auth_mechanism: None,
             managed_injection_mode: None,
             managed_auth: None,
@@ -1298,6 +1761,7 @@ mod tests {
     #[tokio::test]
     async fn test_requires_intercept_credential_only() {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "openai".to_string(),
             upstream: "https://api.openai.com".to_string(),
             credential_key: Some("openai_api_key".to_string()),
@@ -1309,6 +1773,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -1338,6 +1803,7 @@ mod tests {
     #[tokio::test]
     async fn test_requires_intercept_wildcard_credential_upstream() {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "internal_api".to_string(),
             upstream: "https://*.dev.example.net".to_string(),
             credential_key: Some("cmd://internal_api".to_string()),
@@ -1349,6 +1815,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: Some("INTERNAL_API_TOKEN".to_string()),
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -1383,6 +1850,7 @@ mod tests {
         // L7-only route (no credential): rules alone are enough to require
         // interception.
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "internal".to_string(),
             upstream: "https://internal.example.com".to_string(),
             credential_key: None,
@@ -1394,9 +1862,10 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![EndpointRule {
                 method: "GET".to_string(),
-                path: "/v1/items".to_string(),
+                path: "/v1/items".into(),
             }],
             endpoint_policy: None,
             tls_ca: None,
@@ -1421,6 +1890,7 @@ mod tests {
         // No credential, no rules — purely declarative route. CONNECT to
         // this upstream still gets the existing 403 (not intercepted).
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "alias".to_string(),
             upstream: "https://aliased.example.com".to_string(),
             credential_key: None,
@@ -1432,6 +1902,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -1449,8 +1920,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_redeem_phantoms_forces_intercept_without_credential() {
+        // redeem_phantoms alone must force intercept and not trip the
+        // managed-credential-unavailable gate.
+        let routes = vec![RouteConfig {
+            redeem_phantoms: vec!["partner-token".to_string()],
+            prefix: "partner-api".to_string(),
+            upstream: "https://api.partner.example.com".to_string(),
+            credential_key: None,
+            inject_mode: Default::default(),
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy: None,
+            env_var: None,
+            phantom_format: None,
+            endpoint_rules: vec![],
+            endpoint_policy: None,
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            oauth2: None,
+            aws_auth: None,
+            spiffe: None,
+            rate_limit: None,
+            upgrades: vec![],
+        }];
+        let store = RouteStore::load(&routes).await.unwrap();
+        assert!(store.has_intercept_route("api.partner.example.com:443"));
+        let hit = store
+            .lookup_by_upstream("api.partner.example.com:443")
+            .unwrap();
+        assert!(!hit.1.requires_managed_credential);
+        assert!(!hit.1.missing_managed_credential(false, false, false, false));
+    }
+
+    /// The CLI profile layer rejects this too, but the proxy must not depend on
+    /// it: a direct config would otherwise silently drop caller phantoms.
+    #[tokio::test]
+    async fn test_redeem_phantoms_rejected_with_aws_auth() {
+        let route = RouteConfig {
+            redeem_phantoms: vec!["partner-token".to_string()],
+            aws_auth: Some(crate::config::AwsAuthConfig::default()),
+            prefix: "partner-api".to_string(),
+            upstream: "https://api.partner.example.com".to_string(),
+            credential_key: None,
+            inject_mode: Default::default(),
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy: None,
+            env_var: None,
+            phantom_format: None,
+            endpoint_rules: vec![],
+            endpoint_policy: None,
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            oauth2: None,
+            spiffe: None,
+            rate_limit: None,
+            upgrades: vec![],
+        };
+        let err = RouteStore::load(&[route])
+            .await
+            .expect_err("redeem_phantoms + aws_auth must be rejected");
+        assert!(err.to_string().contains("redeem_phantoms"));
+    }
+
+    fn operations_route(aws: bool) -> RouteConfig {
+        RouteConfig {
+            aws_auth: aws.then(crate::config::AwsAuthConfig::default),
+            prefix: "ssm".to_string(),
+            upstream: "https://ssm.us-east-1.amazonaws.com".to_string(),
+            credential_key: None,
+            inject_mode: Default::default(),
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy: None,
+            env_var: None,
+            phantom_format: None,
+            endpoint_rules: vec![],
+            endpoint_policy: Some(crate::config::EndpointPolicyConfig {
+                allow: vec![crate::config::EndpointPolicyRule {
+                    method: "POST".to_string(),
+                    path: "/".into(),
+                    backend: None,
+                    reason: None,
+                    timeout_secs: None,
+                    operations: Some(vec!["Describe*".to_string()]),
+                }],
+                ..Default::default()
+            }),
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            oauth2: None,
+            spiffe: None,
+            rate_limit: None,
+            upgrades: vec![],
+            redeem_phantoms: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_operations_load_on_credential_free_aws_route() {
+        let store = RouteStore::load(&[operations_route(false)]).await.unwrap();
+        let (_, route) = store
+            .lookup_by_upstream("ssm.us-east-1.amazonaws.com:443")
+            .unwrap();
+        assert!(!route.aws_auth);
+        assert!(!route.requires_managed_credential);
+        assert!(route.resolves_aws_operation());
+        assert!(store.requires_http1("ssm.us-east-1.amazonaws.com:443"));
+    }
+
+    #[tokio::test]
+    async fn test_operations_rejected_on_non_aws_upstream() {
+        let mut route = operations_route(false);
+        route.upstream = "https://evilamazonaws.com".to_string();
+        let err = RouteStore::load(&[route])
+            .await
+            .expect_err("operations on a non-AWS upstream must be rejected");
+        assert!(err.to_string().contains("AWS upstream"));
+    }
+
+    #[tokio::test]
+    async fn test_route_without_operations_does_not_resolve_them() {
+        let mut route = operations_route(false);
+        route.endpoint_policy = None;
+        let store = RouteStore::load(&[route]).await.unwrap();
+        let (_, route) = store
+            .lookup_by_upstream("ssm.us-east-1.amazonaws.com:443")
+            .unwrap();
+        assert!(!route.resolves_aws_operation());
+    }
+
+    #[tokio::test]
+    async fn test_operations_loads_with_aws_auth() {
+        let store = RouteStore::load(&[operations_route(true)]).await.unwrap();
+        let (_, route) = store
+            .lookup_by_upstream("ssm.us-east-1.amazonaws.com:443")
+            .unwrap();
+        assert!(route.aws_auth);
+    }
+
+    #[tokio::test]
     async fn test_missing_managed_credential_policy() {
         let managed = LoadedRoute {
+            redeem_phantoms: Vec::new(),
+            phantom_template: None,
             upstream: "https://api.openai.com".to_string(),
             upstream_host_port: Some("api.openai.com:443".to_string()),
             endpoint_rules: CompiledEndpointRules::compile(&[]).unwrap(),
@@ -1461,6 +2087,9 @@ mod tests {
             tls_config_key: None,
             requires_intercept: true,
             requires_managed_credential: true,
+            requires_http1: false,
+            aws_auth: false,
+            aws_wildcard: None,
             managed_auth_mechanism: Some(NetworkAuditAuthMechanism::PhantomHeader),
             managed_injection_mode: Some(NetworkAuditInjectionMode::Header),
             managed_auth: None,
@@ -1473,6 +2102,8 @@ mod tests {
         assert!(!managed.missing_managed_credential(false, false, false, true));
 
         let l7_only = LoadedRoute {
+            redeem_phantoms: Vec::new(),
+            phantom_template: None,
             upstream: "https://internal.example.com".to_string(),
             upstream_host_port: Some("internal.example.com:443".to_string()),
             endpoint_rules: CompiledEndpointRules::compile(&[]).unwrap(),
@@ -1483,6 +2114,9 @@ mod tests {
             tls_config_key: None,
             requires_intercept: true,
             requires_managed_credential: false,
+            requires_http1: false,
+            aws_auth: false,
+            aws_wildcard: None,
             managed_auth_mechanism: None,
             managed_injection_mode: None,
             managed_auth: None,
@@ -1494,6 +2128,7 @@ mod tests {
     #[tokio::test]
     async fn test_lookup_by_upstream_returns_prefix() {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "openai".to_string(),
             upstream: "https://api.openai.com".to_string(),
             credential_key: Some("openai_api_key".to_string()),
@@ -1505,6 +2140,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -1525,9 +2161,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_load_rejects_conflicting_duplicate_prefixes() {
+        let route = |path: &str| RouteConfig {
+            prefix: "_ep_github.com".to_string(),
+            upstream: "https://github.com".to_string(),
+            endpoint_rules: vec![crate::config::EndpointRule {
+                method: "*".to_string(),
+                path: path.into(),
+            }],
+            ..RouteConfig::default()
+        };
+        assert!(
+            RouteStore::load(&[route("/a/**"), route("/a/**")])
+                .await
+                .is_ok()
+        );
+        let err = RouteStore::load(&[route("/a/**"), route("/b/**")])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+    }
+
+    #[tokio::test]
     async fn test_lookup_all_by_upstream_returns_multiple_routes() {
         let routes = vec![
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "github_org_a".to_string(),
                 upstream: "https://github.com".to_string(),
                 credential_key: Some("env://GH_TOKEN_A".to_string()),
@@ -1539,9 +2198,10 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: Some("GH_TOKEN_A".to_string()),
+                phantom_format: None,
                 endpoint_rules: vec![crate::config::EndpointRule {
                     method: "*".to_string(),
-                    path: "/org-a/**".to_string(),
+                    path: "/org-a/**".into(),
                 }],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -1554,6 +2214,7 @@ mod tests {
                 rate_limit: None,
             },
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "github_org_b".to_string(),
                 upstream: "https://github.com".to_string(),
                 credential_key: Some("env://GH_TOKEN_B".to_string()),
@@ -1565,9 +2226,10 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: Some("GH_TOKEN_B".to_string()),
+                phantom_format: None,
                 endpoint_rules: vec![crate::config::EndpointRule {
                     method: "*".to_string(),
-                    path: "/org-b/**".to_string(),
+                    path: "/org-b/**".into(),
                 }],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -1634,6 +2296,7 @@ mod tests {
         // Helper to build a route with the given prefix and endpoint path.
         fn gh_route(prefix: &str, env: &str, path: &str) -> RouteConfig {
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: prefix.to_string(),
                 upstream: "https://github.com".to_string(),
                 credential_key: Some(format!("env://{env}")),
@@ -1645,9 +2308,10 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: Some(env.to_string()),
+                phantom_format: None,
                 endpoint_rules: vec![crate::config::EndpointRule {
                     method: "*".to_string(),
-                    path: path.to_string(),
+                    path: path.into(),
                 }],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -1724,7 +2388,7 @@ mod tests {
             upstream: "https://github.com".to_string(),
             endpoint_rules: vec![crate::config::EndpointRule {
                 method: "*".to_string(),
-                path: "/org/**".to_string(),
+                path: "/org/**".into(),
             }],
             ..Default::default()
         };
@@ -2050,6 +2714,7 @@ h56ZLEEqHfVWFhJWIKRSabtxYPV/VJyMv+lo3L0QwSKsouHs3dtF1zVQ
         std::fs::write(&key_path, TEST_CLIENT_KEY_PEM).unwrap();
 
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "k8s".to_string(),
             upstream: "https://192.168.64.1:6443".to_string(),
             credential_key: None,
@@ -2061,6 +2726,7 @@ h56ZLEEqHfVWFhJWIKRSabtxYPV/VJyMv+lo3L0QwSKsouHs3dtF1zVQ
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -2095,5 +2761,72 @@ h56ZLEEqHfVWFhJWIKRSabtxYPV/VJyMv+lo3L0QwSKsouHs3dtF1zVQ
         .unwrap();
         let store = RouteStore::load(&[route]).await.unwrap();
         assert!(store.get("chat").unwrap().requires_intercept);
+    }
+
+    fn wildcard_aws_route(upstream: &str, region: Option<&str>) -> RouteConfig {
+        serde_json::from_value(serde_json::json!({
+            "prefix": "eks",
+            "upstream": upstream,
+            "aws_auth": {"region": region, "service": "eks"},
+            "endpoint_rules": [{"method": "GET", "path": "/clusters"}]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn load_accepts_wildcard_region_aws_route() {
+        let store = RouteStore::load(&[wildcard_aws_route("https://eks.*.amazonaws.com", None)])
+            .await
+            .unwrap();
+        assert!(store.requires_http1("eks.us-west-2.amazonaws.com:443"));
+        assert!(!store.requires_http1("eks.us-west-2.amazonaws.com:8443"));
+        assert!(!store.requires_http1("a.eks.us-west-2.amazonaws.com:443"));
+        let route = store
+            .lookup_all_by_upstream("eks.us-west-2.amazonaws.com:443")
+            .into_iter()
+            .next()
+            .unwrap()
+            .1;
+        assert_eq!(
+            route.aws_wildcard.as_ref().map(|p| p.service_label()),
+            Some("eks")
+        );
+    }
+
+    #[tokio::test]
+    async fn load_rejects_malformed_wildcard_aws_routes() {
+        for (upstream, region) in [
+            ("https://eks.*.amazonaws.com", Some("us-east-1")),
+            ("https://*.s3.*.amazonaws.com", Some("us-east-1")),
+            ("https://*.s3.*.amazonaws.com.cn", Some("cn-north-1")),
+            ("https://eks.*.amazonaws.eu", None),
+            ("https://*.amazonaws.com", None),
+        ] {
+            let err = RouteStore::load(&[wildcard_aws_route(upstream, region)])
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{upstream} {region:?} should be rejected"));
+            assert!(matches!(err, ProxyError::Config(_)), "{err:?}");
+        }
+    }
+
+    /// A wildcard route and a concrete route for the same service both match,
+    /// so selection stays ambiguous (fail closed) rather than picking one.
+    #[tokio::test]
+    async fn wildcard_and_concrete_aws_routes_are_ambiguous() {
+        let mut concrete = wildcard_aws_route("https://eks.us-east-1.amazonaws.com", None);
+        concrete.prefix = "eks-east".to_string();
+        let store = RouteStore::load(&[
+            wildcard_aws_route("https://eks.*.amazonaws.com", None),
+            concrete,
+        ])
+        .await
+        .unwrap();
+        assert_eq!(
+            store
+                .lookup_all_by_upstream("eks.us-east-1.amazonaws.com:443")
+                .len(),
+            2
+        );
     }
 }

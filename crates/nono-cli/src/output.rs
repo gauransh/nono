@@ -26,6 +26,30 @@ fn rule() {
     eprintln!("  {}", theme::fg(&"\u{2500}".repeat(52), t.overlay));
 }
 
+pub(crate) enum SummaryKind {
+    Info,
+    Success,
+    Attention,
+}
+
+pub(crate) fn summary_heading(title: &str, kind: SummaryKind) -> String {
+    let t = theme::current();
+    let title = fg(title, t.brand).bold();
+    match kind {
+        SummaryKind::Info => format!("\n  {title}\n"),
+        SummaryKind::Success => format!("\n  {} {title}\n", fg("✓", t.green)),
+        SummaryKind::Attention => format!("\n  {} {title}\n", fg("!", t.yellow)),
+    }
+}
+
+/// Format one aligned field in a terminal summary.
+pub(crate) fn summary_row(label: &str, value: &str) -> String {
+    format!(
+        "    {}  {value}\n",
+        fg(&format!("{label:<15}"), theme::current().subtext)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Banner
 // ---------------------------------------------------------------------------
@@ -350,6 +374,59 @@ fn print_blocked_grants(
     );
 }
 
+/// Warn that a filesystem grant overlaps a path on the ambient `PATH` — a
+/// whole directory, or a single binary via a file-scoped grant inside an
+/// otherwise-unwritable one.
+///
+/// Not a broker-safety warning — nono's own brokers already sanitize `PATH`
+/// before resolving anything by bare name. This is about the path itself:
+/// once the sandbox can write there, anything else on the host that later
+/// does a bare-name `PATH` lookup can pick up whatever gets planted.
+///
+/// Terse by default, matching [`print_blocked_grants`]'s convention: one
+/// summary line unless `-v` asks for the full explanation and listing.
+pub fn print_writable_path_warning(paths: &[std::path::PathBuf], verbose: u8, silent: bool) {
+    if silent || paths.is_empty() {
+        return;
+    }
+
+    let t = theme::current();
+    let badge_str = badge("warn ", t.yellow, BADGE_FG_DARK);
+
+    if verbose == 0 {
+        let n = paths.len();
+        let noun = if n == 1 { "entry" } else { "entries" };
+        eprintln!(
+            "  {} {}",
+            badge_str,
+            fg(
+                &format!(
+                    "{n} PATH {noun} sandbox-writable (-v to show, --strict-broker-path to fail closed)"
+                ),
+                t.subtext,
+            ),
+        );
+        return;
+    }
+
+    eprintln!(
+        "  {} {}",
+        badge_str,
+        fg("PATH entries the sandbox can write to:", t.text),
+    );
+    for path in paths {
+        eprintln!("       {}", fg(&path.to_string_lossy(), t.text));
+    }
+    eprintln!(
+        "       {}",
+        fg(
+            "anything on this host that resolves a planted name from here later \
+             runs it unsandboxed — use --strict-broker-path to fail closed instead",
+            t.subtext,
+        ),
+    );
+}
+
 fn format_access_badge(access: &AccessMode) -> String {
     let t = theme::current();
     match access {
@@ -454,6 +531,66 @@ pub fn print_abi_info(silent: bool) {
                 fg(&format!("Landlock detection failed: {e}"), t.red),
             );
         }
+    }
+}
+
+/// Print the requested namespace isolation set (NEP-0004), if any.
+#[cfg(target_os = "linux")]
+pub fn print_isolation(isolate: &crate::profile::LinuxIsolateConfig, silent: bool) {
+    if silent || isolate.is_empty() {
+        return;
+    }
+    let t = theme::current();
+    let network = if isolate.network && isolate.loopback {
+        "; network: loopback only, TCP on loopback allowed, any egress via the nono proxy"
+    } else if isolate.network {
+        "; network: loopback only, any egress via the nono proxy"
+    } else {
+        ""
+    };
+    let mounts = if isolate.mounts {
+        "; mounts: host IPC endpoints masked, private /tmp"
+    } else {
+        ""
+    };
+    let detail = format!("user namespace{network}{mounts}");
+    eprintln!(
+        "  {} {}",
+        badge(" iso ", t.blue, BADGE_FG_DARK),
+        fg(
+            &format!("namespaces: {} ({detail})", isolate.labels().join(", ")),
+            t.subtext,
+        )
+    );
+}
+
+/// Print what the mount mask hides and which grants it re-binds (NEP-0004).
+#[cfg(target_os = "linux")]
+pub fn print_mount_mask(plan: &nono::PreparedMountMask, silent: bool) {
+    if silent {
+        return;
+    }
+    let t = theme::current();
+    let join = |paths: Vec<&std::path::Path>| {
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let masked = join(plan.masked_paths().collect());
+    eprintln!(
+        "  {} {}",
+        badge(" iso ", t.blue, BADGE_FG_DARK),
+        fg(&format!("masked: {masked}"), t.subtext)
+    );
+    let rebound: Vec<_> = plan.rebound_paths().collect();
+    if !rebound.is_empty() {
+        eprintln!(
+            "  {} {}",
+            badge(" iso ", t.blue, BADGE_FG_DARK),
+            fg(&format!("re-bound grants: {}", join(rebound)), t.subtext)
+        );
     }
 }
 
@@ -678,6 +815,30 @@ pub fn print_session_finalization_failure(
         )
     };
     eprintln!("    {}", fg(&status, t.subtext));
+}
+
+/// Report a failed optional profile-save prompt without implying that the
+/// completed sandbox session is incomplete.
+pub fn print_profile_save_failure(error: &NonoError, child_exit_code: i32) {
+    let t = theme::current();
+    eprintln!();
+    eprintln!(
+        "  {} {}",
+        fg("warning:", t.red).bold(),
+        fg("profile save failed after the command exited", t.text),
+    );
+    eprintln!("    {}", fg(&error.to_string(), t.text));
+    eprintln!(
+        "    {}",
+        fg(
+            "No profile changes were saved; the command's exit status is preserved.",
+            t.subtext
+        ),
+    );
+    eprintln!(
+        "    {}",
+        fg(&format!("the command exited {child_exit_code}"), t.subtext),
+    );
 }
 
 /// Print a styled warning message to stderr
@@ -1287,12 +1448,17 @@ pub fn prompt_cwd_sharing(cwd: &Path, access: &AccessMode) -> Result<bool> {
     Ok(answer == "y" || answer == "yes")
 }
 
-pub fn print_profile_hint(program: &str, pack_ref: &str, silent: bool) {
+pub fn print_profile_hint(program: &str, pack_ref: &str, command_args: &[&str], silent: bool) {
     if silent {
         return;
     }
 
     let t = theme::current();
+    let command_suffix = if command_args.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", command_args.join(" "))
+    };
     eprintln!(
         "  {}",
         fg(
@@ -1306,7 +1472,7 @@ pub fn print_profile_hint(program: &str, pack_ref: &str, silent: bool) {
         "  {}",
         fg(
             &format!(
-                "Try: nono run --profile {pack_ref} -- {program}  (install first: nono pull {pack_ref})"
+                "Try: nono run --profile {pack_ref} -- {program}{command_suffix}  (install first: nono pull {pack_ref})"
             ),
             t.subtext,
         )
@@ -1365,7 +1531,7 @@ mod tests {
 
     #[test]
     fn print_profile_hint_is_noop_when_silent() {
-        print_profile_hint("claude", "nolabs-ai/claude", true);
+        print_profile_hint("claude", "nolabs-ai/claude", &[], true);
     }
 
     #[test]
@@ -1420,7 +1586,7 @@ mod tests {
         // test output. Dry-run-style `verbose=1` path is also exercised.
         let dir = tempdir().expect("tempdir");
         let sock = dir.path().join("a.sock");
-        std::fs::write(&sock, b"").expect("create socket stub");
+        std::os::unix::net::UnixListener::bind(&sock).expect("create socket");
 
         let caps = CapabilitySet::new()
             .allow_unix_socket(&sock, UnixSocketMode::Connect)

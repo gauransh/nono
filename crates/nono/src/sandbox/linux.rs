@@ -9,8 +9,9 @@ use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
     PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope,
 };
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tracing::{debug, info, warn};
@@ -50,6 +51,12 @@ pub enum RawSandboxStage {
     RestrictSelf,
     InstallStaticFilter,
     InstallNotifyFilter,
+    /// `unshare(2)` of the requested namespace set.
+    UnshareNamespaces,
+    /// Bringing up the loopback interface inside a new network namespace.
+    LoopbackUp,
+    /// Creating the loopback bridge listener inside a new network namespace.
+    BridgeListener,
 }
 
 /// Fixed-size error returned by child-safe sandbox operations.
@@ -64,6 +71,10 @@ pub struct RawSandboxError {
 }
 
 impl RawSandboxError {
+    pub(crate) fn new(stage: RawSandboxStage, errno: i32) -> Self {
+        Self { stage, errno }
+    }
+
     #[must_use]
     pub fn stage(self) -> RawSandboxStage {
         self.stage
@@ -75,7 +86,7 @@ impl RawSandboxError {
     }
 }
 
-fn raw_errno() -> i32 {
+pub(crate) fn raw_errno() -> i32 {
     // SAFETY: errno is thread-local and the pointer is valid for this thread.
     unsafe { *libc::__errno_location() }
 }
@@ -119,7 +130,8 @@ enum StaticNetworkFilter {
 }
 
 /// A Landlock ruleset whose allocation and path opening happened in the
-/// parent, before a raw-cloned child exists.
+/// parent. A synchronized child can use the resulting kernel ruleset without
+/// accessing the parent's allocation-dependent state.
 ///
 /// `apply_raw()` creates the ruleset, adds the already-opened path/port rules,
 /// and restricts the calling task using raw syscalls only.  It neither
@@ -139,9 +151,26 @@ impl PreparedLandlockSandbox {
         &self.fallback
     }
 
-    /// Apply this prepared policy without heap allocation or libc coordination
-    /// wrappers.  This is intended for the child side of raw `clone(2)`.
-    pub fn apply_raw(&self) -> std::result::Result<(), RawSandboxError> {
+    /// Create the kernel ruleset without restricting the calling process.
+    ///
+    /// This lets a supervisor prepare rules for a known child PID and share the
+    /// resulting descriptor during a synchronized `CLONE_FILES` bootstrap.
+    /// The caller must still set no_new_privs, restrict the child with this
+    /// ruleset, and install the matching static network filter.
+    #[must_use = "the prepared ruleset must be applied to the child"]
+    pub fn create_ruleset(&self) -> Result<OwnedFd> {
+        let fd = self.create_ruleset_raw().map_err(|error| {
+            NonoError::SandboxInit(format!(
+                "prepared Landlock ruleset {:?}: {}",
+                error.stage(),
+                std::io::Error::from_raw_os_error(error.errno())
+            ))
+        })?;
+        // SAFETY: create_ruleset_raw returned a fresh, uniquely owned fd.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn create_ruleset_raw(&self) -> std::result::Result<RawFd, RawSandboxError> {
         // SAFETY: all pointers below refer to fixed-size stack values or data
         // owned by `self`, which remains live for the duration of each syscall.
         unsafe {
@@ -202,6 +231,25 @@ impl PreparedLandlockSandbox {
                 }
             }
 
+            Ok(ruleset_fd)
+        }
+    }
+
+    /// Install only the prepared static network filter, without allocation.
+    ///
+    /// This does not enforce filesystem or Landlock port rules. Callers using
+    /// `create_ruleset` must separately restrict the child with that ruleset.
+    #[must_use = "a failed filter installation must prevent exec"]
+    pub fn apply_static_network_raw(&self) -> std::result::Result<(), RawSandboxError> {
+        install_static_network_filter_raw(self.static_network_filter)
+    }
+
+    /// Apply this prepared policy without heap allocation or libc coordination
+    /// wrappers. This is intended for the child side of raw `clone(2)`.
+    pub fn apply_raw(&self) -> std::result::Result<(), RawSandboxError> {
+        let ruleset_fd = self.create_ruleset_raw()?;
+        // SAFETY: ruleset_fd is newly owned and all syscall arguments are scalar.
+        unsafe {
             if libc::syscall(libc::SYS_prctl, libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
                 let errno = raw_errno();
                 libc::syscall(libc::SYS_close, ruleset_fd);
@@ -272,10 +320,10 @@ impl DetectedAbi {
         AccessFs::from_all(self.abi).contains(AccessFs::Truncate)
     }
 
-    /// Whether execute access control is supported strongly enough for Tool Sandbox Execution.
+    /// Whether execute access control is supported strongly enough for command sandbox execution.
     #[must_use]
     pub fn has_execute(&self) -> bool {
-        matches!(self.abi, ABI::V3 | ABI::V4 | ABI::V5 | ABI::V6)
+        self.abi >= ABI::V3
     }
 
     /// Whether TCP network filtering is supported (V4+).
@@ -296,18 +344,44 @@ impl DetectedAbi {
         !Scope::from_all(self.abi).is_empty()
     }
 
+    /// Whether audit logging control flags for `landlock_restrict_self` are supported (V7+).
+    #[must_use]
+    pub fn has_audit_log_flags(&self) -> bool {
+        self.abi >= ABI::V7
+    }
+
+    /// Whether enforcing a ruleset on all threads at once (TSYNC) is supported (V8+).
+    #[must_use]
+    pub fn has_tsync(&self) -> bool {
+        self.abi >= ABI::V8
+    }
+
+    /// Whether pathname UNIX socket connect control is supported (V9+).
+    #[must_use]
+    pub fn has_resolve_unix(&self) -> bool {
+        AccessFs::from_all(self.abi).contains(AccessFs::ResolveUnix)
+    }
+
+    /// The ABI whose access rights and scopes nono enforces on this kernel.
+    ///
+    /// This is the detected ABI clamped to [`MAX_ENFORCED_ABI`]. Detection may
+    /// report a newer ABI, but its features are not handled until nono
+    /// integrates them.
+    #[must_use]
+    pub fn enforced_abi(&self) -> ABI {
+        self.abi.min(MAX_ENFORCED_ABI)
+    }
+
     /// Return a human-readable version string (e.g., "V4").
     #[must_use]
     pub fn version_string(&self) -> &'static str {
-        match self.abi {
-            ABI::V1 => "V1",
-            ABI::V2 => "V2",
-            ABI::V3 => "V3",
-            ABI::V4 => "V4",
-            ABI::V5 => "V5",
-            ABI::V6 => "V6",
-            _ => "unknown",
-        }
+        abi_version_string(self.abi)
+    }
+
+    /// Return the version string of [`DetectedAbi::enforced_abi`].
+    #[must_use]
+    pub fn enforced_version_string(&self) -> &'static str {
+        abi_version_string(self.enforced_abi())
     }
 
     /// Return a list of available feature names at this ABI level.
@@ -332,7 +406,40 @@ impl DetectedAbi {
         if self.has_scoping() {
             features.push("Signal and abstract UNIX socket scoping".to_string());
         }
+        if self.has_audit_log_flags() {
+            features.push(format!("Audit logging flags {NOT_YET_ENFORCED}"));
+        }
+        if self.has_tsync() {
+            features.push(format!("All-thread enforcement (TSYNC) {NOT_YET_ENFORCED}"));
+        }
+        if self.has_resolve_unix() {
+            features.push(format!(
+                "Pathname UNIX socket control (ResolveUnix) {NOT_YET_ENFORCED}"
+            ));
+        }
+        if self.abi >= ABI::V10 {
+            features.push(format!("UDP network filtering {NOT_YET_ENFORCED}"));
+        }
         features
+    }
+}
+
+/// Suffix for detected kernel features above [`MAX_ENFORCED_ABI`].
+const NOT_YET_ENFORCED: &str = "[detected, not yet enforced by nono]";
+
+fn abi_version_string(abi: ABI) -> &'static str {
+    match abi {
+        ABI::V1 => "V1",
+        ABI::V2 => "V2",
+        ABI::V3 => "V3",
+        ABI::V4 => "V4",
+        ABI::V5 => "V5",
+        ABI::V6 => "V6",
+        ABI::V7 => "V7",
+        ABI::V8 => "V8",
+        ABI::V9 => "V9",
+        ABI::V10 => "V10",
+        _ => "unknown",
     }
 }
 
@@ -374,13 +481,62 @@ impl std::fmt::Display for DetectedAbi {
     }
 }
 
+/// Highest Landlock ABI whose access rights and scopes nono enforces.
+///
+/// Detection reports the kernel's ABI up to the newest the `landlock` crate
+/// knows, but handled access rights are derived from this cap. A newer ABI can
+/// add rights that are denied by default once handled: V9's
+/// `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` would block every pathname UNIX socket
+/// connect unless nono also emits allow rules for it. Raise this only together
+/// with the capability and rule mapping for the new ABI's features.
+pub const MAX_ENFORCED_ABI: ABI = ABI::V6;
+
 /// ABI probe order: highest to lowest.
-const ABI_PROBE_ORDER: [ABI; 6] = [ABI::V6, ABI::V5, ABI::V4, ABI::V3, ABI::V2, ABI::V1];
+const ABI_PROBE_ORDER: [ABI; 10] = [
+    ABI::V10,
+    ABI::V9,
+    ABI::V8,
+    ABI::V7,
+    ABI::V6,
+    ABI::V5,
+    ABI::V4,
+    ABI::V3,
+    ABI::V2,
+    ABI::V1,
+];
+
+/// `landlock_create_ruleset` flag that returns the kernel's ABI version.
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+
+/// Return the raw Landlock ABI version reported by the kernel.
+///
+/// Unlike [`detect_abi`], this is not limited to ABIs the `landlock` crate
+/// knows, so it identifies kernels newer than nono recognises. Detection uses
+/// it only as an upper bound on probed candidates; it never selects enforced
+/// access rights, which stay capped at [`MAX_ENFORCED_ABI`].
+///
+/// Returns `None` if Landlock is unavailable.
+#[must_use]
+pub fn kernel_abi_version() -> Option<u32> {
+    // SAFETY: with a NULL attr pointer, zero size, and the VERSION flag, the
+    // kernel only returns an integer and does not read or write user memory.
+    let version = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<RawLandlockRulesetAttr>(),
+            0_usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    u32::try_from(version).ok().filter(|v| *v > 0)
+}
 
 /// Detect the highest Landlock ABI supported by the running kernel.
 ///
-/// Probes from V6 down to V1 using `HardRequirement` compatibility mode.
-/// Returns the highest ABI for which a full ruleset can be created.
+/// Probes from the newest ABI known to the `landlock` crate down to V1 using
+/// `HardRequirement` compatibility mode. Returns the highest ABI for which a
+/// full ruleset can be created. Enforcement is clamped separately to
+/// [`MAX_ENFORCED_ABI`]; see [`DetectedAbi::enforced_abi`].
 ///
 /// The result is cached after the first call since the kernel ABI does not
 /// change at runtime.
@@ -401,10 +557,31 @@ pub fn detect_abi() -> Result<DetectedAbi> {
 }
 
 fn detect_abi_uncached() -> Result<DetectedAbi> {
+    detect_abi_with(kernel_abi_version(), probe_abi_candidate)
+}
+
+/// Select the highest ABI that the kernel reports and a probe confirms.
+///
+/// Probing alone cannot tell V6, V7, and V8 apart: they handle the same access
+/// rights and scopes and differ only in `landlock_restrict_self` flags, which
+/// cannot be probed without restricting the caller. The kernel-reported
+/// version bounds the candidates and the probe confirms each one.
+fn detect_abi_with(
+    kernel_version: Option<u32>,
+    probe: impl Fn(ABI) -> std::result::Result<(), String>,
+) -> Result<DetectedAbi> {
+    let Some(kernel_version) = kernel_version else {
+        return Err(NonoError::SandboxInit(
+            "No supported Landlock ABI detected (kernel ABI version query failed)".to_string(),
+        ));
+    };
     let mut last_error = None;
 
-    for &abi in &ABI_PROBE_ORDER {
-        match probe_abi_candidate(abi) {
+    for &abi in ABI_PROBE_ORDER
+        .iter()
+        .filter(|abi| **abi as u32 <= kernel_version)
+    {
+        match probe(abi) {
             Ok(()) => return Ok(DetectedAbi::new(abi)),
             Err(err) => {
                 debug!("ABI {:?} probe failed: {}", abi, err);
@@ -520,8 +697,10 @@ pub fn support_info() -> SupportInfo {
                 is_supported: true,
                 platform: "linux",
                 details: format!(
-                    "Landlock available ({}, features: {})",
+                    "Landlock available ({}, enforcing {}{}, features: {})",
                     detected,
+                    detected.enforced_version_string(),
+                    unrecognized_kernel_abi_note(&detected),
                     features.join(", ")
                 ),
             }
@@ -532,6 +711,16 @@ pub fn support_info() -> SupportInfo {
             details: "Landlock not available. Requires Linux kernel 5.13+ with Landlock enabled."
                 .to_string(),
         },
+    }
+}
+
+/// Describe a kernel ABI newer than the `landlock` crate recognises, if any.
+fn unrecognized_kernel_abi_note(detected: &DetectedAbi) -> String {
+    match kernel_abi_version() {
+        Some(kernel) if kernel > detected.abi as u32 => {
+            format!(", kernel reports unrecognised ABI V{kernel}")
+        }
+        _ => String::new(),
     }
 }
 
@@ -553,10 +742,10 @@ struct LandlockAccess {
 /// writes (write to .tmp -> rename to target), which is the standard pattern
 /// used by most applications for safe config/build artifact updates.
 ///
-/// IoctlDev is NOT included here — it is added selectively in `apply_with_abi_inner()`
-/// only for paths that are actual device files (char/block devices), detected
-/// via `stat()` at rule-addition time. This avoids granting device ioctl access
-/// to non-device paths.
+/// IoctlDev is NOT included here — it is added selectively by
+/// `normalize_path_access()` only for opened inodes that are actual device files
+/// (char/block devices) or intended device directories. This avoids granting
+/// device ioctl access to non-device paths.
 fn access_to_landlock(access: AccessMode, abi: ABI) -> LandlockAccess {
     let available = AccessFs::from_all(abi);
 
@@ -590,6 +779,202 @@ fn access_to_landlock(access: AccessMode, abi: ABI) -> LandlockAccess {
         effective: desired & available,
         dropped: desired & !available,
     }
+}
+
+/// A Landlock path rule normalized against the inode opened for enforcement.
+struct OpenedPathRule {
+    path_fd: OwnedFd,
+    access: LandlockAccess,
+}
+
+/// Normalize a path rule against metadata from the inode opened for enforcement.
+///
+/// `landlock::PathBeneath` performs this compatibility step internally, but
+/// the allocation-free prepared path emits raw Landlock rules and must mirror
+/// it explicitly.  In particular, Linux rejects directory-only access rights
+/// such as `ReadDir`, `MakeReg`, and `Refer` when `parent_fd` identifies a
+/// non-directory inode.
+fn normalize_path_access(
+    cap: &crate::capability::FsCapability,
+    metadata: &std::fs::Metadata,
+    abi: ABI,
+) -> Result<LandlockAccess> {
+    let is_directory = metadata.is_dir();
+    if cap.is_file == is_directory {
+        return Err(if cap.is_file {
+            NonoError::ExpectedFile(cap.resolved.clone())
+        } else {
+            NonoError::ExpectedDirectory(cap.resolved.clone())
+        });
+    }
+
+    let mut result = access_to_landlock(cap.access, abi);
+    if !is_directory {
+        result.effective &= AccessFs::from_file(abi);
+    }
+
+    use std::os::unix::fs::FileTypeExt;
+    let file_type = metadata.file_type();
+    let is_device = file_type.is_char_device() || file_type.is_block_device();
+    let is_device_directory = is_directory && cap.resolved.starts_with("/dev");
+    if AccessFs::from_all(abi).contains(AccessFs::IoctlDev)
+        && matches!(cap.access, AccessMode::Write | AccessMode::ReadWrite)
+        && (is_device || is_device_directory)
+    {
+        result.effective |= AccessFs::IoctlDev;
+    }
+
+    Ok(result)
+}
+
+/// Open a Landlock rule path once and derive all enforcement state from that FD.
+///
+/// Returning the same descriptor used for metadata validation prevents a path
+/// replacement between type/device classification and rule installation.
+fn open_path_rule(
+    cap: &crate::capability::FsCapability,
+    abi: ABI,
+    root: Option<BorrowedFd<'_>>,
+) -> Result<OpenedPathRule> {
+    // Do not use std::fs::OpenOptions::custom_flags here. On musl, O_ACCMODE
+    // includes O_PATH, so Rust's standard-library access-mode mask strips the
+    // flag and turns this into an ordinary permission-checked read open.
+    let opened = match root {
+        None => open(
+            &cap.resolved,
+            OFlag::O_PATH | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ),
+        Some(root) => open_in_root(root, &cap.resolved),
+    };
+    let path_fd = opened.map_err(|e| {
+        NonoError::SandboxInit(format!(
+            "Cannot open Landlock rule path {}: {}",
+            cap.resolved.display(),
+            e
+        ))
+    })?;
+    let file = std::fs::File::from(path_fd);
+    let metadata = file.metadata().map_err(|e| {
+        NonoError::SandboxInit(format!(
+            "Cannot inspect opened Landlock rule path {}: {}",
+            cap.resolved.display(),
+            e
+        ))
+    })?;
+    let access = normalize_path_access(cap, &metadata, abi)?;
+
+    Ok(OpenedPathRule {
+        path_fd: file.into(),
+        access,
+    })
+}
+
+/// Open `path` as an `O_PATH` descriptor, resolving it inside `root` as if
+/// `root` were `/`. `RESOLVE_IN_ROOT` keeps `..` and absolute symlinks inside
+/// `root`, so a root taken from another mount namespace resolves exactly as a
+/// process in that namespace would see the path.
+fn open_in_root(root: BorrowedFd<'_>, path: &Path) -> nix::Result<OwnedFd> {
+    match open_in_root_strict(root, path) {
+        Err(nix::errno::Errno::EXDEV) => open_procfs_magic_link_in_root(root, path),
+        result => result,
+    }
+}
+
+/// `openat2(RESOLVE_IN_ROOT)` of `path` beneath `root`, refusing magic links.
+fn open_in_root_strict(root: BorrowedFd<'_>, path: &Path) -> nix::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    let relative = path.strip_prefix("/").unwrap_or(path);
+    let relative = if relative.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        relative
+    };
+    let relative = std::ffi::CString::new(relative.as_os_str().as_bytes())
+        .map_err(|_| nix::errno::Errno::EINVAL)?;
+    /// `struct open_how`; libc's is non-exhaustive.
+    #[repr(C)]
+    struct RawOpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = RawOpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_IN_ROOT,
+    };
+    // SAFETY: `relative` is NUL-terminated and `how` is a live stack value of
+    // the size passed; `root` is a valid borrowed descriptor.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            relative.as_ptr(),
+            &how as *const RawOpenHow,
+            std::mem::size_of::<RawOpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(nix::errno::Errno::last());
+    }
+    // SAFETY: openat2 returned a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// `RESOLVE_IN_ROOT` refuses every magic link with `EXDEV`, including the
+/// `/proc/<pid>/fd/<n>` grants nono adds for redirected stdio. Resolve the
+/// parent directory inside `root` as usual and, only when that directory is on
+/// procfs, follow the final component: a procfs magic link names an object
+/// the kernel holds, not a path that a mount mask could hide. Magic links in
+/// any other position, and symlinks outside procfs, stay refused.
+fn open_procfs_magic_link_in_root(root: BorrowedFd<'_>, path: &Path) -> nix::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    const PROC_SUPER_MAGIC: libc::c_long = 0x9fa0;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(nix::errno::Errno::EXDEV);
+    };
+    let parent = open_in_root_dir(root, parent)?;
+    // SAFETY: zeroed statfs is valid storage for the kernel to fill.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `stat` is live stack storage and `parent` is open.
+    if unsafe { libc::fstatfs(parent.as_raw_fd(), &mut stat) } < 0 {
+        return Err(nix::errno::Errno::last());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    if stat.f_type as libc::c_long != PROC_SUPER_MAGIC {
+        return Err(nix::errno::Errno::EXDEV);
+    }
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| nix::errno::Errno::EINVAL)?;
+    // SAFETY: `name` is a single NUL-terminated component; `parent` is open.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(nix::errno::Errno::last());
+    }
+    // SAFETY: openat returned a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Open a directory with `RESOLVE_IN_ROOT` (no magic links anywhere).
+fn open_in_root_dir(root: BorrowedFd<'_>, path: &Path) -> nix::Result<OwnedFd> {
+    let fd = open_in_root_strict(root, path)?;
+    // SAFETY: zeroed stat is valid storage for the kernel to fill.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `stat` is live stack storage and `fd` is open.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } < 0 {
+        return Err(nix::errno::Errno::last());
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(nix::errno::Errno::ENOTDIR);
+    }
+    Ok(fd)
 }
 
 /// Legacy check: whether the simple block-all seccomp filter can be used.
@@ -659,31 +1044,6 @@ fn unsupported_filesystem_dev(path: &Path) -> Option<u64> {
     }
 }
 
-/// Check if a path is a character or block device file.
-///
-/// Used to selectively grant `IoctlDev` only for actual device files
-/// (e.g., `/dev/tty`, `/dev/null`), not for regular files or directories.
-fn is_device_path(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    std::fs::metadata(path)
-        .map(|m| {
-            let ft = m.file_type();
-            ft.is_char_device() || ft.is_block_device()
-        })
-        .unwrap_or(false)
-}
-
-/// Check if a path is a directory that contains device files (e.g., `/dev/pts`).
-///
-/// For directories under `/dev`, we grant `IoctlDev` because Landlock's
-/// `PathBeneath` applies to all files within the subtree, and those files
-/// are device nodes that need ioctl access for terminal operations.
-fn is_device_directory(path: &Path) -> bool {
-    // Only consider directories directly under /dev as device directories.
-    // This avoids granting IoctlDev to arbitrary directories.
-    path.starts_with("/dev") && path.is_dir()
-}
-
 /// Determine which Landlock scopes must be enabled for these capabilities.
 ///
 /// `SignalMode::AllowSameSandbox` has an exact Landlock mapping.
@@ -739,6 +1099,30 @@ pub fn apply_landlock_with_abi(caps: &CapabilitySet, abi: &DetectedAbi) -> Resul
     apply_with_abi_inner(caps, abi, TcpNetworkEnforcement::LandlockOnly).map(|_| ())
 }
 
+/// Prepare Landlock-only enforcement without installing a seccomp fallback.
+#[must_use = "preparation failure must prevent sandbox launch"]
+pub fn prepare_landlock_with_abi(
+    caps: &CapabilitySet,
+    abi: &DetectedAbi,
+) -> Result<PreparedLandlockSandbox> {
+    prepare_with_abi_inner(caps, abi, TcpNetworkEnforcement::LandlockOnly, None)
+}
+
+/// Like [`prepare_landlock_with_abi`], but resolve every filesystem rule path
+/// inside `root` instead of the caller's root directory.
+///
+/// Pass a descriptor for `/proc/<pid>/root` of a child in another mount
+/// namespace, so each rule attaches to the inode that child sees at the path
+/// (for example a tmpfs mounted over a granted directory).
+#[must_use = "preparation failure must prevent sandbox launch"]
+pub fn prepare_landlock_with_abi_in_root(
+    caps: &CapabilitySet,
+    abi: &DetectedAbi,
+    root: BorrowedFd<'_>,
+) -> Result<PreparedLandlockSandbox> {
+    prepare_with_abi_inner(caps, abi, TcpNetworkEnforcement::LandlockOnly, Some(root))
+}
+
 /// Apply Landlock filesystem/process sandboxing and use seccomp for TCP
 /// network fallback according to `opts`.
 ///
@@ -770,15 +1154,27 @@ pub fn prepare_seccomp_with_abi(
     abi: &DetectedAbi,
     opts: SeccompOpts,
 ) -> Result<PreparedLandlockSandbox> {
-    prepare_with_abi_inner(caps, abi, opts.tcp_network.into())
+    prepare_with_abi_inner(caps, abi, opts.tcp_network.into(), None)
+}
+
+/// Like [`prepare_seccomp_with_abi`], but resolve every filesystem rule path
+/// inside `root`; see [`prepare_landlock_with_abi_in_root`].
+pub fn prepare_seccomp_with_abi_in_root(
+    caps: &CapabilitySet,
+    abi: &DetectedAbi,
+    opts: SeccompOpts,
+    root: BorrowedFd<'_>,
+) -> Result<PreparedLandlockSandbox> {
+    prepare_with_abi_inner(caps, abi, opts.tcp_network.into(), Some(root))
 }
 
 fn prepare_with_abi_inner(
     caps: &CapabilitySet,
     abi: &DetectedAbi,
     tcp_network: TcpNetworkEnforcement,
+    root: Option<BorrowedFd<'_>>,
 ) -> Result<PreparedLandlockSandbox> {
-    let target_abi = abi.abi;
+    let target_abi = abi.enforced_abi();
     let scopes = requested_scopes(caps, abi)?;
 
     if tcp_network.handles_tcp()
@@ -872,30 +1268,10 @@ fn prepare_with_abi_inner(
         }
     }
 
-    let ioctl_dev_available = AccessFs::from_all(target_abi).contains(AccessFs::IoctlDev);
     let mut path_rules = Vec::with_capacity(caps.fs_capabilities().len());
     for cap in caps.fs_capabilities() {
-        let result = access_to_landlock(cap.access, target_abi);
-        let mut access = result.effective;
-        if ioctl_dev_available
-            && matches!(cap.access, AccessMode::Write | AccessMode::ReadWrite)
-            && (is_device_path(&cap.resolved) || is_device_directory(&cap.resolved))
-        {
-            access |= AccessFs::IoctlDev;
-        }
-
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-            .open(&cap.resolved)
-            .map_err(|e| {
-                NonoError::SandboxInit(format!(
-                    "Cannot pre-open Landlock rule path {}: {}",
-                    cap.resolved.display(),
-                    e
-                ))
-            })?;
-        let path_fd = move_fd_above_stdio(file.into()).map_err(|e| {
+        let opened = open_path_rule(cap, target_abi, root)?;
+        let path_fd = move_fd_above_stdio(opened.path_fd).map_err(|e| {
             NonoError::SandboxInit(format!(
                 "Cannot reserve Landlock rule descriptor for {}: {}",
                 cap.resolved.display(),
@@ -904,7 +1280,7 @@ fn prepare_with_abi_inner(
         })?;
         path_rules.push(PreparedPathRule {
             path_fd,
-            allowed_access: access.bits(),
+            allowed_access: opened.access.effective.bits(),
         });
     }
 
@@ -955,8 +1331,11 @@ fn apply_with_abi_inner(
     abi: &DetectedAbi,
     tcp_network: TcpNetworkEnforcement,
 ) -> Result<SeccompNetFallback> {
-    let target_abi = abi.abi;
-    info!("Using Landlock ABI {:?}", target_abi);
+    let target_abi = abi.enforced_abi();
+    info!(
+        "Using Landlock ABI {:?} (kernel supports {:?})",
+        target_abi, abi.abi
+    );
     let scopes = requested_scopes(caps, abi)?;
 
     if tcp_network.handles_tcp()
@@ -1203,21 +1582,20 @@ fn apply_with_abi_inner(
     // directory grants, so SocketScope::DirChildren and SocketScope::DirSubtree
     // are not distinguishable on this Linux path until the seccomp AF_UNIX
     // allowlist work enforces UnixSocketCapability::covers().
-    let ioctl_dev_available = AccessFs::from_all(target_abi).contains(AccessFs::IoctlDev);
     // Track device IDs of mounts already warned about to emit one warning
     // per mount, not one per capability path.
     let mut warned_unsupported_devs: std::collections::HashSet<u64> =
         std::collections::HashSet::new();
 
     for cap in caps.fs_capabilities() {
-        let result = access_to_landlock(cap.access, target_abi);
-        let mut access = result.effective;
+        let opened = open_path_rule(cap, target_abi, None)?;
+        let access = opened.access.effective;
 
-        if !result.dropped.is_empty() {
+        if !opened.access.dropped.is_empty() {
             debug!(
                 "Landlock ABI {:?} does not support {:?} for path {} (requested for {:?})",
                 target_abi,
-                result.dropped,
+                opened.access.dropped,
                 cap.resolved.display(),
                 cap.access
             );
@@ -1228,11 +1606,7 @@ fn apply_with_abi_inner(
         // Without it, TUI programs fail with EACCES on /dev/tty and /dev/pts.
         // We restrict this to actual devices to avoid granting ioctl access to
         // regular files and non-device directories.
-        if ioctl_dev_available
-            && matches!(cap.access, AccessMode::Write | AccessMode::ReadWrite)
-            && (is_device_path(&cap.resolved) || is_device_directory(&cap.resolved))
-        {
-            access |= AccessFs::IoctlDev;
+        if access.contains(AccessFs::IoctlDev) {
             debug!(
                 "Adding IoctlDev for device path: {}",
                 cap.resolved.display()
@@ -1257,9 +1631,8 @@ fn apply_with_abi_inner(
             access
         );
 
-        let path_fd = PathFd::new(&cap.resolved)?;
         ruleset = ruleset
-            .add_rule(PathBeneath::new(path_fd, access))
+            .add_rule(PathBeneath::new(opened.path_fd, access))
             .map_err(|e| {
                 NonoError::SandboxInit(format!(
                     "Cannot add Landlock rule for {}: {} (filesystem may not support Landlock)",
@@ -1337,7 +1710,7 @@ pub fn restrict_execute(paths: &[impl AsRef<Path>]) -> Result<()> {
     let abi = detect_abi()?;
     if !abi.has_execute() {
         return Err(NonoError::SandboxInit(format!(
-            "Tool Sandbox  execute restriction requires Landlock ABI V3+; detected {}",
+            "Command sandbox execute restriction requires Landlock ABI V3+; detected {}",
             abi.version_string()
         )));
     }
@@ -1347,20 +1720,20 @@ pub fn restrict_execute(paths: &[impl AsRef<Path>]) -> Result<()> {
         .handle_access(AccessFs::Execute)
         .map_err(|e| {
             NonoError::SandboxInit(format!(
-                "Tool Sandbox  execute restriction: kernel does not support Landlock Execute: {e}"
+                "Command sandbox execute restriction: kernel does not support Landlock Execute: {e}"
             ))
         })?
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::Refer)
         .map_err(|e| {
             NonoError::SandboxInit(format!(
-                "Tool Sandbox  execute restriction: cannot handle Refer: {e}"
+                "Command sandbox execute restriction: cannot handle Refer: {e}"
             ))
         })?
         .create()
         .map_err(|e| {
             NonoError::SandboxInit(format!(
-                "Tool Sandbox  execute restriction: ruleset create failed: {e}"
+                "Command sandbox execute restriction: ruleset create failed: {e}"
             ))
         })?;
 
@@ -1368,7 +1741,7 @@ pub fn restrict_execute(paths: &[impl AsRef<Path>]) -> Result<()> {
         let p = path.as_ref();
         let fd = PathFd::new(p).map_err(|e| {
             NonoError::SandboxInit(format!(
-                "Tool Sandbox  execute restriction: cannot open {}: {e}",
+                "Command sandbox execute restriction: cannot open {}: {e}",
                 p.display()
             ))
         })?;
@@ -1376,7 +1749,7 @@ pub fn restrict_execute(paths: &[impl AsRef<Path>]) -> Result<()> {
             .add_rule(PathBeneath::new(fd, AccessFs::Execute))
             .map_err(|e| {
                 NonoError::SandboxInit(format!(
-                    "Tool Sandbox  execute restriction: add_rule for {}: {e}",
+                    "Command sandbox execute restriction: add_rule for {}: {e}",
                     p.display()
                 ))
             })?;
@@ -1385,21 +1758,21 @@ pub fn restrict_execute(paths: &[impl AsRef<Path>]) -> Result<()> {
     if abi.has_refer() {
         let root_fd = PathFd::new("/").map_err(|e| {
             NonoError::SandboxInit(format!(
-                "Tool Sandbox  execute restriction: cannot open / for Refer grant: {e}"
+                "Command sandbox execute restriction: cannot open / for Refer grant: {e}"
             ))
         })?;
         ruleset = ruleset
             .add_rule(PathBeneath::new(root_fd, AccessFs::Refer))
             .map_err(|e| {
                 NonoError::SandboxInit(format!(
-                    "Tool Sandbox  execute restriction: add_rule for / (Refer): {e}"
+                    "Command sandbox execute restriction: add_rule for / (Refer): {e}"
                 ))
             })?;
     }
 
     let status = ruleset.restrict_self().map_err(|e| {
         NonoError::SandboxInit(format!(
-            "Tool Sandbox  execute restriction: restrict_self failed: {e}"
+            "Command sandbox execute restriction: restrict_self failed: {e}"
         ))
     })?;
 
@@ -1412,10 +1785,10 @@ fn ensure_execute_restriction_fully_enforced(status: landlock::RulesetStatus) ->
     match status {
         landlock::RulesetStatus::FullyEnforced => Ok(()),
         landlock::RulesetStatus::PartiallyEnforced => Err(NonoError::SandboxInit(
-            "Tool Sandbox  execute restriction: Landlock was only partially enforced".to_string(),
+            "Command sandbox execute restriction: Landlock was only partially enforced".to_string(),
         )),
         landlock::RulesetStatus::NotEnforced => Err(NonoError::SandboxInit(
-            "Tool Sandbox  execute restriction: Landlock was not enforced".to_string(),
+            "Command sandbox execute restriction: Landlock was not enforced".to_string(),
         )),
     }
 }
@@ -1527,6 +1900,7 @@ const BPF_RET: u16 = 0x06;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+const SECCOMP_RET_IO_URING_DENIED: u32 = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
 
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
@@ -1554,6 +1928,10 @@ const SYS_SOCKET: i32 = libc::SYS_socket as i32;
 const SYS_SOCKETPAIR: i32 = libc::SYS_socketpair as i32;
 #[cfg(target_os = "linux")]
 const SYS_IO_URING_SETUP: i32 = libc::SYS_io_uring_setup as i32;
+#[cfg(target_os = "linux")]
+const SYS_IO_URING_ENTER: i32 = libc::SYS_io_uring_enter as i32;
+#[cfg(target_os = "linux")]
+const SYS_IO_URING_REGISTER: i32 = libc::SYS_io_uring_register as i32;
 
 // Syscall numbers for connect/bind (public for CLI supervisor handler)
 #[cfg(target_os = "linux")]
@@ -1660,6 +2038,14 @@ mod arch_guard {
     impl<T: AsRef<[SockFilterInsn]>> ArchGuarded<T> {
         pub(super) fn as_slice(&self) -> &[SockFilterInsn] {
             self.0.as_ref()
+        }
+    }
+
+    impl<const N: usize> ArchGuarded<[SockFilterInsn; N]> {
+        /// Move an already-guarded fixed-size program onto the heap. The
+        /// prologue is carried over unchanged, so the invariant still holds.
+        pub(super) fn into_vec(self) -> ArchGuarded<Vec<SockFilterInsn>> {
+            ArchGuarded(self.0.to_vec())
         }
     }
 
@@ -2774,6 +3160,22 @@ impl SeccompOpts {
         }
     }
 
+    /// Apply Landlock filesystem/process sandboxing, skip nono-managed TCP
+    /// port rules, but still install the static TCP-only socket baseline.
+    ///
+    /// Landlock does not handle TCP bind/connect, so every TCP port is
+    /// allowed. The static filter still denies UDP, raw and non-IP socket
+    /// families, and `io_uring_setup()`, whatever the network mode. Use this
+    /// only when the caller confines TCP reachability by other means, for
+    /// example a network namespace containing nothing but loopback. This
+    /// library does not check that it is.
+    #[must_use]
+    pub fn external_tcp_with_baseline() -> Self {
+        Self {
+            tcp_network: SeccompTcpNetwork::ExternalWithBaseline,
+        }
+    }
+
     /// Apply Landlock filesystem/process sandboxing without installing TCP
     /// policy because the caller has already installed a TCP seccomp filter.
     ///
@@ -2799,6 +3201,7 @@ enum SeccompTcpNetwork {
     Fallback,
     Baseline,
     External,
+    ExternalWithBaseline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2807,11 +3210,14 @@ enum TcpNetworkEnforcement {
     AutoSeccompFallback,
     SeccompBaseline,
     External,
+    /// TCP confined by the caller; the static TCP-only socket baseline
+    /// still applies.
+    ExternalWithBaseline,
 }
 
 impl TcpNetworkEnforcement {
     fn handles_tcp(self) -> bool {
-        !matches!(self, Self::External)
+        !matches!(self, Self::External | Self::ExternalWithBaseline)
     }
 
     fn allows_seccomp_fallback(self) -> bool {
@@ -2819,7 +3225,7 @@ impl TcpNetworkEnforcement {
     }
 
     fn installs_static_baseline(self) -> bool {
-        matches!(self, Self::SeccompBaseline)
+        matches!(self, Self::SeccompBaseline | Self::ExternalWithBaseline)
     }
 }
 
@@ -2829,6 +3235,7 @@ impl From<SeccompTcpNetwork> for TcpNetworkEnforcement {
             SeccompTcpNetwork::Fallback => Self::AutoSeccompFallback,
             SeccompTcpNetwork::Baseline => Self::SeccompBaseline,
             SeccompTcpNetwork::External => Self::External,
+            SeccompTcpNetwork::ExternalWithBaseline => Self::ExternalWithBaseline,
         }
     }
 }
@@ -2892,6 +3299,10 @@ fn selected_static_network_filter(
 ) -> StaticNetworkFilter {
     if matches!(fallback, SeccompNetFallback::BlockAll) {
         StaticNetworkFilter::BlockAll
+    } else if matches!(tcp_network, TcpNetworkEnforcement::ExternalWithBaseline) {
+        // TCP is confined by the caller, so TCP sockets must be creatable
+        // even in Blocked mode; every other socket class stays denied.
+        StaticNetworkFilter::TcpOnly
     } else if tcp_network.installs_static_baseline() {
         static_network_baseline_filter(caps)
     } else {
@@ -2908,9 +3319,11 @@ fn selected_static_network_filter(
 /// - `AF_INET`/`AF_INET6`: allow connect/send destinations to
 ///   `localhost:proxy_port`; allow bind on ports in the configured bind-ports
 ///   list; deny others.
-/// - pathname `AF_UNIX`: route to the supervisor, which checks the explicit
-///   Unix socket capability allowlist against the requested path.
-/// - abstract/unnamed `AF_UNIX`: deny (see `decide_network_notification`).
+/// - `AF_UNIX`: route to the supervisor. When the client has opted in to
+///   pathname AF_UNIX mediation, the supervisor checks pathname sockets
+///   against the explicit Unix socket capability allowlist and denies
+///   abstract/unnamed ones; otherwise it resumes them untouched, since the
+///   proxy filter only exists to force TCP through the proxy.
 ///
 /// `has_bind_ports` is retained for API compatibility but no longer
 /// influences filter routing — a previous version routed bind directly to
@@ -2921,7 +3334,10 @@ fn selected_static_network_filter(
 /// `socket()` allows all `AF_UNIX` types and only TCP streams for
 /// `AF_INET`/`AF_INET6`.
 /// `socketpair()` is allowed only for `AF_UNIX`.
-/// `io_uring_setup()` is denied.
+///
+/// The three io_uring syscalls return `EPERM`, preventing queued socket
+/// operations from bypassing mediation through new or inherited rings.
+/// `EPERM` allows compatible runtimes to fall back to synchronous I/O.
 fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> ArchGuarded<Vec<SockFilterInsn>> {
     let errno_ret = SECCOMP_RET_ERRNO | (libc::EACCES as u32);
 
@@ -2946,36 +3362,38 @@ fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> ArchGuarded<Vec<SockFilt
     // A six-instruction architecture guard is prepended after this tail is
     // built; every target shifts equally, so these relative jumps stay valid:
     //  0: ld [nr]
-    //  1: jeq SOCKET     jt=9  -> insn 11
-    //  2: jeq CONNECT    jt=16 -> insn 19
-    //  3: jeq BIND       jt=16 -> insn 20
-    //  4: jeq SOCKETPAIR jt=11 -> insn 16
-    //  5: jeq SENDTO     jt=15 -> insn 21
-    //  6: jeq SENDMSG    jt=14 -> insn 21
-    //  7: jeq SENDMMSG   jt=13 -> insn 21
-    //  8: jeq IO_URING   jt=1  -> insn 10
-    //  9: ret ALLOW
-    // 10: ret ERRNO
-    // 11: ld [args[0]]
-    // 12: jeq AF_UNIX    jt=17 -> insn 30
-    // 13: jeq AF_INET    jt=8  -> insn 22
-    // 14: jeq AF_INET6   jt=7  -> insn 22
-    // 15: ret ERRNO            (bad socket family)
-    // 16: ld [args[0]]
-    // 17: jeq AF_UNIX    jt=12 -> insn 30
-    // 18: ret ERRNO            (bad socketpair family)
-    // 19: ret USER_NOTIF       (connect)
-    // 20: ret bind_action      (bind)
-    // 21: ret USER_NOTIF       (sendto/sendmsg/sendmmsg)
-    // 22: ld [args[1]]         (Internet socket type)
-    // 23: and SOCK_TYPE_MASK
-    // 24: jeq SOCK_STREAM -> insn 26
-    // 25: ret ERRNO            (UDP/raw/non-stream Internet socket)
-    // 26: ld [args[2]]         (Internet socket protocol)
-    // 27: jeq 0 -> insn 30
-    // 28: jeq IPPROTO_TCP -> insn 30
-    // 29: ret ERRNO            (non-TCP stream protocol)
-    // 30: ret ALLOW            (validated socket/socketpair)
+    //  1: jeq SOCKET          jt=11 -> insn 13
+    //  2: jeq CONNECT         jt=18 -> insn 21
+    //  3: jeq BIND            jt=18 -> insn 22
+    //  4: jeq SOCKETPAIR      jt=13 -> insn 18
+    //  5: jeq SENDTO          jt=17 -> insn 23
+    //  6: jeq SENDMSG         jt=16 -> insn 23
+    //  7: jeq SENDMMSG        jt=15 -> insn 23
+    //  8: jeq IO_URING_SETUP  jt=3  -> insn 12
+    //  9: jeq IO_URING_ENTER  jt=2  -> insn 12
+    // 10: jeq IO_URING_REGISTER jt=1 -> insn 12
+    // 11: ret ALLOW
+    // 12: ret ERRNO(EPERM)
+    // 13: ld [args[0]]
+    // 14: jeq AF_UNIX         jt=17 -> insn 32
+    // 15: jeq AF_INET         jt=8  -> insn 24
+    // 16: jeq AF_INET6        jt=7  -> insn 24
+    // 17: ret ERRNO                 (bad socket family)
+    // 18: ld [args[0]]
+    // 19: jeq AF_UNIX         jt=12 -> insn 32
+    // 20: ret ERRNO                 (bad socketpair family)
+    // 21: ret USER_NOTIF            (connect)
+    // 22: ret bind_action           (bind)
+    // 23: ret USER_NOTIF            (sendto/sendmsg/sendmmsg)
+    // 24: ld [args[1]]              (Internet socket type)
+    // 25: and SOCK_TYPE_MASK
+    // 26: jeq SOCK_STREAM -> insn 28
+    // 27: ret ERRNO                 (UDP/raw/non-stream Internet socket)
+    // 28: ld [args[2]]              (Internet socket protocol)
+    // 29: jeq 0 -> insn 32
+    // 30: jeq IPPROTO_TCP -> insn 32
+    // 31: ret ERRNO                 (non-TCP stream protocol)
+    // 32: ret ALLOW                 (validated socket/socketpair)
 
     let filter = vec![
         // 0: ld [nr]
@@ -2985,210 +3403,224 @@ fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> ArchGuarded<Vec<SockFilt
             jf: 0,
             k: SECCOMP_DATA_NR_OFFSET,
         },
-        // 1: jeq SYS_SOCKET -> 11 (jt = 11-1-1 = 9)
-        SockFilterInsn {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 9,
-            jf: 0,
-            k: SYS_SOCKET as u32,
-        },
-        // 2: jeq SYS_CONNECT -> 19 (jt = 19-2-1 = 16)
-        SockFilterInsn {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 16,
-            jf: 0,
-            k: SYS_CONNECT as u32,
-        },
-        // 3: jeq SYS_BIND -> 20 (jt = 20-3-1 = 16)
-        SockFilterInsn {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 16,
-            jf: 0,
-            k: SYS_BIND as u32,
-        },
-        // 4: jeq SYS_SOCKETPAIR -> 16 (jt = 16-4-1 = 11)
+        // 1: jeq SYS_SOCKET -> 13 (jt = 13-1-1 = 11)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 11,
             jf: 0,
-            k: SYS_SOCKETPAIR as u32,
+            k: SYS_SOCKET as u32,
         },
-        // 5: jeq SYS_SENDTO -> 21 (jt = 21-5-1 = 15)
+        // 2: jeq SYS_CONNECT -> 21 (jt = 21-2-1 = 18)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 15,
+            jt: 18,
             jf: 0,
-            k: SYS_SENDTO as u32,
+            k: SYS_CONNECT as u32,
         },
-        // 6: jeq SYS_SENDMSG -> 21 (jt = 21-6-1 = 14)
+        // 3: jeq SYS_BIND -> 22 (jt = 22-3-1 = 18)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 14,
+            jt: 18,
             jf: 0,
-            k: SYS_SENDMSG as u32,
+            k: SYS_BIND as u32,
         },
-        // 7: jeq SYS_SENDMMSG -> 21 (jt = 21-7-1 = 13)
+        // 4: jeq SYS_SOCKETPAIR -> 18 (jt = 18-4-1 = 13)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 13,
             jf: 0,
+            k: SYS_SOCKETPAIR as u32,
+        },
+        // 5: jeq SYS_SENDTO -> 23 (jt = 23-5-1 = 17)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 17,
+            jf: 0,
+            k: SYS_SENDTO as u32,
+        },
+        // 6: jeq SYS_SENDMSG -> 23 (jt = 23-6-1 = 16)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 16,
+            jf: 0,
+            k: SYS_SENDMSG as u32,
+        },
+        // 7: jeq SYS_SENDMMSG -> 23 (jt = 23-7-1 = 15)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 15,
+            jf: 0,
             k: SYS_SENDMMSG as u32,
         },
-        // 8: jeq SYS_IO_URING_SETUP -> 10 (jt = 10-8-1 = 1)
+        // 8: jeq SYS_IO_URING_SETUP -> 12 (jt = 12-8-1 = 3)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 3,
+            jf: 0,
+            k: SYS_IO_URING_SETUP as u32,
+        },
+        // 9: jeq SYS_IO_URING_ENTER -> 12 (jt = 12-9-1 = 2)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 2,
+            jf: 0,
+            k: SYS_IO_URING_ENTER as u32,
+        },
+        // 10: jeq SYS_IO_URING_REGISTER -> 12 (jt = 12-10-1 = 1)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 1,
             jf: 0,
-            k: SYS_IO_URING_SETUP as u32,
+            k: SYS_IO_URING_REGISTER as u32,
         },
-        // 9: ret ALLOW
+        // 11: ret ALLOW
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         },
-        // 10: ret ERRNO(EACCES)
+        // 12: ret ERRNO(EPERM)
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
-            k: errno_ret,
+            k: SECCOMP_RET_IO_URING_DENIED,
         },
-        // 11: ld [args[0]] -- socket() family
+        // 13: ld [args[0]] -- socket() family
         SockFilterInsn {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
             jf: 0,
             k: SECCOMP_DATA_ARG0_OFFSET,
         },
-        // 12: jeq AF_UNIX -> 30 (jt = 30-12-1 = 17)
+        // 14: jeq AF_UNIX -> 32 (jt = 32-14-1 = 17)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 17,
             jf: 0,
             k: libc::AF_UNIX as u32,
         },
-        // 13: jeq AF_INET -> 22 (jt = 22-13-1 = 8)
+        // 15: jeq AF_INET -> 24 (jt = 24-15-1 = 8)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 8,
             jf: 0,
             k: libc::AF_INET as u32,
         },
-        // 14: jeq AF_INET6 -> 22 (jt = 22-14-1 = 7)
+        // 16: jeq AF_INET6 -> 24 (jt = 24-16-1 = 7)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 7,
             jf: 0,
             k: libc::AF_INET6 as u32,
         },
-        // 15: ret ERRNO(EACCES) -- bad socket family
+        // 17: ret ERRNO(EACCES) -- bad socket family
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: errno_ret,
         },
-        // 16: ld [args[0]] -- socketpair() family
+        // 18: ld [args[0]] -- socketpair() family
         SockFilterInsn {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
             jf: 0,
             k: SECCOMP_DATA_ARG0_OFFSET,
         },
-        // 17: jeq AF_UNIX -> 30 (jt = 30-17-1 = 12)
+        // 19: jeq AF_UNIX -> 32 (jt = 32-19-1 = 12)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 12,
             jf: 0,
             k: libc::AF_UNIX as u32,
         },
-        // 18: ret ERRNO(EACCES) -- bad socketpair family
+        // 20: ret ERRNO(EACCES) -- bad socketpair family
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: errno_ret,
         },
-        // 19: ret USER_NOTIF -- connect()
+        // 21: ret USER_NOTIF -- connect()
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_USER_NOTIF,
         },
-        // 20: ret bind_action -- bind()
+        // 22: ret bind_action -- bind()
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: bind_action,
         },
-        // 21: ret USER_NOTIF -- sendto/sendmsg/sendmmsg
+        // 23: ret USER_NOTIF -- sendto/sendmsg/sendmmsg
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_USER_NOTIF,
         },
-        // 22: ld [args[1]] -- Internet socket type
+        // 24: ld [args[1]] -- Internet socket type
         SockFilterInsn {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
             jf: 0,
             k: SECCOMP_DATA_ARG1_OFFSET,
         },
-        // 23: retain the base socket type
+        // 25: retain the base socket type
         SockFilterInsn {
             code: BPF_ALU | BPF_AND | BPF_K,
             jt: 0,
             jf: 0,
             k: SOCK_TYPE_MASK,
         },
-        // 24: SOCK_STREAM -> protocol check at 26
+        // 26: SOCK_STREAM -> protocol check at 28
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 1,
             jf: 0,
             k: libc::SOCK_STREAM as u32,
         },
-        // 25: UDP/raw/non-stream Internet socket -> deny
+        // 27: UDP/raw/non-stream Internet socket -> deny
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: errno_ret,
         },
-        // 26: ld [args[2]] -- Internet socket protocol
+        // 28: ld [args[2]] -- Internet socket protocol
         SockFilterInsn {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
             jf: 0,
             k: SECCOMP_DATA_ARG2_OFFSET,
         },
-        // 27: protocol 0 -> allow at 30
+        // 29: protocol 0 -> allow at 32
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 2,
             jf: 0,
             k: 0,
         },
-        // 28: explicit TCP -> allow at 30
+        // 30: explicit TCP -> allow at 32
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 1,
             jf: 0,
             k: libc::IPPROTO_TCP as u32,
         },
-        // 29: non-TCP stream protocol -> deny
+        // 31: non-TCP stream protocol -> deny
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: errno_ret,
         },
-        // 30: ret ALLOW -- validated socket/socketpair
+        // 32: ret ALLOW -- validated socket/socketpair
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
@@ -3203,8 +3635,15 @@ fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> ArchGuarded<Vec<SockFilt
 ///
 /// Routes `connect()`, `bind()`, `sendto()`, `sendmsg()`, and `sendmmsg()`
 /// to `USER_NOTIF` so the supervisor can inspect `sockaddr_un` paths.
-/// Everything else is allowed: TCP policy is Landlock's responsibility on
-/// V4+ kernels; this filter only handles AF_UNIX.
+///
+/// Denies `io_uring_setup()`, `io_uring_enter()`, and
+/// `io_uring_register()` with `EPERM`. io_uring socket operations bypass
+/// syscall-level pathname mediation, so existing rings must be unusable as
+/// well as preventing new rings from being created. `EPERM` allows compatible
+/// runtimes to fall back to synchronous I/O.
+///
+/// All other syscalls are allowed. TCP policy remains Landlock's
+/// responsibility on V4+ kernels.
 ///
 /// The IPC handshake (child→parent SCM_RIGHTS transfer of the notify fd)
 /// must complete *before* this filter is installed. That ordering removes
@@ -3217,13 +3656,17 @@ fn build_seccomp_proxy_filter(_has_bind_ports: bool) -> ArchGuarded<Vec<SockFilt
 /// Instruction layout:
 /// ```text
 ///  0: ld  [nr]
-///  1: jeq SYS_CONNECT  jt=+5 (->  7: notify)
-///  2: jeq SYS_BIND     jt=+4 (->  7: notify)
-///  3: jeq SYS_SENDTO   jt=+3 (->  7: notify)
-///  4: jeq SYS_SENDMSG  jt=+2 (->  7: notify)
-///  5: jeq SYS_SENDMMSG jt=+1 (->  7: notify)
-///  6: ret ALLOW
-///  7: ret USER_NOTIF
+///  1: jeq SYS_CONNECT           jt=+9 (-> 11: notify)
+///  2: jeq SYS_BIND              jt=+8 (-> 11: notify)
+///  3: jeq SYS_SENDTO            jt=+7 (-> 11: notify)
+///  4: jeq SYS_SENDMSG           jt=+6 (-> 11: notify)
+///  5: jeq SYS_SENDMMSG          jt=+5 (-> 11: notify)
+///  6: jeq SYS_IO_URING_SETUP    jt=+3 (-> 10: EPERM)
+///  7: jeq SYS_IO_URING_ENTER    jt=+2 (-> 10: EPERM)
+///  8: jeq SYS_IO_URING_REGISTER jt=+1 (-> 10: EPERM)
+///  9: ret ALLOW
+/// 10: ret ERRNO(EPERM)
+/// 11: ret USER_NOTIF
 /// ```
 fn build_seccomp_af_unix_filter() -> ArchGuarded<Vec<SockFilterInsn>> {
     // Non-native ABIs are denied outright. The i386 socket syscalls are
@@ -3242,49 +3685,77 @@ fn build_seccomp_af_unix_filter() -> ArchGuarded<Vec<SockFilterInsn>> {
             jf: 0,
             k: SECCOMP_DATA_NR_OFFSET,
         },
-        // 1: jeq SYS_CONNECT -> 7 (jt = 7-1-1 = 5)
+        // 1: jeq SYS_CONNECT -> 11 (jt = 11-1-1 = 9)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 9,
+            jf: 0,
+            k: SYS_CONNECT as u32,
+        },
+        // 2: jeq SYS_BIND -> 11 (jt = 11-2-1 = 8)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 8,
+            jf: 0,
+            k: SYS_BIND as u32,
+        },
+        // 3: jeq SYS_SENDTO -> 11 (jt = 11-3-1 = 7)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 7,
+            jf: 0,
+            k: SYS_SENDTO as u32,
+        },
+        // 4: jeq SYS_SENDMSG -> 11 (jt = 11-4-1 = 6)
+        SockFilterInsn {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 6,
+            jf: 0,
+            k: SYS_SENDMSG as u32,
+        },
+        // 5: jeq SYS_SENDMMSG -> 11 (jt = 11-5-1 = 5)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 5,
             jf: 0,
-            k: SYS_CONNECT as u32,
+            k: SYS_SENDMMSG as u32,
         },
-        // 2: jeq SYS_BIND -> 7 (jt = 7-2-1 = 4)
-        SockFilterInsn {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 4,
-            jf: 0,
-            k: SYS_BIND as u32,
-        },
-        // 3: jeq SYS_SENDTO -> 7 (jt = 7-3-1 = 3)
+        // 6: jeq SYS_IO_URING_SETUP -> 10 (jt = 10-6-1 = 3)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 3,
             jf: 0,
-            k: SYS_SENDTO as u32,
+            k: SYS_IO_URING_SETUP as u32,
         },
-        // 4: jeq SYS_SENDMSG -> 7 (jt = 7-4-1 = 2)
+        // 7: jeq SYS_IO_URING_ENTER -> 10 (jt = 10-7-1 = 2)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 2,
             jf: 0,
-            k: SYS_SENDMSG as u32,
+            k: SYS_IO_URING_ENTER as u32,
         },
-        // 5: jeq SYS_SENDMMSG -> 7 (jt = 7-5-1 = 1)
+        // 8: jeq SYS_IO_URING_REGISTER -> 10 (jt = 10-8-1 = 1)
         SockFilterInsn {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 1,
             jf: 0,
-            k: SYS_SENDMMSG as u32,
+            k: SYS_IO_URING_REGISTER as u32,
         },
-        // 6: ret ALLOW
+        // 9: ret ALLOW
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         },
-        // 7: ret USER_NOTIF
+        // 10: ret ERRNO(EPERM)
+        SockFilterInsn {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_IO_URING_DENIED,
+        },
+        // 11: ret USER_NOTIF
         SockFilterInsn {
             code: BPF_RET | BPF_K,
             jt: 0,
@@ -3353,12 +3824,63 @@ pub fn prepare_seccomp_af_unix_filter() -> PreparedSeccompNotifyFilter {
     }
 }
 
+/// Prepare the openat-only seccomp notification program for raw clone.
+///
+/// Used when a raw-clone child needs filesystem notifications but no network
+/// notifications, for example under namespace isolation without the proxy
+/// fallback. The program is the one [`install_seccomp_notify`] installs.
+#[must_use]
+pub fn prepare_seccomp_openat_filter() -> PreparedSeccompNotifyFilter {
+    PreparedSeccompNotifyFilter {
+        filter: build_seccomp_openat_notify_filter().into_vec(),
+    }
+}
+
 /// A seccomp notification program prepared before raw clone.
 pub struct PreparedSeccompNotifyFilter {
     filter: ArchGuarded<Vec<SockFilterInsn>>,
 }
 
 impl PreparedSeccompNotifyFilter {
+    /// Add filesystem notifications to this network notification program.
+    ///
+    /// Linux permits only one NEW_LISTENER filter per thread. A combined
+    /// supervisor must dispatch this listener by syscall number. The original
+    /// network program and its relative jumps are retained unchanged.
+    #[must_use]
+    pub fn with_openat_notifications(self) -> Self {
+        let mut filter = vec![
+            SockFilterInsn {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_DATA_NR_OFFSET,
+            },
+            SockFilterInsn {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: SYS_OPENAT as u32,
+            },
+            SockFilterInsn {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: SYS_OPENAT2 as u32,
+            },
+            SockFilterInsn {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_USER_NOTIF,
+            },
+        ];
+        filter.extend_from_slice(self.filter.as_slice());
+        Self {
+            filter: prepend_seccomp_arch_guard_vec(filter, SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        }
+    }
+
     /// Install the prepared filter and return the listener as a borrowed raw
     /// slot.  The caller must establish private fd-table ownership before
     /// constructing `OwnedFd` or running Rust destructors for this slot.
@@ -3696,6 +4218,14 @@ mod tests {
     }
 
     #[test]
+    fn test_read_access_includes_execute_write_does_not() {
+        let read = access_to_landlock(AccessMode::Read, ABI::V3);
+        assert!(read.effective.contains(AccessFs::Execute));
+        let write = access_to_landlock(AccessMode::Write, ABI::V3);
+        assert!(!write.effective.contains(AccessFs::Execute));
+    }
+
+    #[test]
     fn test_access_conversion_v3() {
         let abi = ABI::V3;
 
@@ -3775,34 +4305,99 @@ mod tests {
     }
 
     #[test]
-    fn test_is_device_path_dev_null() {
-        // /dev/null is a character device on all Unix systems
-        assert!(is_device_path(Path::new("/dev/null")));
-    }
+    fn test_open_path_rule_classifies_ioctl_from_opened_inode() {
+        let device_cap =
+            crate::capability::FsCapability::new_file("/dev/null", AccessMode::ReadWrite)
+                .expect("device capability");
+        let device_rule = open_path_rule(&device_cap, ABI::V5, None).expect("open device rule");
+        assert!(device_rule.access.effective.contains(AccessFs::IoctlDev));
 
-    #[test]
-    fn test_is_device_path_regular_file() {
-        // A regular file should not be detected as a device
-        assert!(!is_device_path(Path::new("/etc/hosts")));
-    }
+        let regular = tempfile::NamedTempFile::new().expect("regular file");
+        let regular_cap =
+            crate::capability::FsCapability::new_file(regular.path(), AccessMode::ReadWrite)
+                .expect("regular file capability");
+        let regular_rule = open_path_rule(&regular_cap, ABI::V5, None).expect("open regular rule");
+        assert!(!regular_rule.access.effective.contains(AccessFs::IoctlDev));
 
-    #[test]
-    fn test_is_device_path_nonexistent() {
-        assert!(!is_device_path(Path::new("/nonexistent/path/12345")));
-    }
+        let ordinary_dir = tempfile::tempdir().expect("ordinary directory");
+        let ordinary_dir_cap =
+            crate::capability::FsCapability::new_dir(ordinary_dir.path(), AccessMode::ReadWrite)
+                .expect("ordinary directory capability");
+        let ordinary_dir_rule =
+            open_path_rule(&ordinary_dir_cap, ABI::V5, None).expect("open ordinary directory rule");
+        assert!(
+            !ordinary_dir_rule
+                .access
+                .effective
+                .contains(AccessFs::IoctlDev)
+        );
 
-    #[test]
-    fn test_is_device_directory_dev_pts() {
-        // /dev/pts is a directory under /dev
         if Path::new("/dev/pts").exists() {
-            assert!(is_device_directory(Path::new("/dev/pts")));
+            let device_dir_cap =
+                crate::capability::FsCapability::new_dir("/dev/pts", AccessMode::ReadWrite)
+                    .expect("device directory capability");
+            let device_dir_rule =
+                open_path_rule(&device_dir_cap, ABI::V5, None).expect("open device directory rule");
+            assert!(
+                device_dir_rule
+                    .access
+                    .effective
+                    .contains(AccessFs::IoctlDev)
+            );
         }
     }
 
     #[test]
-    fn test_is_device_directory_not_dev() {
-        // /tmp is a directory but not under /dev
-        assert!(!is_device_directory(Path::new("/tmp")));
+    fn test_open_path_rule_retains_o_path_flag() {
+        let cap = crate::capability::FsCapability::new_file("/dev/null", AccessMode::Read)
+            .expect("device capability");
+        let rule = open_path_rule(&cap, ABI::V1, None).expect("open path rule");
+        let flags = nix::fcntl::fcntl(&rule.path_fd, nix::fcntl::FcntlArg::F_GETFL)
+            .expect("inspect path fd flags");
+
+        assert_ne!(flags & libc::O_PATH, 0, "Landlock rule fd must use O_PATH");
+    }
+
+    /// `open_path_rule` opens `cap.resolved` with `O_PATH`, so the kernel
+    /// resolves the whole chain before Landlock sees a literal path.
+    #[test]
+    fn test_open_path_rule_resolves_multi_hop_symlink_through_symlinked_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical_dir = dir.path().canonicalize().expect("canonicalize");
+
+        let hosts = canonical_dir.join("hosts");
+        let mymac = hosts.join("mymac");
+        std::fs::create_dir_all(&mymac).expect("mkdir mymac");
+        let real_gitconfig = mymac.join("gitconfig");
+        std::fs::write(&real_gitconfig, "[user]\n").expect("write gitconfig");
+
+        let current = hosts.join("current");
+        std::os::unix::fs::symlink(&mymac, &current).expect("symlink dir");
+
+        let gitconfig_link = canonical_dir.join(".gitconfig");
+        std::os::unix::fs::symlink(current.join("gitconfig"), &gitconfig_link)
+            .expect("symlink leaf");
+
+        let cap = crate::capability::FsCapability::new_file(&gitconfig_link, AccessMode::Read)
+            .expect("gitconfig capability");
+
+        let rule = open_path_rule(&cap, ABI::V5, None).expect("open multi-hop symlink rule");
+        assert!(rule.access.effective.contains(AccessFs::ReadFile));
+    }
+
+    #[test]
+    fn test_open_path_rule_rejects_removed_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("removed.txt");
+        std::fs::write(&path, b"data").expect("create file");
+        let cap = crate::capability::FsCapability::new_file(&path, AccessMode::ReadWrite)
+            .expect("file capability");
+        std::fs::remove_file(&path).expect("remove file");
+
+        let Err(error) = open_path_rule(&cap, ABI::V5, None) else {
+            panic!("removed path must fail closed");
+        };
+        assert!(matches!(error, NonoError::SandboxInit(_)));
     }
 
     #[test]
@@ -4354,6 +4949,180 @@ mod tests {
         assert_eq!(DetectedAbi::new(ABI::V1).version_string(), "V1");
         assert_eq!(DetectedAbi::new(ABI::V4).version_string(), "V4");
         assert_eq!(DetectedAbi::new(ABI::V6).version_string(), "V6");
+        assert_eq!(DetectedAbi::new(ABI::V7).version_string(), "V7");
+        assert_eq!(DetectedAbi::new(ABI::V8).version_string(), "V8");
+        assert_eq!(DetectedAbi::new(ABI::V9).version_string(), "V9");
+        assert_eq!(DetectedAbi::new(ABI::V10).version_string(), "V10");
+    }
+
+    #[test]
+    fn test_abi_probe_order_covers_every_crate_abi() {
+        // ABI::from saturates to the newest ABI the landlock crate knows.
+        // When a crate upgrade adds an ABI, this fails until the probe order,
+        // version strings, and feature reporting are extended for it.
+        assert_eq!(ABI_PROBE_ORDER[0], ABI::from(i32::MAX));
+        assert_eq!(ABI_PROBE_ORDER[ABI_PROBE_ORDER.len() - 1], ABI::V1);
+        assert!(ABI_PROBE_ORDER.windows(2).all(|w| w[0] > w[1]));
+        assert_eq!(ABI_PROBE_ORDER.len(), ABI::from(i32::MAX) as usize);
+        for abi in ABI_PROBE_ORDER {
+            assert_ne!(DetectedAbi::new(abi).version_string(), "unknown");
+        }
+    }
+
+    #[test]
+    fn test_enforced_abi_is_clamped() {
+        assert_eq!(DetectedAbi::new(ABI::V1).enforced_abi(), ABI::V1);
+        assert_eq!(DetectedAbi::new(ABI::V6).enforced_abi(), ABI::V6);
+        for abi in [ABI::V7, ABI::V8, ABI::V9, ABI::V10] {
+            let detected = DetectedAbi::new(abi);
+            assert_eq!(detected.enforced_abi(), MAX_ENFORCED_ABI);
+            assert!(!AccessFs::from_all(detected.enforced_abi()).contains(AccessFs::ResolveUnix));
+        }
+        let v10 = DetectedAbi::new(ABI::V10);
+        assert_eq!(v10.enforced_version_string(), "V6");
+        assert_eq!(
+            AccessNet::from_all(v10.enforced_abi()),
+            AccessNet::BindTcp | AccessNet::ConnectTcp
+        );
+    }
+
+    #[test]
+    fn test_has_execute_for_v3_and_newer() {
+        assert!(!DetectedAbi::new(ABI::V1).has_execute());
+        assert!(!DetectedAbi::new(ABI::V2).has_execute());
+        for abi in ABI_PROBE_ORDER.into_iter().filter(|abi| *abi >= ABI::V3) {
+            assert!(DetectedAbi::new(abi).has_execute(), "{abi:?}");
+        }
+    }
+
+    #[test]
+    fn test_detected_abi_features_above_enforced_are_marked() {
+        let v6 = DetectedAbi::new(ABI::V6);
+        assert!(!v6.has_audit_log_flags() && !v6.has_tsync() && !v6.has_resolve_unix());
+        assert!(
+            !v6.feature_names()
+                .iter()
+                .any(|n| n.contains(NOT_YET_ENFORCED))
+        );
+
+        let v9 = DetectedAbi::new(ABI::V9);
+        assert!(v9.has_audit_log_flags() && v9.has_tsync() && v9.has_resolve_unix());
+        let marked = v9
+            .feature_names()
+            .into_iter()
+            .filter(|n| n.contains(NOT_YET_ENFORCED))
+            .count();
+        assert_eq!(marked, 3);
+        assert!(
+            DetectedAbi::new(ABI::V10)
+                .feature_names()
+                .contains(&format!("UDP network filtering {NOT_YET_ENFORCED}"))
+        );
+    }
+
+    #[test]
+    fn test_kernel_abi_version_matches_detection() {
+        let Ok(detected) = detect_abi() else {
+            return;
+        };
+        let kernel = kernel_abi_version().expect("Landlock detected but version query failed");
+        let newest_known = ABI_PROBE_ORDER[0] as u32;
+        assert_eq!(detected.abi as u32, kernel.min(newest_known));
+    }
+
+    fn probe_always_succeeds(_: ABI) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    #[test]
+    fn test_detect_abi_bounded_by_kernel_version() {
+        // V6-V8 accept identical probe rulesets, so a probe-only detector
+        // would report V8 on these kernels.
+        let v6 = detect_abi_with(Some(6), probe_always_succeeds).expect("simulated V6");
+        assert_eq!(v6.abi, ABI::V6);
+        assert!(!v6.has_audit_log_flags() && !v6.has_tsync());
+
+        let v7 = detect_abi_with(Some(7), probe_always_succeeds).expect("simulated V7");
+        assert_eq!(v7.abi, ABI::V7);
+        assert!(v7.has_audit_log_flags() && !v7.has_tsync());
+
+        let v8 = detect_abi_with(Some(8), probe_always_succeeds).expect("simulated V8");
+        assert_eq!(v8.abi, ABI::V8);
+        assert!(v8.has_tsync() && !v8.has_resolve_unix());
+    }
+
+    #[test]
+    fn test_detect_abi_kernel_newer_than_crate_saturates() {
+        let newer = ABI_PROBE_ORDER[0] as u32 + 1;
+        let detected =
+            detect_abi_with(Some(newer), probe_always_succeeds).expect("simulated newer ABI");
+        assert_eq!(detected.abi, ABI_PROBE_ORDER[0]);
+    }
+
+    #[test]
+    fn test_detect_abi_still_requires_probe() {
+        let detected = detect_abi_with(Some(9), |abi| {
+            if abi <= ABI::V5 {
+                Ok(())
+            } else {
+                Err("unsupported".to_string())
+            }
+        })
+        .expect("simulated probe failures above V5");
+        assert_eq!(detected.abi, ABI::V5);
+    }
+
+    #[test]
+    fn test_detect_abi_fails_without_kernel_version() {
+        assert!(detect_abi_with(None, probe_always_succeeds).is_err());
+    }
+
+    /// Detection above [`MAX_ENFORCED_ABI`] must not handle newer access
+    /// rights. On a V9+ kernel, handling `ResolveUnix` without allow rules
+    /// would deny this pathname UNIX socket connect with EACCES.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_pathname_unix_connect_unaffected_by_unenforced_resolve_unix() {
+        let detected = match detect_abi() {
+            Ok(detected) if detected.has_resolve_unix() => detected,
+            _ => return,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("probe.sock");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind pathname socket");
+        let caps = CapabilitySet::new()
+            .set_signal_mode(SignalMode::AllowAll)
+            .set_ipc_mode(IpcMode::Full);
+
+        // SAFETY: fork is used in a test helper; child exits via _exit.
+        let child_pid = unsafe { libc::fork() };
+        assert!(child_pid >= 0, "fork() for pathname socket probe failed");
+        if child_pid == 0 {
+            let code = match apply_auto_with_abi(&caps, &detected) {
+                Ok(_) => match std::os::unix::net::UnixStream::connect(&socket_path) {
+                    Ok(_) => 0,
+                    Err(err) if err.raw_os_error() == Some(libc::EACCES) => 1,
+                    Err(_) => 2,
+                },
+                Err(_) => 3,
+            };
+            // SAFETY: _exit is async-signal-safe and ends the forked child.
+            unsafe { libc::_exit(code) };
+        }
+
+        let mut status = 0;
+        // SAFETY: child_pid is the pid returned by fork in the parent.
+        let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
+        assert_eq!(waited, child_pid, "waitpid() for probe child failed");
+        drop(listener);
+        assert!(libc::WIFEXITED(status), "probe child did not exit normally");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "pathname connect failed under detected {detected} (1=EACCES, 2=other, 3=apply)"
+        );
     }
 
     #[test]
@@ -4927,6 +5696,58 @@ mod tests {
         assert!(!preinstalled.handles_tcp());
         assert!(!preinstalled.allows_seccomp_fallback());
         assert!(!preinstalled.installs_static_baseline());
+
+        let external_baseline: TcpNetworkEnforcement =
+            SeccompOpts::external_tcp_with_baseline().tcp_network.into();
+        assert!(!external_baseline.handles_tcp());
+        assert!(!external_baseline.allows_seccomp_fallback());
+        assert!(external_baseline.installs_static_baseline());
+    }
+
+    /// External TCP with baseline: Landlock handles no TCP and installs no
+    /// port rules, but the TCP-only socket filter applies in every confined
+    /// network mode (Blocked included), so UDP, raw and netlink stay denied.
+    #[test]
+    fn external_tcp_with_baseline_lifts_tcp_rules_but_keeps_tcp_only_filter() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let abi = DetectedAbi::new(ABI::V6);
+        for caps in [
+            CapabilitySet::new().block_network(),
+            CapabilitySet::new().proxy_only(8080),
+        ] {
+            let caps = caps
+                .allow_path(temp.path(), AccessMode::Read)
+                .expect("path capability");
+            let prepared =
+                prepare_seccomp_with_abi(&caps, &abi, SeccompOpts::external_tcp_with_baseline())
+                    .expect("prepare external-with-baseline policy");
+            assert_eq!(
+                prepared.attr.handled_access_net,
+                0,
+                "{:?}",
+                caps.network_mode()
+            );
+            assert!(prepared.net_rules.is_empty());
+            assert_eq!(prepared.fallback(), &SeccompNetFallback::None);
+            assert_eq!(
+                prepared.static_network_filter,
+                StaticNetworkFilter::TcpOnly,
+                "{:?}",
+                caps.network_mode()
+            );
+        }
+
+        // The plain baseline still blocks every non-Unix socket in Blocked mode.
+        let blocked = CapabilitySet::new()
+            .block_network()
+            .allow_path(temp.path(), AccessMode::Read)
+            .expect("path capability");
+        let baseline = prepare_seccomp_with_abi(&blocked, &abi, SeccompOpts::network_baseline())
+            .expect("prepare baseline policy");
+        assert_eq!(
+            baseline.static_network_filter,
+            StaticNetworkFilter::BlockAll
+        );
     }
 
     #[test]
@@ -4976,6 +5797,137 @@ mod tests {
     }
 
     #[test]
+    fn prepared_path_rules_mask_directory_rights_for_non_directories() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let regular = temp.path().join("regular.txt");
+        std::fs::write(&regular, b"data").expect("create regular file");
+        let fifo = temp.path().join("events.fifo");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("create fifo");
+        let socket = temp.path().join("service.sock");
+        let _listener = UnixListener::bind(&socket).expect("bind unix socket");
+
+        let caps = CapabilitySet::new()
+            .allow_path(temp.path(), AccessMode::ReadWrite)
+            .expect("directory capability")
+            .allow_file(&regular, AccessMode::ReadWrite)
+            .expect("regular file capability")
+            .allow_file(&fifo, AccessMode::ReadWrite)
+            .expect("fifo capability")
+            .allow_file(&socket, AccessMode::ReadWrite)
+            .expect("socket node capability")
+            .allow_file("/dev/null", AccessMode::ReadWrite)
+            .expect("device capability");
+        let abi = DetectedAbi::new(ABI::V5);
+
+        let prepared =
+            prepare_seccomp_with_abi(&caps, &abi, SeccompOpts::preinstalled_tcp_filter())
+                .expect("prepare policy");
+        assert_eq!(prepared.path_rules.len(), 5);
+
+        let directory_access = prepared.path_rules[0].allowed_access;
+        assert_ne!(
+            directory_access & BitFlags::from(AccessFs::ReadDir).bits(),
+            0
+        );
+        assert_ne!(
+            directory_access & BitFlags::from(AccessFs::MakeReg).bits(),
+            0
+        );
+
+        let valid_file_access = AccessFs::from_file(ABI::V5).bits();
+        for rule in &prepared.path_rules[1..] {
+            assert_eq!(rule.allowed_access & !valid_file_access, 0);
+        }
+
+        for rule in &prepared.path_rules[1..4] {
+            assert_eq!(
+                rule.allowed_access & BitFlags::from(AccessFs::IoctlDev).bits(),
+                0
+            );
+        }
+        assert_ne!(
+            prepared.path_rules[4].allowed_access & BitFlags::from(AccessFs::IoctlDev).bits(),
+            0
+        );
+    }
+
+    #[test]
+    fn prepared_v2_file_rule_matches_landlock_file_compatibility() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let regular = temp.path().join("regular.txt");
+        std::fs::write(&regular, b"data").expect("create regular file");
+        let caps = CapabilitySet::new()
+            .allow_file(&regular, AccessMode::ReadWrite)
+            .expect("regular file capability")
+            .allow_file("/dev/null", AccessMode::ReadWrite)
+            .expect("device capability");
+        let abi = DetectedAbi::new(ABI::V2);
+
+        let prepared =
+            prepare_seccomp_with_abi(&caps, &abi, SeccompOpts::preinstalled_tcp_filter())
+                .expect("prepare policy");
+        let requested = access_to_landlock(AccessMode::ReadWrite, ABI::V2).effective;
+        let expected = (requested & AccessFs::from_file(ABI::V2)).bits();
+        assert_eq!(prepared.path_rules.len(), 2);
+        for rule in &prepared.path_rules {
+            assert_eq!(rule.allowed_access, expected);
+        }
+    }
+
+    #[test]
+    fn path_rule_type_changes_fail_closed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let file_path = temp.path().join("file-to-dir");
+        std::fs::write(&file_path, b"data").expect("create file");
+        let file_cap = crate::capability::FsCapability::new_file(&file_path, AccessMode::ReadWrite)
+            .expect("file capability");
+        std::fs::remove_file(&file_path).expect("remove file");
+        std::fs::create_dir(&file_path).expect("replace file with directory");
+        let Err(error) = open_path_rule(&file_cap, ABI::V2, None) else {
+            panic!("shared path rule builder must reject a replacement directory");
+        };
+        assert!(matches!(error, NonoError::ExpectedFile(_)));
+
+        let mut file_caps = CapabilitySet::new();
+        file_caps.add_fs(file_cap);
+        let Err(error) = prepare_seccomp_with_abi(
+            &file_caps,
+            &DetectedAbi::new(ABI::V2),
+            SeccompOpts::preinstalled_tcp_filter(),
+        ) else {
+            panic!("file capability must reject a replacement directory");
+        };
+        assert!(matches!(error, NonoError::ExpectedFile(_)));
+
+        let dir_path = temp.path().join("dir-to-file");
+        std::fs::create_dir(&dir_path).expect("create directory");
+        let dir_cap = crate::capability::FsCapability::new_dir(&dir_path, AccessMode::ReadWrite)
+            .expect("directory capability");
+        std::fs::remove_dir(&dir_path).expect("remove directory");
+        std::fs::write(&dir_path, b"data").expect("replace directory with file");
+        let Err(error) = open_path_rule(&dir_cap, ABI::V2, None) else {
+            panic!("shared path rule builder must reject a replacement file");
+        };
+        assert!(matches!(error, NonoError::ExpectedDirectory(_)));
+
+        let mut dir_caps = CapabilitySet::new();
+        dir_caps.add_fs(dir_cap);
+        let Err(error) = prepare_seccomp_with_abi(
+            &dir_caps,
+            &DetectedAbi::new(ABI::V2),
+            SeccompOpts::preinstalled_tcp_filter(),
+        ) else {
+            panic!("directory capability must reject a replacement file");
+        };
+        assert!(matches!(error, NonoError::ExpectedDirectory(_)));
+    }
+
+    #[test]
     fn prepared_landlock_raw_structs_match_uapi_layout() {
         assert_eq!(std::mem::size_of::<RawLandlockRulesetAttr>(), 24);
         assert_eq!(std::mem::size_of::<RawLandlockPathBeneathAttr>(), 12);
@@ -4985,9 +5937,61 @@ mod tests {
     #[test]
     fn prepared_notify_filters_own_their_bpf_storage() {
         let proxy = prepare_seccomp_proxy_filter(true);
-        assert_eq!(proxy.filter.len(), 37);
+        assert_eq!(proxy.filter.len(), 39);
         let unix = prepare_seccomp_af_unix_filter();
-        assert_eq!(unix.filter.len(), 14);
+        assert_eq!(unix.filter.len(), 18);
+    }
+
+    #[test]
+    fn combined_notifications_preserve_network_filter_decisions() {
+        for original in [
+            prepare_seccomp_proxy_filter(false),
+            prepare_seccomp_proxy_filter(true),
+            prepare_seccomp_af_unix_filter(),
+        ] {
+            let network = original.filter.as_slice().to_vec();
+            let combined = original.with_openat_notifications();
+            for syscall in [SYS_OPENAT, SYS_OPENAT2] {
+                assert_eq!(
+                    evaluate_static_bpf(combined.filter.as_slice(), syscall, [0; 6]),
+                    SECCOMP_RET_USER_NOTIF
+                );
+            }
+            for syscall in [
+                SYS_SOCKET,
+                SYS_SOCKETPAIR,
+                SYS_CONNECT,
+                SYS_BIND,
+                SYS_SENDTO,
+                SYS_SENDMSG,
+                SYS_SENDMMSG,
+                libc::SYS_read as i32,
+                libc::SYS_write as i32,
+                libc::SYS_execve as i32,
+                SYS_IO_URING_SETUP,
+                SYS_IO_URING_ENTER,
+                SYS_IO_URING_REGISTER,
+            ] {
+                for family in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
+                    for kind in [libc::SOCK_STREAM, libc::SOCK_DGRAM, libc::SOCK_RAW] {
+                        let args = [family as u64, kind as u64, 0, 0, 0, 0];
+                        assert_eq!(
+                            evaluate_static_bpf(combined.filter.as_slice(), syscall, args),
+                            evaluate_static_bpf(&network, syscall, args)
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                evaluate_static_bpf_with_arch(
+                    combined.filter.as_slice(),
+                    NATIVE_AUDIT_ARCH ^ 1,
+                    SYS_OPENAT as u32,
+                    [0; 6]
+                ),
+                SECCOMP_RET_ERRNO | libc::EPERM as u32
+            );
+        }
     }
 
     #[test]
@@ -5010,27 +6014,39 @@ mod tests {
     #[test]
     fn test_build_seccomp_proxy_filter_with_bind() {
         let filter = build_seccomp_proxy_filter(true);
-        assert_eq!(filter.len(), 37);
+        assert_eq!(filter.len(), 39);
 
         assert_eq!(filter[0].code, BPF_LD | BPF_W | BPF_ABS);
         assert_eq!(filter[0].k, SECCOMP_DATA_ARCH_OFFSET);
         assert_eq!(filter[6].k, SECCOMP_DATA_NR_OFFSET);
 
-        // Tail insn 6 (actual 12): jeq SENDMSG -> tail 21.
+        // Tail insn 6 (actual 12): jeq SENDMSG -> tail 23.
         assert_eq!(filter[12].k, SYS_SENDMSG as u32);
-        assert_eq!(filter[12].jt, 14);
+        assert_eq!(filter[12].jt, 16);
 
-        // Tail insn 19 (actual 25): USER_NOTIF (connect)
-        assert_eq!(filter[25].code, BPF_RET | BPF_K);
-        assert_eq!(filter[25].k, SECCOMP_RET_USER_NOTIF);
-
-        // Tail insn 20 (actual 26): USER_NOTIF (bind)
-        assert_eq!(filter[26].code, BPF_RET | BPF_K);
-        assert_eq!(filter[26].k, SECCOMP_RET_USER_NOTIF);
-
-        // Tail insn 21 (actual 27): USER_NOTIF (sendto/sendmsg/sendmmsg)
+        // Tail insn 21 (actual 27): USER_NOTIF (connect)
         assert_eq!(filter[27].code, BPF_RET | BPF_K);
         assert_eq!(filter[27].k, SECCOMP_RET_USER_NOTIF);
+
+        // Tail insn 22 (actual 28): USER_NOTIF (bind)
+        assert_eq!(filter[28].code, BPF_RET | BPF_K);
+        assert_eq!(filter[28].k, SECCOMP_RET_USER_NOTIF);
+
+        // Tail insn 23 (actual 29): USER_NOTIF (sendto/sendmsg/sendmmsg)
+        assert_eq!(filter[29].code, BPF_RET | BPF_K);
+        assert_eq!(filter[29].k, SECCOMP_RET_USER_NOTIF);
+
+        for syscall in [
+            SYS_IO_URING_SETUP,
+            SYS_IO_URING_ENTER,
+            SYS_IO_URING_REGISTER,
+        ] {
+            assert_eq!(
+                evaluate_static_bpf(&filter, syscall, [0; 6]),
+                SECCOMP_RET_IO_URING_DENIED,
+                "io_uring syscall {syscall} must fail with EPERM"
+            );
+        }
 
         // Internet sockets are restricted to TCP before destination
         // operations reach the supervisor.
@@ -5051,9 +6067,9 @@ mod tests {
             SECCOMP_RET_ERRNO | (libc::EACCES as u32)
         );
 
-        // Tail insn 30 (actual 36): ALLOW (validated socket/socketpair)
-        assert_eq!(filter[36].code, BPF_RET | BPF_K);
-        assert_eq!(filter[36].k, SECCOMP_RET_ALLOW);
+        // Tail insn 32 (actual 38): ALLOW (validated socket/socketpair)
+        assert_eq!(filter[38].code, BPF_RET | BPF_K);
+        assert_eq!(filter[38].k, SECCOMP_RET_ALLOW);
     }
 
     /// Regression test for the Landlock V2 + `has_bind_ports=false`
@@ -5063,24 +6079,24 @@ mod tests {
     #[test]
     fn test_build_seccomp_proxy_filter_without_bind() {
         let filter = build_seccomp_proxy_filter(false);
-        assert_eq!(filter.len(), 37);
+        assert_eq!(filter.len(), 39);
 
-        assert_eq!(filter[26].code, BPF_RET | BPF_K);
+        assert_eq!(filter[28].code, BPF_RET | BPF_K);
         assert_eq!(
-            filter[26].k, SECCOMP_RET_USER_NOTIF,
+            filter[28].k, SECCOMP_RET_USER_NOTIF,
             "bind must route to USER_NOTIF regardless of has_bind_ports so \
              the supervisor can permit AF_UNIX pathname bind (#685)"
         );
     }
 
     #[test]
-    fn test_build_seccomp_af_unix_filter_notifies_all_syscalls() {
+    fn test_build_seccomp_af_unix_filter_mediates_sockets_and_blocks_io_uring() {
         let filter = build_seccomp_af_unix_filter();
-        // 14 instructions: 0-5 arch guard, then the 8-instruction tail
-        // (6 ld-nr, 7-11 jeq dispatch, 12 ALLOW, 13 USER_NOTIF).
+        // 18 instructions: 0-5 arch guard, then the 12-instruction tail
+        // (6 ld-nr, 7-14 jeq dispatch, 15 ALLOW, 16 EPERM, 17 USER_NOTIF).
         // No check_fd block — the IPC handshake completes before the filter
         // is installed, so no fd-based exemption is needed.
-        assert_eq!(filter.len(), 14);
+        assert_eq!(filter.len(), 18);
 
         // Architecture guard: compat ABIs are denied before any dispatch, since
         // i386 multiplexes these calls through socketcall(2) and BPF cannot
@@ -5097,18 +6113,31 @@ mod tests {
         assert_eq!(filter[6].k, SECCOMP_DATA_NR_OFFSET);
 
         assert_eq!(filter[7].k, SYS_CONNECT as u32);
-        assert_eq!(filter[7].jt, 5); // -> insn 13 (USER_NOTIF)
+        assert_eq!(filter[7].jt, 9); // -> insn 17 (USER_NOTIF)
         assert_eq!(filter[8].k, SYS_BIND as u32);
-        assert_eq!(filter[8].jt, 4); // -> insn 13
+        assert_eq!(filter[8].jt, 8); // -> insn 17
         assert_eq!(filter[9].k, SYS_SENDTO as u32);
-        assert_eq!(filter[9].jt, 3); // -> insn 13
+        assert_eq!(filter[9].jt, 7); // -> insn 17
         assert_eq!(filter[10].k, SYS_SENDMSG as u32);
-        assert_eq!(filter[10].jt, 2); // -> insn 13 (no special exemption)
+        assert_eq!(filter[10].jt, 6); // -> insn 17 (no special exemption)
         assert_eq!(filter[11].k, SYS_SENDMMSG as u32);
-        assert_eq!(filter[11].jt, 1); // -> insn 13
+        assert_eq!(filter[11].jt, 5); // -> insn 17
 
-        assert_eq!(filter[12].k, SECCOMP_RET_ALLOW);
-        assert_eq!(filter[13].k, SECCOMP_RET_USER_NOTIF);
+        assert_eq!(filter[15].k, SECCOMP_RET_ALLOW);
+        assert_eq!(filter[16].k, SECCOMP_RET_IO_URING_DENIED);
+        assert_eq!(filter[17].k, SECCOMP_RET_USER_NOTIF);
+
+        for syscall in [
+            SYS_IO_URING_SETUP,
+            SYS_IO_URING_ENTER,
+            SYS_IO_URING_REGISTER,
+        ] {
+            assert_eq!(
+                evaluate_static_bpf(&filter, syscall, [0; 6]),
+                SECCOMP_RET_IO_URING_DENIED,
+                "io_uring syscall {syscall} must fail with EPERM"
+            );
+        }
 
         // Regression: an i386-ABI caller must not slip past mediation. Before
         // the guard, these syscall numbers matched nothing in the dispatch and

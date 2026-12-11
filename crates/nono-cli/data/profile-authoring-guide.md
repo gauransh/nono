@@ -56,10 +56,11 @@ Inherit from another profile by name:
 
 - Inheritance chain max depth: 10.
 - The CLI `--extends <PROFILE>` flag composes a selected `--profile` for one
-  invocation. It is repeatable and prepends its bases to the profile JSON's
-  `extends` list, preserving left-to-right merge order while keeping the
-  selected profile as the final override layer. Inherited grants can widen
-  sandbox permissions.
+  invocation on profile-consuming commands such as `nono run`, `nono wrap`,
+  `nono why`, and `nono proxy`. It is repeatable and prepends its bases to the
+  profile JSON's `extends` list, preserving left-to-right merge order while
+  keeping the selected profile as the final override layer. Inherited grants
+  can widen sandbox permissions.
 - Scalar fields: child overrides base.
 - Array fields (`groups.include`, `groups.exclude`, `commands.allow`, `commands.deny`, `filesystem.*`, `allow_domain`, `deny_domain`, `open_port`, `open_port_range`, `listen_port`, `listen_port_range`, `no_proxy`, `rollback.*`, `upstream_bypass`): child values are appended to base values and deduplicated. To remove inherited entries, use `groups.exclude` for groups; there is no mechanism to remove inherited filesystem paths. For `allow_domain` entries with endpoint rules, rules for the same domain are merged (appended) rather than replaced. `deny_domain` entries are additive — child profiles can only add more denies, never remove inherited ones.
 - Map fields (`env_credentials`, `hooks`, `custom_credentials`): child entries are merged into base; child keys override matching base keys.
@@ -118,9 +119,84 @@ Controls startup-time command gating. These checks run only at launch time and a
 
 ### command_policies
 
-tool-sandbox policies live under `command_policies`. Use `commands.<name>.executable` to bind a command name to one exact executable file instead of the first PATH match. By default, tool-sandbox rejects pinned executables and direct parent directories that are writable through the outer sandbox capability set. If a low-assurance profile intentionally grants write access overlapping a pinned executable, `commands.<name>.allow_writable_executable` is available as a per-command trust downgrade. It is valid only with an absolute `executable` path; relative paths and bare command names fail validation. For local demos, `command_policies.allow_writable_executables` disables the writable executable and parent-directory trust check across policy, deny-only, and outer executable allow-list paths. The agent still invokes the command name through the tool-sandbox shim. On macOS, tool-sandbox verifies the file before sandboxing but must still exec by path, so sandbox-writable pinned executables are not suitable for high-assurance policies.
+Command policies live under `command_policies`. Use `commands.<name>.executable` to bind a command name to one exact executable file instead of the first PATH match. By default, command mediation rejects pinned executables and direct parent directories that are writable through the session sandbox's capability set. If a low-assurance profile intentionally grants write access overlapping a pinned executable, `commands.<name>.allow_writable_executable` is available as a per-command trust downgrade. It is valid only with an absolute `executable` path; relative paths and bare command names fail validation. For local demos, `command_policies.allow_writable_executables` disables the writable executable and parent-directory trust check across policy, deny-only, and session executable allow-list paths. The agent still invokes the command name through the command-mediation shim. On macOS, command mediation verifies the file before sandboxing but must still exec by path, so sandbox-writable pinned executables are not suitable for high-assurance policies.
+
+Set `commands.<name>.sha256` to a 64-character SHA-256 digest to pin the resolved executable's content. A mismatch aborts the session. Hash the same path configured in `executable` and copy the first field of the output:
+
+```sh
+# Linux
+sha256sum /bin/sh
+
+# macOS
+shasum -a 256 /bin/sh
+```
+
+Then add that digest to the command policy. The field is optional; omit it when executable content pinning is not needed.
+
+```json
+{
+  "command_policies": {
+    "commands": {
+      "sh": {
+        "executable": "/bin/sh",
+        "sha256": "<64-character digest from the command above>"
+      }
+    }
+  }
+}
+```
+
+Update the digest after intentionally upgrading or replacing the executable.
 
 Command sandbox path lists (`fs_read`, `fs_write`, `fs_read_file`, `fs_write_file`) may use dynamic provider tokens. `@git:config-files` expands to trusted global/system Git config files, Git file settings (attributes, excludes, commit templates), and the declared target of every `include.path` and `includeIf.*.path` directive — including conditional includes that do not currently fire. `@git:hooks-path` expands to trusted global/system `core.hooksPath` directories. `@git:common-dir` expands to the git common directory (`.git` in a regular repo, or the absolute path to the main repo's `.git` in a worktree). `@git:worktree` expands to the main worktree root (empty in a regular repo). `@git:toplevel` expands to the current checkout root. `@git:toplevel-parent` expands to the parent of the current checkout root. These tokens are opt-in per profile and ignore repo-local/worktree Git config so a checkout cannot grant itself extra host filesystem access.
+
+#### Command-scoped proxy policy
+
+An effective command sandbox whose network policy includes `network.allow_domain` receives a dedicated loopback proxy and a fresh proxy credential. Its proxy policy does not inherit the session sandbox's broader domain allowlist: the session sandbox may allow `"*"`, while the effective command sandbox for controlled `curl` invocations is limited to `github.com`. The session network policy's domain denials still apply. The supervisor replaces proxy-control environment variables immediately before execution, and the command sandbox may connect only to its dedicated proxy. Changing those variables, opting out with `NO_PROXY`, or using direct sockets does not grant access to the session proxy or direct network unless the command sandbox policy separately grants raw TCP access.
+
+Endpoint policy rules on `aws_auth` credentials may add `operations`, a list of AWS operation-name globs (`[A-Za-z0-9_*?]`, case-sensitive). Requests whose operation cannot be determined match the name `Unknown`; prefer `default: deny` plus allow rules. See the AWS SigV4 section of the credential injection docs.
+
+Proxy credentials granted by the same effective command sandbox are served by that dedicated proxy. Their reverse routes may reach their configured upstreams and still enforce `endpoint_policy`, but those upstreams are not added to the command's domain allowlist: direct or ordinary forward-proxy access remains denied unless `network.allow_domain` also permits it.
+
+A command sandbox policy that grants a proxy credential without `network.allow_domain` also receives a dedicated proxy. Its domain allowlist is empty, so only its explicitly granted credential routes are usable.
+
+Proxy credentials cannot be combined with `network.allow_all`: unrestricted loopback access would let the command reach a broader proxy and defeat route isolation. On Linux, a raw `tcp_connect_ports` grant that collides with any active nono proxy port also fails closed at launch.
+
+A command-scoped proxy policy needs an active nono proxy. A top-level network policy with `network.allow_domain` activates it in the example below; a command-scoped proxy credential also activates the proxy by itself. If the selected command sandbox requires a scoped proxy but none is available, the command fails closed at launch.
+
+```json
+{
+  "network": { "allow_domain": ["*"] },
+  "command_policies": {
+    "commands": {
+      "curl": {
+        "sandbox": {
+          "network": { "allow_domain": ["github.com"] }
+        }
+      }
+    }
+  }
+}
+```
+
+With this profile, `curl https://github.com` is allowed and `curl https://example.com` is denied. Commands that are not mediated by this command policy continue to use the session sandbox's network policy.
+
+The effective command sandbox is selected as follows:
+
+| Invocation | Selected command sandbox |
+|---|---|
+| Direct command with `from.session` | `commands.<name>.from.session.sandbox` |
+| Direct command without `from.session` | `commands.<name>.sandbox` |
+| Command launched by another mediated command | `commands.<name>.from.<caller>.sandbox` |
+| Matching intercept with its own `sandbox` | The intercept sandbox replaces the selection above |
+
+`commands.<name>.sandbox` and `commands.<name>.from.session` are alternative ways to define direct access and cannot both be present. Chained access also requires the caller's `can_use` entry; there is no fallback from a missing `from.<caller>` edge to the direct sandbox.
+
+Each direct, caller-specific, and intercept command sandbox policy with `network.allow_domain` receives a distinct scoped proxy. For example, direct `curl` may allow `github.com`, while `curl` launched by `git` is independently limited by `curl.from.git.sandbox` to `api.github.com`. `git.sandbox` controls Git itself. Domain allowlists are replaced, not merged: neither the caller's command sandbox nor the non-intercepted command sandbox contributes domains to the selected command sandbox's proxy policy.
+
+`keychain_access` (command sandbox, macOS only, `"read"` or `"readwrite"`) grants that command's child the user's login keychain (`login.keychain-db` and `metadata.keychain-db` under `~/Library/Keychains`) plus the keychain Mach services, through the agent's keychain deny; the agent keeps the deny. No separate filesystem grant is needed. The keychain is the only agent deny a command sandbox inherits, so no other path needs this. Prefer it over an agent-level `filesystem.bypass_protection` when only a mediated command (e.g. a credential helper) needs the keychain.
+
+`unix_socket_bind` (command sandbox only) grants `connect(2)`/`bind(2)` on named pathname AF_UNIX sockets, with the same implied filesystem coupling as the agent-level field of the same name. It also accepts the `@git:fsmonitor-socket` dynamic token, which expands to `fsmonitor--daemon.ipc` under the current worktree's private git-dir — resolved by a pure filesystem walk (no `git` process spawn), so an attacker-controlled working directory cannot influence resolution through `.git/config`.
 
 ```json
 {
@@ -139,15 +215,15 @@ Command sandbox path lists (`fs_read`, `fs_write`, `fs_read_file`, `fs_write_fil
 }
 ```
 
-#### Tool Sandbox  command-policy denials
+#### Command-policy denials
 
-Tool Sandbox denials are not filesystem denials. A message like:
+Command-policy denials are not filesystem-policy denials. A message like:
 
 ```text
-nono: tool-sandbox denied gh: Command 'gh' is blocked: agents may read issues but not comment on them
+nono: command policy denied gh: Command 'gh' is blocked: agents may read issues but not comment on them
 ```
 
-means the tool-sandbox command policy blocked the resolved command invocation. `nono why --path ...` only explains filesystem grants and denials, and `nono why --host ...` only explains network/proxy reachability. For command-policy denials, query the command edge directly:
+means the command policy blocked the resolved command invocation. `nono why --path ...` only explains filesystem-policy grants and denials, `nono why --unix-socket ...` explains pathname socket operations, and `nono why --host ...` only explains network-policy reachability. For command-policy denials, query the command edge directly:
 
 ```sh
 nono why --profile <profile> --command gh -- issue comment 1052
@@ -155,7 +231,7 @@ nono profile show <profile>
 nono profile validate <profile>
 ```
 
-Look under `command_policies.commands.<command>.from.<caller>.invocation_policy` for argv or environment rules. For commands started directly by the sandboxed session, the caller is usually `session`; for a child tool launched by another controlled tool, the caller is the parent command name.
+Look under `command_policies.commands.<command>.from.<caller>.invocation_policy` for argv or environment rules. For commands started directly by the sandboxed session, the caller is usually `session`; for a mediated command launched by another controlled command, the caller is the parent command name.
 
 `invocation_policy` evaluates in this order: `deny`, then `approve`, then `allow`, then `default`. The `argv` matcher compares against the command arguments after the command name, so `gh issue comment 1052` matches `{"argv": {"prefix": ["issue", "comment"]}}`.
 
@@ -203,7 +279,7 @@ To allow a previously denied subcommand, remove or narrow the matching `deny` ru
 
 #### Proxy credential endpoint policy
 
-Some Tool Sandbox  policies intentionally use two layers:
+Some command policies intentionally use two layers:
 
 1. `invocation_policy` blocks obvious high-level CLI mutations before the child process runs.
 2. `sandbox.credentials[].endpoint_policy` blocks the underlying HTTP method and path even if the CLI uses a broad subcommand such as `gh api`.
@@ -278,8 +354,13 @@ Endpoint policy uses the same decision order as invocation policy: `deny`, then 
 | `signal_mode`         | string          | `"isolated"` | One of: `"isolated"`, `"allow_same_sandbox"`, `"allow_all"`. |
 | `process_info_mode`   | string          | `"isolated"` | One of: `"isolated"`, `"allow_same_sandbox"`, `"allow_all"`. |
 | `ipc_mode`            | string          | `"shared_memory_only"` | One of: `"shared_memory_only"`, `"full"`. Use `"full"` for multiprocessing (enables POSIX semaphores). macOS only. |
+| `session_socket_auth` | boolean         | `false`      | Authenticate callers of named session IPC sockets using kernel peer identity and verified ancestry or protected tool lineage. Requires Linux 6.5+ on Linux; also supported on macOS. Startup fails if the required kernel feature is unavailable. |
 | `capability_elevation`| boolean         | `false`      | Enable runtime capability elevation via seccomp-notify. Linux only. |
+| `approval_backends`   | map of string to backend | `{}` | Named backends that answer supervised-mode file and capability prompts instead of the terminal. Same shape as `network.approval_backends` (see [Network approvals](#network-approvals)). |
+| `approval_defaults`   | object          | `null`       | `{ "backend": "<name>" }`: which `approval_backends` entry answers by default. |
 | `wsl2_proxy_policy`  | string          | `"error"`    | WSL2 only. Controls behavior when proxy-only network mode cannot be kernel-enforced. `"error"`: refuse to run (fail-secure). `"insecure_proxy"`: allow degraded execution where credential proxy runs but child is not prevented from bypassing it. See [WSL2 docs](https://nono.sh/docs/cli/internals/wsl2). |
+
+With `session_socket_auth` enabled, browser helpers must stay alive until authentication completes. Credential-capture browser helpers must retain their ancestry; untracked daemonized helpers are rejected. The option does not change URL or command policies. Regardless of its value, named URL listeners use kernel-derived caller PIDs and the receiving session's ID for attribution. Use `--profile`; capability manifest export rejects profiles with session socket authentication enabled.
 
 ### filesystem
 
@@ -293,9 +374,15 @@ All filesystem grants, denials, and deny-rule exemptions live under this single 
 | `allow_file`        | array of string | Single files with read+write access. |
 | `read_file`         | array of string | Single files with read-only access. |
 | `write_file`        | array of string | Single files with write-only access. |
+| `unix_socket`       | array of string | Exact existing AF_UNIX socket paths, connect only. Implies read access. |
+| `unix_socket_bind`  | array of string | Exact AF_UNIX socket paths, connect and bind. A future path implies read+write access on its parent directory. |
+| `unix_socket_dir`   | array of string | Connect to direct-child sockets in a directory. Non-recursive. |
+| `unix_socket_dir_bind` | array of string | Connect or bind direct-child sockets in a directory. Non-recursive. |
+| `unix_socket_subtree` | array of string | Connect to descendant sockets recursively. |
+| `unix_socket_subtree_bind` | array of string | Connect or bind descendant sockets recursively. |
 | `deny`              | array of string | Paths denied filesystem access. Supports glob patterns (see below). |
-| `bypass_protection` | array of string | Paths exempted from deny groups. **This flag does not implicitly grant access** — `bypass_protection` only removes the deny rule; each path must also appear in `filesystem.allow`, `filesystem.read`, or `filesystem.write` (or the matching `*_file` variant) to become accessible. Supports glob patterns (see below). |
-| `ignore`            | array of string | Paths whose runtime denials should not be offered in save-profile prompts. Does not grant access or hide diagnostics. |
+| `bypass_protection` | array of string | Paths exempted from deny groups. **This flag does not implicitly grant access** — a matching filesystem or Unix socket field must also grant access. Supports glob patterns (see below). |
+| `suppress_save_prompt` | array of string | Paths whose runtime denials should not be offered in save-profile prompts. Does not grant access or hide diagnostics. |
 
 All path fields support variable expansion (see Section 6).
 
@@ -355,20 +442,62 @@ Here `read` only ever matches `.ts`/`.tsx` files, so it can never overlap `.env`
 
 | Field                   | Type                              | Default  | Description |
 |-------------------------|-----------------------------------|----------|-------------|
-| `block`                 | boolean                           | `false`  | Block all network access. |
+| `block`                 | boolean                           | `false`  | Block outbound IP network access. |
 | `allow_http2`           | boolean                           | `false`  | Allow HTTP/2 to upstream servers via ALPN negotiation. Default is HTTP/1.1 with keep-alive. Equivalent to `--allow-http2`. |
 | `network_profile`       | string or null                    | inherit  | Name from `network-policy.json` for proxy filtering. Set to `null` to clear inherited value. |
-| `allow_domain`          | array of string or object         | `[]`     | Additional domains to allow through the proxy. Entries can be plain strings (CONNECT tunnel) or objects with endpoint rules (TLS-intercepted L7 filtering). Aliases: `proxy_allow`, `allow_proxy`. |
-| `deny_domain`           | array of string                   | `[]`     | Domains to block through the proxy regardless of the allowlist. Evaluated before `allow_domain`. Supports wildcard subdomains (`*.ads.example.com`). Equivalent to `--deny-domain`. |
-| `credentials`           | array of string                   | `[]`     | Credential services to enable via reverse proxy. Alias: `proxy_credentials`. |
-| `open_port`             | array of integer                  | `[]`     | Localhost TCP IPC (connect + bind). Aliases: `port_allow`, `allow_port`. Port **0**: macOS only (`localhost:*` outbound); Linux: explicit ports. |
+| `allow_domain`          | array of string or object         | `[]`     | Additional domains to allow through the proxy. Entries can be plain strings (CONNECT tunnel) or objects with endpoint rules (TLS-intercepted L7 filtering). Supports wildcard subdomains (`*.googleapis.com`) and a whole-label wildcard in a non-leading position (`jenkins.*.ci.example.com`, matching exactly one label there). |
+| `deny_domain`           | array of string                   | `[]`     | Domains to block through the proxy regardless of the allowlist. Evaluated before `allow_domain`. Supports the same wildcard grammar as `allow_domain` (`*.ads.example.com`, `jenkins.*.ci.example.com`). Equivalent to `--deny-domain`. |
+| `credentials`           | array of string                   | `[]`     | Credential services to enable via reverse proxy. |
+| `open_port`             | array of integer                  | `[]`     | Localhost TCP IPC (connect + bind). Port **0**: macOS only (`localhost:*` outbound); Linux: explicit ports. |
 | `open_port_range`       | array of `[start, end]`           | `[]`     | Inclusive port ranges for bidirectional localhost TCP (connect + bind). Multiple ranges are supported. Example: `[[3000, 3010], [8000, 8100]]`. Each port becomes an individual rule; overlapping ranges are merged automatically. **macOS**: hard limit of 16,384 unique ports across all ranges (2¹⁴) due to `sandbox_init` rule limits. **Linux**: no limit beyond the 16-bit port space (1–65535). |
 | `listen_port`           | array of integer                  | `[]`     | TCP ports the sandboxed child may listen on (bind only). |
 | `listen_port_range`     | array of `[start, end]`           | `[]`     | Inclusive port ranges for TCP listen (bind only). Multiple ranges are supported. Example: `[[8000, 8100], [9000, 9010]]`. Overlapping ranges are merged automatically. Same platform limits as `open_port_range`. |
 | `no_proxy`              | array of string                   | `[]`     | Additional client-side `NO_PROXY` / `no_proxy` entries in proxy mode. This does not grant network access; direct connections still require matching sandbox permissions. Entries must be host patterns only (safe single-label local alias, canonical IP literal, `*.` wildcard suffix, or leading-dot suffix); bare multi-label domains, protected metadata suffix tokens, URLs, credentials, ports, paths, comma-separated lists, and `*` are rejected. |
 | `custom_credentials`    | map of string to credential def   | `{}`     | Custom credential route definitions (see below). Defines the route only — the proxy does not activate unless the service name also appears in `credentials`. |
-| `upstream_proxy`        | string                            | `null`   | Enterprise proxy address (`host:port`). Alias: `external_proxy`. |
-| `upstream_bypass`       | array of string                   | `[]`     | Hosts to bypass the upstream proxy. Supports `*.` wildcard suffixes. Alias: `external_proxy_bypass`. |
+| `upstream_proxy`        | string                            | `null`   | Enterprise proxy address (`host:port`). |
+| `upstream_bypass`       | array of string                   | `[]`     | Hosts to bypass the upstream proxy. Supports `*.` wildcard suffixes. |
+| `approval_backends`     | map of string to backend          | `{}`     | Named backends that are asked before connecting to a host outside the allowlist (see [Network approvals](#network-approvals)). A non-empty map turns on the proxy and makes an empty allowlist ask for every host. |
+| `approval_defaults`     | object                            | `null`   | `{ "backend": "<name>" }`: which `approval_backends` entry answers host approvals. |
+
+#### Network approvals
+
+With `approval_backends`, a host outside `allow_domain` is sent for approval instead of denied. Used by `nono run`, `nono shell`, and `nono proxy`. A backend is one of:
+
+- `{ "type": "terminal" }`: ask on the terminal.
+- `{ "type": "webhook", "url": "..." }`: ask an HTTP endpoint (`https://...`), or a local helper on a Unix socket (`unix:///abs/path.sock`).
+- `{ "type": "chain", "mode": "all" | "any", "backends": [...] }`: combine other backends.
+
+Each backend takes an optional `timeout_secs`.
+
+```json
+{
+  "network": {
+    "allow_domain": ["github.com"],
+    "approval_backends": {
+      "prompt": { "type": "terminal", "timeout_secs": 120 },
+      "dialog": { "type": "webhook", "url": "unix:///Users/me/.myhelper/s/approval.sock" },
+      "either": { "type": "chain", "mode": "any", "backends": ["dialog", "prompt"] }
+    },
+    "approval_defaults": { "backend": "either" }
+  }
+}
+```
+
+- `network.block: true` and `--block-net` cannot be combined with approval backends.
+- Explicit `deny_domain` entries and metadata/link-local addresses are never sent for approval.
+- With a `unix://` webhook, the launch is refused if the sandbox could write to the socket or a directory above it. Keep the socket in a directory the sandbox can't write.
+- `security.approval_backends` and `command_policies.approval_backends` take the same backend shapes.
+
+#### Hostname wildcard patterns
+
+`allow_domain`, `deny_domain`, and `custom_credentials.<name>.upstream` all share one hostname matcher, so a host that reaches the proxy is authorized and routed by the same rule:
+
+| Pattern | Matches |
+|---------|---------|
+| `*.example.com` | One or more labels under `example.com` — `api.example.com` and `a.b.example.com` both match, but not `example.com` itself. |
+| `jenkins.*.ci.example.com` | Exactly one label in the `*` position — `jenkins.prod.ci.example.com` matches; `jenkins.ci.example.com` (zero labels) and `jenkins.a.b.ci.example.com` (two labels) do not. |
+
+A `*` occupying only part of a label (`jenkins-*.example.com`) is not a wildcard and can never match, since a real hostname label never contains `*`.
 
 #### allow_domain with endpoint restrictions
 
@@ -441,7 +570,7 @@ An individual entry in the `custom_credentials` map is configured as follows:
 | Field               | Type            | Required    | Description |
 |---------------------|-----------------|-------------|-------------|
 | `upstream`          | string          | yes         | Upstream URL. Must be HTTPS (HTTP only for loopback). |
-| `credential_key`    | string          | yes         | Keystore account name, `op://` URI, `bw://` URI, `apple-password://` URI, `file://` URI, `env://` URI, or `cmd://` URI referencing `credential_capture`. |
+| `credential_key`    | string          | yes         | Keystore account name, `op://` URI, `bw://` URI, `apple-password://` URI, `keyring://` URI, `file://` URI, `env://` URI, or `cmd://` URI referencing `credential_capture`. |
 | `inject_mode`       | string          | no          | One of: `"header"` (default), `"url_path"`, `"query_param"`, `"basic_auth"`. |
 | `inject_header`     | string          | header mode | HTTP header name. Default: `"Authorization"`. |
 | `credential_format` | string          | header mode | Format string with `{}` placeholder. Default: `"Bearer {}"`. |
@@ -449,7 +578,7 @@ An individual entry in the `custom_credentials` map is configured as follows:
 | `path_replacement`  | string          | url_path    | Replacement pattern. Defaults to `path_pattern`. |
 | `query_param_name`  | string          | query_param | Query parameter name for credential injection. |
 | `proxy`             | object          | no          | Optional proxy-side overrides for phantom token parsing. Omitted fields inherit from top-level values. |
-| `env_var`           | string          | URI keys    | Environment variable name for SDK API key. Required when `credential_key` is `op://`, `bw://`, `apple-password://`, `file://`, or `cmd://`. Optional for `env://`. |
+| `env_var`           | string          | URI keys    | Environment variable name for SDK API key. Required when `credential_key` is `op://`, `bw://`, `apple-password://`, `keyring://`, `file://`, or `cmd://`. Optional for `env://`. |
 | `endpoint_rules`    | array           | no          | L7 allow-list of `{"method": "GET", "path": "/**"}` rules. When non-empty, only matching requests are forwarded (default-deny). |
 | `tls_ca`            | string (path)   | no          | Path to a PEM-encoded CA certificate. Use for upstreams with self-signed or private CA certs (e.g. a Kubernetes API server). |
 | `tls_client_cert`   | string (path)   | no          | Path to a PEM-encoded client certificate for mutual TLS (mTLS). Must be set together with `tls_client_key`. |
@@ -606,7 +735,7 @@ Browser auth is command-scoped. Add `interaction.open_urls` to a specific captur
 }
 ```
 
-When `open_urls` is configured, nono gives the capture command a temporary `BROWSER` helper and URL-opening socket. On macOS it also prepends an `open` shim to `PATH`. URL requests through those helpers are validated against that capture entry's `interaction.open_urls`, not the child sandbox's top-level `open_urls`. Non-URL `open` fallback through the shim is available only when `allow_launch_services` is true.
+When `open_urls` is configured, nono gives the capture command a temporary `BROWSER` helper and URL-opening socket. On macOS it also prepends an `open` shim to `PATH`. URL requests through those helpers are validated against that capture entry's `interaction.open_urls`, not the command sandbox's top-level `open_urls`. Non-URL `open` fallback through the shim is available only when `allow_launch_services` is true.
 
 ### credential_providers and credential_routes
 
@@ -636,7 +765,7 @@ generated trust bundle.
           "host": "https://platform.claude.com",
           "path": "/v1/oauth/token",
           "response_fields": [
-            { "path": "access_token", "kind": "opaque" },
+            { "path": "access_token", "kind": "opaque", "format": "sk-ant-oat01-{}" },
             { "path": "refresh_token", "kind": "opaque" },
             { "path": "id_token", "kind": "jwt" }
           ],
@@ -681,14 +810,18 @@ generated trust bundle.
 | `type`               | string          | yes      | Currently `oauth_capture`. |
 | `token_endpoints`    | array           | yes      | HTTPS OAuth token origins and exact paths whose JSON responses are captured and rewritten to phantom tokens. Configure every token-bearing path the client may use. |
 | `api_hosts`          | array           | yes      | HTTPS API URL origins where this provider's phantom tokens may be resolved on egress. |
-| `response_fields`    | array           | yes      | Token response fields to rewrite. Each entry declares a `path` and a visible phantom `kind` of `opaque` or `jwt`; use `jwt` only for locally parsed fields, not bearer tokens resent upstream. |
+| `response_fields`    | array           | yes      | Token response fields to rewrite. Each entry declares a `path` and a visible phantom `kind` of `opaque` or `jwt`; use `jwt` only for locally parsed fields, not bearer tokens resent upstream. An optional `format` (e.g. `"sk-ant-oat01-{}"`, `kind: opaque` only) shapes the visible phantom — `{}` is a random body — so a client that classifies a credential by its literal prefix recognises it; the template is stripped on egress. |
 | `request_body`       | string          | no       | Token request body format for refresh/exchange rewriting: `auto`, `json`, or `form`. |
+| `store`              | string          | no       | `cmd://<name>` reference to a `credential_capture` entry with `provider.command` implementing OAuth `put`, `resolve`, and `refresh`. |
 | `credential_store`   | object          | no       | Optional session/logout detection, such as a keychain JSON record or file JSON record with fields expected to contain phantoms. |
 | `helpers`            | object          | no       | Optional status, login, and logout commands for humans or CLI workflows. Commands are arrays and are not run through a shell. |
 
-The OAuth capture store lives under nono's state directory with owner-only
-permissions. It retains real token material for phantom resolution for up to 90
-days, capped at 4096 phantoms.
+The default OAuth capture store lives under nono's state directory with
+owner-only permissions. It retains token material for up to 90 days, capped at
+4096 phantoms. A provider with `store` delegates custody to the host helper.
+Use `cache_ttl_secs` on the capture entry to bound memory caching for resolved
+tokens. See the sandboxed OAuth logins guide for the provider request and reply
+format.
 
 Unmatched capture-host responses are inspected for common OAuth token field
 names as a fail-closed backstop. Providers that use unusual token field names
@@ -703,7 +836,7 @@ is not the primary capture policy.
 | `base_url_env_var`   | string          | no       | Environment variable that points SDKs or CLIs at the mediated proxy base URL. |
 | `endpoint_policy`    | object          | no       | Method/path policy for provider API egress. |
 
-### env_credentials (alias: secrets)
+### env_credentials
 
 Maps keystore account names to environment variable names. Secrets are loaded from the system keystore (macOS Keychain / Linux Secret Service) under the service name "nono".
 
@@ -729,20 +862,24 @@ Controls which environment variables are passed to the sandboxed process. When `
 ```json
 {
   "environment": {
-    "allow_vars": ["PATH", "HOME", "TERM", "AWS_*"],
-    "deny_vars": ["GH_TOKEN"],
+    "allow_vars": ["*"],
+    "deny_vars": ["*TOKEN*", "*KEY*", "*SECRET*"],
+    "case_insensitive_vars": true,
     "set_vars": { "RUST_LOG": "debug", "XDG_CONFIG_HOME": "$HOME/.config" }
   }
 }
 ```
 
-| Field         | Type            | Default | Description |
-|---------------|-----------------|---------|-------------|
-| `allow_vars`  | array of string | absent  | Allow-list of environment variable names. Supports exact names (`"PATH"`) and prefix patterns ending with `*` (`"AWS_*"` matches `AWS_REGION`, `AWS_SECRET_ACCESS_KEY`, etc.). The `*` wildcard is only valid as a trailing suffix. When omitted (or when the `environment` section is absent entirely), all variables pass through. When explicitly set to `[]`, no inherited variables are passed (only nono-injected credentials). When non-empty, only matching variables pass. Nono-injected credentials always bypass this list. |
-| `deny_vars`   | array of string | `[]`    | Deny-list of environment variable names stripped from the child. Same pattern syntax as `allow_vars` (exact names and trailing `*`). Denied vars are stripped even if they also match `allow_vars`. |
-| `set_vars`    | object (string→string) | `{}` | Static environment variables injected after allow/deny filtering and before credential injection (injected credentials win on conflict). Values support the same expansion as profile paths (`$HOME`, `~`, `$WORKDIR`, `$TMPDIR`, `$XDG_*`, `$NONO_CONFIG`, `$NONO_PACKAGES`); keys are not expanded. `PATH` and any `NONO_*` key are reserved and rejected at load time. Unlike inherited host vars, keys here are NOT subject to the dangerous-variable blocklist (`LD_PRELOAD`, `NODE_OPTIONS`, …) — setting one is an explicit operator decision. |
+| Field                   | Type            | Default | Description |
+|-------------------------|-----------------|---------|-------------|
+| `allow_vars`            | array of string | absent  | Allow-list of environment variable names. Supports exact names (`"PATH"`) and glob patterns where `*` may appear anywhere in the name — leading, trailing, or infix (`"AWS_*"`, `"*_TOKEN"`, `"*SECRET*"`, `"AWS_*_TOKEN"`). A bare `"*"` matches everything. When omitted (or when the `environment` section is absent entirely), all variables pass through. When explicitly set to `[]`, no inherited variables are passed (only nono-injected credentials). When non-empty, only matching variables pass. Nono-injected credentials always bypass this list. |
+| `deny_vars`             | array of string | `[]`    | Deny-list of environment variable names stripped from the child. Same glob syntax as `allow_vars`. Denied vars are stripped even if they also match `allow_vars`. |
+| `case_insensitive_vars` | boolean         | `false` | When `true`, `allow_vars`/`deny_vars` patterns are matched case-insensitively, so `"*token*"` also matches `JENKINS_TOKEN`, `jenkins_token`, and `Jenkins_Token`. |
+| `set_vars`              | object (string→string) | `{}` | Static environment variables injected after allow/deny filtering and before credential injection (injected credentials win on conflict). Values support the same expansion as profile paths (`$HOME`, `~`, `$WORKDIR`, `$TMPDIR`, `$XDG_*`, `$NONO_CONFIG`, `$NONO_PACKAGES`); keys are not expanded. `PATH` and any `NONO_*` key are reserved and rejected at load time. Unlike inherited host vars, keys here are NOT subject to the dangerous-variable blocklist (`LD_PRELOAD`, `NODE_OPTIONS`, …) — setting one is an explicit operator decision. |
 
-Inheritance: child `allow_vars` and `deny_vars` are appended to base values and deduplicated; `set_vars` merges as a map, with the child's value winning on key conflict.
+Matching is always anchored to the full variable name — a pattern never matches a substring implicitly unless it uses `*` to say so.
+
+Inheritance: child `allow_vars` and `deny_vars` are appended to base values and deduplicated; `case_insensitive_vars` is sticky (once any profile in the chain sets it `true`, a child cannot revert it to `false`); `set_vars` merges as a map, with the child's value winning on key conflict.
 
 ### export_env (caller-declared environment pass-through)
 
@@ -750,10 +887,10 @@ Inheritance: child `allow_vars` and `deny_vars` are appended to base values and 
 
 This is a **caller-declared** control: the field lives on the command doing the invoking (or on the session, for the top-level case), not on the command being invoked. When a command is intercepted, nono attributes it to its resolved caller, then copies the matching variables from that intercepted command's **immediate-parent environment** into the child. The caller's list is only the filter; the values always come from the live parent environment.
 
-- **Patterns:** exact names (`"TOOL_CONFIG"`), trailing-`*` prefixes (`"AWS_*"`), or a bare `"*"` (all). Mid-string wildcards are rejected at load time.
+- **Patterns:** exact names (`"TOOL_CONFIG"`) or a glob with a single `*` anywhere in the name (`"AWS_*"`, `"*_TOKEN"`, `"AWS_*_TOKEN"`), or a bare `"*"` (all). A pattern with more than one `*` (e.g. `"A**B"`) is rejected at load time.
 - **`PATH` and any `NONO_*` key are always excluded** — nono manages those — even under `"*"`. A pattern that explicitly targets them (exact `PATH`, or the `NONO_` prefix) is rejected at load time.
 - Values are taken verbatim and are **not** run through the credential broker. Use `export_env` for tooling variables, not credentials — those flow through `use_credentials`/`allow_vars`.
-- Applied on both the macOS and Linux tool-sandbox paths, before PATH/chaining/`set_vars`/credential injection, so nono-injected variables still win. Merges by dedup-append across the inheritance chain.
+- Applied on both the macOS and Linux command-mediation paths, before PATH/chaining/`set_vars`/credential injection, so nono-injected variables still win. Merges by dedup-append across the inheritance chain.
 
 #### Per-command caller: `commands.<caller>.export_env`
 
@@ -813,7 +950,7 @@ Map of application name to hook configuration:
 | `matcher` | string | Regex for tool name matching. |
 | `script`  | string | Script filename from embedded hooks. |
 
-### rollback (alias: undo)
+### rollback
 
 | Field              | Type            | Description |
 |--------------------|-----------------|-------------|
@@ -894,7 +1031,7 @@ To replace inherited URL-opening permissions, provide `open_urls` with an explic
 
 ### Linux host compatibility
 
-On Linux, the built-in `default` profile keeps host runtime, sysfs, and shared temp reads out of the base policy. If your tool needs access to paths like `/run`, `/var/run`, `/sys`, or `/tmp`, extend the built-in compatibility preset:
+On Linux, the built-in `default` profile keeps host runtime, sysfs, and shared temp reads out of the base policy. If your tool needs access to paths like `/run`, `/var/run`, `/sys`, or `/tmp`, extend the built-in compatibility profile:
 
 ```json
 {
@@ -911,7 +1048,7 @@ On Linux, the built-in `default` profile keeps host runtime, sysfs, and shared t
 
 ### Profile with deny overrides
 
-When a deny group blocks a path you need access to, use `filesystem.bypass_protection` together with an explicit grant. Remember: `bypass_protection` only removes the deny rule — it does not grant access on its own.
+When a deny group blocks a path you need access to, use `filesystem.bypass_protection` together with an explicit filesystem or Unix socket grant. Remember: `bypass_protection` only removes the deny rule — it does not grant access on its own.
 
 ```json
 {
@@ -949,9 +1086,27 @@ to grant, but also do not want offered in the save-profile prompt every run:
 ```
 
 The sandbox still denies these paths. `filesystem.suppress_save_prompt` only
-filters the save-profile suggestion. `filesystem.ignore` is accepted as an
-alias, but new profiles should use the explicit suppress name so it is not
-mistaken for an access grant.
+filters the save-profile suggestion; the explicit suppress name makes clear
+it is not an access grant.
+
+### Protected nono state roots
+
+nono always protects its own state from sandboxed children. The protected roots
+are:
+
+- `$HOME/.nono`, the legacy state location retained for compatibility.
+- `$XDG_STATE_HOME/nono`, the current state location. When
+  `XDG_STATE_HOME` is unset, this is `$HOME/.local/state/nono`.
+
+Neither root, nor any path below either root, can be granted in a profile or
+through CLI filesystem flags. A directory grant that contains a protected root
+(for example `$HOME` or `$HOME/.local`) is also rejected by default, because
+it would expose nono state.
+
+Protected-root denials remain visible in post-run diagnostics and audit output,
+but nono does not offer them in the post-run save-profile prompt. They cannot
+be saved as filesystem grants, `filesystem.bypass_protection`, or
+`filesystem.suppress_save_prompt` entries.
 
 ### Denying specific project files
 
@@ -959,7 +1114,7 @@ Block access to a file in the working directory while keeping the rest accessibl
 
 ```json
 {
-  "extends": "claude-code",
+  "extends": "nolabs-ai/claude",
   "meta": {
     "name": "no-dotenv",
     "description": "Claude Code without .env access"
@@ -976,7 +1131,7 @@ Block access to a file in the working directory while keeping the rest accessibl
 
 ```json
 {
-  "extends": "claude-code",
+  "extends": "nolabs-ai/claude",
   "meta": {
     "name": "no-dotenv",
     "description": "Claude Code without .env access"
@@ -1002,7 +1157,7 @@ Use `filesystem.deny` on the socket path. Seatbelt treats `connect(2)` as a netw
 
 ```json
 {
-  "extends": "claude-code",
+  "extends": "nolabs-ai/claude",
   "meta": {
     "name": "no-docker",
     "description": "Claude Code without Docker access"
@@ -1013,13 +1168,40 @@ Use `filesystem.deny` on the socket path. Seatbelt treats `connect(2)` as a netw
 }
 ```
 
+Denying a directory blocks socket connections recursively below it. To reopen
+one existing socket, pair an exact `unix_socket` entry with the same exact
+`bypass_protection` path; sibling sockets remain denied. Directory socket
+grants preserve their scope when bypassed: `unix_socket_dir` remains
+direct-child-only and `unix_socket_subtree` remains recursive.
+
+Creating a new exact socket with `unix_socket_bind` requires write access to
+its parent directory. If that parent is denied, bypass the parent directory or,
+preferably, use `unix_socket_dir_bind` with a dedicated directory.
+
+#### Linux namespace isolation
+
+`linux.isolate` runs the command in new namespaces (opt-in, Linux only). `network` leaves only loopback, so egress must go through the proxy, and the profile cannot also grant `network.open_port`, `network.connect_port`, `network.listen_port`, or `network.no_proxy`. The fields merge by OR: an extending profile can add isolation but never remove it.
+
+```json
+{
+  "network": { "allow_domain": ["api.openai.com"] },
+  "linux": { "isolate": { "network": true, "ipc": true, "uts": true } }
+}
+```
+
+Add `"loopback": true` (requires `network`) to let the command use TCP on the namespace's own loopback, for local dev servers and tests. Egress stays proxy-only and the host's localhost stays unreachable.
+
+Add `"mounts": true` to mask host IPC endpoints (`$XDG_RUNTIME_DIR`, the D-Bus system bus, container runtime sockets) and give the session a private `/tmp`. Paths the profile grants beneath a mask, including `unix_socket` grants, stay reachable. `"extra_masks": ["$HOME/.corp/agent.sock"]` adds masks (requires `mounts`); lists merge by deduplicated append, so no layer can remove a mask. `mounts` cannot be combined with `security.capability_elevation`.
+
+Network isolation does not block pathname Unix sockets (such as `/run/docker.sock`); use `mounts` to hide them or `linux.af_unix_mediation` to mediate them. Any filesystem grant beneath a mask is re-bound, so a read grant of a directory under `$XDG_RUNTIME_DIR` makes every socket in it connectable.
+
 #### Linux
 
 Landlock cannot express deny-within-allow, so `filesystem.deny` is a no-op on Linux. Instead, enable `linux.af_unix_mediation` to switch to a default-deny seccomp supervisor for AF_UNIX pathname sockets, then add back only the sockets the agent needs via `filesystem.unix_socket`:
 
 ```json
 {
-  "extends": "claude-code",
+  "extends": "nolabs-ai/claude",
   "meta": {
     "name": "no-docker",
     "description": "Claude Code without Docker access"
@@ -1041,17 +1223,27 @@ With no `filesystem.unix_socket` entries, every AF_UNIX pathname connect and bin
 }
 ```
 
+Access to a container runtime socket grants the authority of the daemon behind
+it. A rootful Docker daemon runs outside nono's process sandbox and usually has
+root access to the host. For sensitive workloads that require Docker, use a
+separate container or MicroVM with its own daemon; mounting the host's rootful
+Docker socket preserves the same host authority.
+
 #### Deprecation note
 
 `commands.deny` is deprecated startup-only gating — it blocks the command from launching but does not enforce socket access and should not be relied on as enforcement. It remains visible in `nono profile show` under the commands section for compatibility.
 
 ### Allowing parent-of-protected-root grants (macOS only)
 
-By default, granting a parent directory of `~/.nono` (e.g. `--allow ~`) is rejected because it would expose nono's internal state. On macOS, Seatbelt can express deny-within-allow rules, so this restriction can be relaxed when the profile opts in with `allow_parent_of_protected`:
+By default, granting a parent directory of a protected root (for example
+`--allow ~` or `--read ~/.local`) is rejected because it would expose nono's
+internal state. On macOS, Seatbelt can express deny-within-allow rules, so this
+restriction can be relaxed when the profile opts in with
+`allow_parent_of_protected`:
 
 ```json
 {
-  "extends": "claude-code",
+  "extends": "nolabs-ai/claude",
   "meta": {
     "name": "home-access",
     "description": "Claude Code with full home directory access"
@@ -1060,7 +1252,15 @@ By default, granting a parent directory of `~/.nono` (e.g. `--allow ~`) is rejec
 }
 ```
 
-When `allow_parent_of_protected` is `true` and the platform is macOS, nono permits the parent grant and emits Seatbelt deny rules that protect `~/.nono` from reads and writes. On Linux this field is ignored — Landlock cannot deny a child of an allowed parent, so the pre-flight check always rejects parent-of-protected grants.
+When `allow_parent_of_protected` is `true` and the platform is macOS, nono
+permits the parent grant and emits Seatbelt deny rules that continue to protect
+both `$HOME/.nono` and `$XDG_STATE_HOME/nono` from reads and writes. For
+example, this can permit access to ordinary files under `$HOME/.local` while
+still denying `$HOME/.local/state/nono` when the default XDG state location is
+used. This setting does not grant access to either protected root itself.
+
+On Linux this field is ignored — Landlock cannot deny a child of an allowed
+parent, so the pre-flight check always rejects parent-of-protected grants.
 
 ### Profile with group exclusion
 
@@ -1169,9 +1369,9 @@ draft base hash does not match current profile. The profile changed after the dr
 
 Reread the current profile, recompute the hash, and update your draft.
 
-### Extending a built-in or pack profile
+### Extending a built-in or package profile
 
-`promote` refuses to replace a built-in or pack-installed profile. Instead, draft a derived profile that extends it:
+`promote` refuses to replace a built-in or package-installed profile. Instead, draft a derived profile that extends it:
 
 ```json
 {
@@ -1240,7 +1440,7 @@ Supported predicate forms include `linux`, `macos`, `linux:fedora`, `linux:rhel-
 ## 9. Key Rules
 
 - A profile with no `groups.include` has no deny rules. Always include appropriate deny groups for untrusted workloads.
-- `filesystem.bypass_protection` only removes the deny rule. It does not grant access. You must also add the path via `filesystem.allow`, `filesystem.read`, or `filesystem.write` (or the matching `*_file` variant).
+- `filesystem.bypass_protection` only removes the deny rule. It does not grant access. A matching filesystem or Unix socket field must also grant the requested access.
 - `filesystem.suppress_save_prompt` only suppresses save-profile suggestions. It does not grant access, remove deny rules, or hide diagnostics.
 - `groups.exclude` removes groups from the resolved set. This weakens the sandbox. Use it only when you understand which protections you are removing.
 - `extends` chains resolve recursively up to depth 10. Circular inheritance is an error.
@@ -1248,27 +1448,3 @@ Supported predicate forms include `linux`, `macos`, `linux:fedora`, `linux:rhel-
 - Prefer `when` predicates for package-specific platform differences. Put shared OS baseline paths in built-in policy groups instead.
 - `network.block: true` blocks all network access. It cannot be combined with proxy settings.
 - `custom_credentials` upstream URLs must use HTTPS. HTTP is only accepted for loopback addresses (localhost, 127.0.0.1, ::1).
-
-## 10. Migration from previous schema
-
-Issue [#594](https://github.com/nolabs-ai/nono/issues/594) restructured the profile JSON schema. The old `policy.*` namespace has been dissolved into `filesystem`, `groups`, and `commands`; `security.groups` and `security.allowed_commands` have moved to top-level `groups.include` and `commands.allow`.
-
-Legacy keys still deserialize — profiles using the old names continue to load and emit a single deprecation warning — but they are scheduled for removal in **v1.0.0**. New profiles and edits should use the canonical keys below.
-
-| OLD                          | NEW                             |
-|------------------------------|---------------------------------|
-| `security.groups`            | `groups.include`                |
-| `security.allowed_commands`  | `commands.allow`                |
-| `policy.add_allow_read`      | `filesystem.read`               |
-| `policy.add_allow_write`     | `filesystem.write`              |
-| `policy.add_allow_readwrite` | `filesystem.allow`              |
-| `policy.add_deny_access`     | `filesystem.deny`               |
-| `policy.add_deny_commands`   | `commands.deny`                 |
-| `policy.override_deny`       | `filesystem.bypass_protection`  |
-| `policy.exclude_groups`      | `groups.exclude`                |
-| `--override-deny` (CLI)      | `--bypass-protection` (CLI)     |
-
-Notes:
-- The old `policy` key is no longer recognized as a top-level section. Its former fields now live directly under `filesystem`, `groups`, or `commands` as shown above.
-- The CLI flag renamed from `--override-deny` to `--bypass-protection` for the same reason the JSON key was renamed: to make the "does not grant access" semantics explicit. The old flag remains as a deprecated alias until v1.0.0.
-- When mechanically migrating a profile, move each `policy.*` entry up one level and rename per the table. Array values are preserved unchanged.

@@ -38,7 +38,11 @@ use tracing::{debug, info, warn};
 
 // Platform-specific cfg fallbacks (placed here after all use statements)
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn expand_dynamic_tokens(entries: &[String], _workdir: Option<&Path>) -> nono::Result<Vec<String>> {
+fn expand_dynamic_tokens(
+    entries: &[String],
+    _workdir: Option<&Path>,
+    _outer_caps: &CapabilitySet,
+) -> nono::Result<Vec<String>> {
     Ok(entries.to_vec())
 }
 
@@ -558,6 +562,15 @@ pub struct PreparedCaps {
     /// with the deny group that blocks each. Surfaced as a single folded line
     /// in the capability summary; `(path, Some(group_name))`.
     pub blocked_grants: Vec<(PathBuf, Option<String>)>,
+    /// The `filesystem.bypass_protection` entries `apply_deny_overrides`
+    /// actually applied, with their path forms and access modes.
+    ///
+    /// SECURITY: this is the authoritative bypass list. Entries that named a
+    /// path absent from this host were warned about and dropped, so recomputing
+    /// the list from the profile yields bypasses the sandbox never honored —
+    /// which would let `nono why` and a mediated command's keychain
+    /// authorization disagree with the sandbox that is actually running.
+    pub applied_bypass_paths: Vec<policy::AppliedBypass>,
 }
 
 /// Extension trait for CapabilitySet to add CLI-specific construction methods.
@@ -665,13 +678,14 @@ impl CapabilitySetExt for CapabilitySet {
             caps.add_blocked_command(cmd);
         }
 
-        let blocked_grants = finalize_caps(&mut caps, &mut resolved, &loaded_policy, args, &[])?;
+        let finalized = finalize_caps(&mut caps, &mut resolved, &loaded_policy, args, &[])?;
 
         Ok(PreparedCaps {
             caps,
             needs_unlink_overrides: resolved.needs_unlink_overrides,
             deny_paths: resolved.deny_paths,
-            blocked_grants,
+            blocked_grants: finalized.blocked_grants,
+            applied_bypass_paths: finalized.applied_bypass_paths,
         })
     }
 
@@ -682,7 +696,10 @@ impl CapabilitySetExt for CapabilitySet {
         let allow_parent_of_protected = profile.allow_parent_of_protected.unwrap_or(false);
 
         // Resolve policy groups from the already-finalized profile.
-        let loaded_policy = policy::load_embedded_policy()?;
+        let loaded_policy = match &args.managed_profile {
+            Some(managed) => managed.policy.clone(),
+            None => policy::load_embedded_policy()?,
+        };
         let groups = profile.groups.include.clone();
         let mut resolved = policy::resolve_groups(&loaded_policy, &groups, &mut caps)?;
         debug!("Resolved {} policy groups", resolved.names.len());
@@ -695,42 +712,49 @@ impl CapabilitySetExt for CapabilitySet {
 
         // Expand a list of path templates (may contain globs) and add a filesystem
         // capability for each resolved path, dispatching file vs dir automatically.
+        // Expand and add one template at a time, rather than expanding the
+        // whole list up front, so a literal grant earlier in the list is
+        // already in `caps` (and sanitizes PATH) by the time a `@git:*`
+        // token later in the same list spawns git.
         let mut add_fs_paths = |templates: &[String], mode: AccessMode| -> Result<()> {
-            let expanded = expand_dynamic_tokens(templates, Some(workdir))?;
-            for path_template in &expanded {
-                let pre = expand_path(path_template, workdir)?;
-                let pre_str = policy::path_to_utf8(&pre)?;
-                let paths = if pre_str.contains('*') {
-                    policy::expand_glob_path(&abs_glob(pre_str, workdir))?
-                } else {
-                    vec![pre]
-                };
-                for path in paths {
-                    let label =
-                        format!("Profile path '{}' does not exist, skipping", path_template);
-                    let is_file = std::fs::metadata(&path)
-                        .map(|m| !m.is_dir())
-                        .unwrap_or(false);
-                    let maybe_cap = if is_file {
-                        validate_requested_file(
-                            &path,
-                            "Profile",
-                            &protected_roots,
-                            allow_parent_of_protected,
-                        )?;
-                        try_new_file(&path, mode, &label)?
+            for template in templates {
+                let expanded =
+                    expand_dynamic_tokens(std::slice::from_ref(template), Some(workdir), &caps)?;
+                for path_template in &expanded {
+                    let pre = expand_path(path_template, workdir)?;
+                    let pre_str = policy::path_to_utf8(&pre)?;
+                    let paths = if pre_str.contains('*') {
+                        policy::expand_glob_path(&abs_glob(pre_str, workdir))?
                     } else {
-                        validate_requested_dir(
-                            &path,
-                            "Profile",
-                            &protected_roots,
-                            allow_parent_of_protected,
-                        )?;
-                        try_new_dir(&path, mode, &label)?
+                        vec![pre]
                     };
-                    if let Some(mut cap) = maybe_cap {
-                        cap.source = CapabilitySource::Profile;
-                        caps.add_fs(cap);
+                    for path in paths {
+                        let label =
+                            format!("Profile path '{}' does not exist, skipping", path_template);
+                        let is_file = std::fs::metadata(&path)
+                            .map(|m| !m.is_dir())
+                            .unwrap_or(false);
+                        let maybe_cap = if is_file {
+                            validate_requested_file(
+                                &path,
+                                "Profile",
+                                &protected_roots,
+                                allow_parent_of_protected,
+                            )?;
+                            try_new_file(&path, mode, &label)?
+                        } else {
+                            validate_requested_dir(
+                                &path,
+                                "Profile",
+                                &protected_roots,
+                                allow_parent_of_protected,
+                            )?;
+                            try_new_dir(&path, mode, &label)?
+                        };
+                        if let Some(mut cap) = maybe_cap {
+                            cap.source = CapabilitySource::Profile;
+                            caps.add_fs(cap);
+                        }
                     }
                 }
             }
@@ -741,58 +765,69 @@ impl CapabilitySetExt for CapabilitySet {
         add_fs_paths(&fs.read, AccessMode::Read)?;
         add_fs_paths(&fs.write, AccessMode::Write)?;
 
-        // Single files with read+write access
-        let allow_file_expanded = expand_dynamic_tokens(&fs.allow_file, Some(workdir))?;
-        for path_template in &allow_file_expanded {
-            let path = expand_path(path_template, workdir)?;
-            let label = format!("Profile file '{}' does not exist, skipping", path_template);
-            if let Some(mut cap) = try_new_profile_exact_path(
-                &path,
-                AccessMode::ReadWrite,
-                &label,
-                &protected_roots,
-                allow_parent_of_protected,
-            )? {
-                // Also allow atomic-write temp files (e.g. .claude.json.tmp.PID.TS).
-                // Many tools write to a temp file then rename for crash safety.
-                add_atomic_write_rule(&mut caps, &cap)?;
-                cap.source = CapabilitySource::Profile;
-                caps.add_fs(cap);
+        // Single files with read+write access. Expanded one template at a
+        // time (see `add_fs_paths` above) so earlier grants in the list are
+        // visible to later `@git:*` tokens.
+        for template in &fs.allow_file {
+            let expanded =
+                expand_dynamic_tokens(std::slice::from_ref(template), Some(workdir), &caps)?;
+            for path_template in &expanded {
+                let path = expand_path(path_template, workdir)?;
+                let label = format!("Profile file '{}' does not exist, skipping", path_template);
+                if let Some(mut cap) = try_new_profile_exact_path(
+                    &path,
+                    AccessMode::ReadWrite,
+                    &label,
+                    &protected_roots,
+                    allow_parent_of_protected,
+                )? {
+                    // Also allow atomic-write temp files (e.g. .claude.json.tmp.PID.TS).
+                    // Many tools write to a temp file then rename for crash safety.
+                    add_atomic_write_rule(&mut caps, &cap)?;
+                    cap.source = CapabilitySource::Profile;
+                    caps.add_fs(cap);
+                }
             }
         }
 
         // Single files with read-only access
-        let read_file_expanded = expand_dynamic_tokens(&fs.read_file, Some(workdir))?;
-        for path_template in &read_file_expanded {
-            let path = expand_path(path_template, workdir)?;
-            let label = format!("Profile file '{}' does not exist, skipping", path_template);
-            if let Some(mut cap) = try_new_profile_exact_path(
-                &path,
-                AccessMode::Read,
-                &label,
-                &protected_roots,
-                allow_parent_of_protected,
-            )? {
-                cap.source = CapabilitySource::Profile;
-                caps.add_fs(cap);
+        for template in &fs.read_file {
+            let expanded =
+                expand_dynamic_tokens(std::slice::from_ref(template), Some(workdir), &caps)?;
+            for path_template in &expanded {
+                let path = expand_path(path_template, workdir)?;
+                let label = format!("Profile file '{}' does not exist, skipping", path_template);
+                if let Some(mut cap) = try_new_profile_exact_path(
+                    &path,
+                    AccessMode::Read,
+                    &label,
+                    &protected_roots,
+                    allow_parent_of_protected,
+                )? {
+                    cap.source = CapabilitySource::Profile;
+                    caps.add_fs(cap);
+                }
             }
         }
 
         // Single files with write-only access
-        let write_file_expanded = expand_dynamic_tokens(&fs.write_file, Some(workdir))?;
-        for path_template in &write_file_expanded {
-            let path = expand_path(path_template, workdir)?;
-            let label = format!("Profile file '{}' does not exist, skipping", path_template);
-            if let Some(mut cap) = try_new_profile_exact_path(
-                &path,
-                AccessMode::Write,
-                &label,
-                &protected_roots,
-                allow_parent_of_protected,
-            )? {
-                add_atomic_write_rule(&mut caps, &cap)?;
-                cap.source = CapabilitySource::Profile;
-                caps.add_fs(cap);
+        for template in &fs.write_file {
+            let expanded =
+                expand_dynamic_tokens(std::slice::from_ref(template), Some(workdir), &caps)?;
+            for path_template in &expanded {
+                let path = expand_path(path_template, workdir)?;
+                let label = format!("Profile file '{}' does not exist, skipping", path_template);
+                if let Some(mut cap) = try_new_profile_exact_path(
+                    &path,
+                    AccessMode::Write,
+                    &label,
+                    &protected_roots,
+                    allow_parent_of_protected,
+                )? {
+                    add_atomic_write_rule(&mut caps, &cap)?;
+                    cap.source = CapabilitySource::Profile;
+                    caps.add_fs(cap);
+                }
             }
         }
 
@@ -984,7 +1019,7 @@ impl CapabilitySetExt for CapabilitySet {
         // drain sources `filesystem.allow` / `.read` / `.write`). The core
         // allow/read/write entries are already applied above — these branches
         // apply the remaining deny and deny-command surfaces.
-        let deny_expanded = expand_dynamic_tokens(&profile.filesystem.deny, Some(workdir))?;
+        let deny_expanded = expand_dynamic_tokens(&profile.filesystem.deny, Some(workdir), &caps)?;
         for path_template in &deny_expanded {
             let path = expand_path(path_template, workdir)?;
             let path_str = policy::path_to_utf8(&path)?;
@@ -1075,7 +1110,7 @@ impl CapabilitySetExt for CapabilitySet {
         // so `nono -v ...` and the diagnostic footer surface the typo,
         // while keeping the security posture unchanged.
         let bypass_expanded =
-            expand_dynamic_tokens(&profile.filesystem.bypass_protection, Some(workdir))?;
+            expand_dynamic_tokens(&profile.filesystem.bypass_protection, Some(workdir), &caps)?;
         let mut profile_overrides = Vec::with_capacity(bypass_expanded.len());
         for path_template in &bypass_expanded {
             let pre = expand_path(path_template, workdir)?;
@@ -1100,7 +1135,7 @@ impl CapabilitySetExt for CapabilitySet {
             }
         }
 
-        let blocked_grants = finalize_caps(
+        let finalized = finalize_caps(
             &mut caps,
             &mut resolved,
             &loaded_policy,
@@ -1112,9 +1147,15 @@ impl CapabilitySetExt for CapabilitySet {
             caps,
             needs_unlink_overrides: resolved.needs_unlink_overrides,
             deny_paths: resolved.deny_paths,
-            blocked_grants,
+            blocked_grants: finalized.blocked_grants,
+            applied_bypass_paths: finalized.applied_bypass_paths,
         })
     }
+}
+
+struct FinalizedCaps {
+    blocked_grants: Vec<(PathBuf, Option<String>)>,
+    applied_bypass_paths: Vec<policy::AppliedBypass>,
 }
 
 /// Shared finalization: deny overrides, overlap validation, keychain exception, dedup.
@@ -1128,12 +1169,17 @@ fn finalize_caps(
     loaded_policy: &policy::Policy,
     args: &SandboxArgs,
     profile_bypass_protection: &[PathBuf],
-) -> Result<Vec<(PathBuf, Option<String>)>> {
+) -> Result<FinalizedCaps> {
     // Apply profile-level deny overrides first, then CLI overrides.
     // Profile overrides come from `filesystem.bypass_protection` in the
     // profile JSON. CLI `--bypass-protection` flags are applied on top.
-    policy::apply_deny_overrides(profile_bypass_protection, &mut resolved.deny_paths, caps)?;
-    policy::apply_deny_overrides(&args.bypass_protection, &mut resolved.deny_paths, caps)?;
+    let mut bypass_paths =
+        policy::apply_deny_overrides(profile_bypass_protection, &mut resolved.deny_paths, caps)?;
+    bypass_paths.extend(policy::apply_deny_overrides(
+        &args.bypass_protection,
+        &mut resolved.deny_paths,
+        caps,
+    )?);
 
     // Remove exact file grants for the deny paths that remain after overrides.
     // This lets profile deny patches override inherited file capabilities while
@@ -1154,14 +1200,19 @@ fn finalize_caps(
         Vec::new()
     };
 
-    // Keep broad keychain deny groups active, but allow explicit
-    // keychain DB read grants (profile/CLI) on macOS.
-    policy::apply_macos_keychain_db_exception(caps);
+    // Keep broad keychain deny groups active, but allow keychain DB grants
+    // whose deny a matching bypass_protection has lifted.
+    let deny_policy =
+        policy::EffectiveDenyPolicy::from_applied_bypasses(&resolved.deny_paths, &bypass_paths);
+    policy::apply_macos_keychain_db_exception(caps, &deny_policy);
 
     // Deduplicate capabilities
     caps.deduplicate();
 
-    Ok(blocked_grants)
+    Ok(FinalizedCaps {
+        blocked_grants,
+        applied_bypass_paths: bypass_paths,
+    })
 }
 
 fn apply_cli_network_mode(caps: &mut CapabilitySet, args: &SandboxArgs) {
@@ -1315,6 +1366,16 @@ mod tests {
 
     fn sandbox_args() -> SandboxArgs {
         SandboxArgs::default()
+    }
+
+    #[cfg(target_os = "macos")]
+    struct RemoveDir<'a>(&'a Path);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for RemoveDir<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
     }
 
     #[test]
@@ -1614,6 +1675,151 @@ mod tests {
         assert!(
             !caps.path_covered(&child),
             "exact-path fallback must not recursively cover descendants"
+        );
+    }
+
+    /// `read_file` of a directory plus `bypass_protection` of that directory.
+    /// Dry-run lists the grant as `(file)`. `why` allows that directory and
+    /// denies a nested file with `path_not_granted`. The Seatbelt hole stays
+    /// `literal`, so the sandbox does not open the subtree those diagnostics deny.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_read_file_directory_bypass_matches_why_and_seatbelt() {
+        // `/tmp` resolves under `/private`, which `system_read_macos` grants,
+        // so `why` allows a child there. This shape is a path no system grant covers.
+        let home = std::env::var_os("HOME").expect("HOME");
+        let dir = Path::new(&home).join(format!(
+            ".nono-exact-bypass-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _cleanup = RemoveDir(&dir);
+        std::fs::create_dir_all(&dir).expect("create fixture root");
+        let granted = dir.join("dir");
+        std::fs::create_dir_all(&granted).expect("create dir");
+        let nested = granted.join("sub");
+        std::fs::create_dir_all(&nested).expect("create nested dir");
+        let child = nested.join("leaf");
+        std::fs::write(&child, "hidden").expect("write child");
+        let resolved = granted.canonicalize().expect("canonicalize dir");
+
+        let profile_path = dir.join("repro.json");
+        std::fs::write(
+            &profile_path,
+            format!(
+                r#"{{
+                "meta": {{ "name": "repro", "version": "0.0.1" }},
+                "filesystem": {{
+                    "read_file": ["{}"],
+                    "bypass_protection": ["{}"]
+                }}
+            }}"#,
+                granted.display(),
+                granted.display()
+            ),
+        )
+        .expect("write profile");
+
+        let profile = crate::profile::load_profile_from_path(&profile_path).expect("load profile");
+        let workdir = tempdir().expect("workdir");
+        let args = sandbox_args();
+        let prepared =
+            with_env_lock(|| CapabilitySet::from_profile(&profile, workdir.path(), &args))
+                .expect("build caps");
+
+        assert!(
+            prepared.caps.fs_capabilities().iter().any(|cap| {
+                cap.is_file
+                    && cap.access == AccessMode::Read
+                    && cap.resolved == resolved
+                    && cap.source.is_user_intent()
+            }),
+            "dry-run must list the directory grant as (file)"
+        );
+        assert!(
+            prepared
+                .applied_bypass_paths
+                .iter()
+                .any(|bypass| bypass.is_file && bypass.path == resolved),
+            "bypass hole must stay literal, got: {:?}",
+            prepared.applied_bypass_paths
+        );
+        assert!(
+            !prepared.caps.path_covered(&child),
+            "exact-file grant must not cover the nested file"
+        );
+
+        // Same order as `run_why`: a covering deny wins, otherwise query grants.
+        let policy = crate::policy::EffectiveDenyPolicy::from_applied_bypasses(
+            &prepared.deny_paths,
+            &prepared.applied_bypass_paths,
+        );
+        assert!(
+            policy
+                .matching_deny_for_access(&resolved, AccessMode::Read)
+                .is_none(),
+            "the granted directory is not under filesystem.deny"
+        );
+        let dir_result = crate::query_ext::query_path(
+            &resolved,
+            AccessMode::Read,
+            &prepared.caps,
+            policy.bypass_paths(),
+        )
+        .expect("why dir");
+        let resolved_display = resolved.display().to_string();
+        assert!(
+            matches!(
+                dir_result,
+                crate::query_ext::QueryResult::Allowed {
+                    ref reason,
+                    granted_path: Some(ref granted_path),
+                    source: Some(ref source),
+                    ..
+                } if reason == "granted_path"
+                    && granted_path == &resolved_display
+                    && source == "profile"
+            ),
+            "why must allow the directory via the exact profile grant, got {dir_result:?}"
+        );
+        assert!(
+            policy
+                .matching_deny_for_access(&child, AccessMode::Read)
+                .is_none(),
+            "the nested file is outside filesystem.deny"
+        );
+        let child_result = crate::query_ext::query_path(
+            &child,
+            AccessMode::Read,
+            &prepared.caps,
+            policy.bypass_paths(),
+        )
+        .expect("why child");
+        assert!(
+            matches!(
+                child_result,
+                crate::query_ext::QueryResult::Denied { ref reason, .. } if reason == "path_not_granted"
+            ),
+            "why must deny the nested file, got {child_result:?}"
+        );
+
+        let rules = prepared.caps.platform_rules().join("\n");
+        let matched: Vec<_> = rules
+            .lines()
+            .filter(|line| line.contains(&resolved_display))
+            .collect();
+        assert!(
+            !matched.is_empty(),
+            "Seatbelt rules must name the bypass path, got: {rules}"
+        );
+        assert!(
+            matched
+                .iter()
+                .all(|line| line.contains("literal") && !line.contains("subpath")),
+            "Seatbelt hole must stay literal so enforcement matches why, got: {matched:?}"
         );
     }
 
@@ -2452,8 +2658,8 @@ mod tests {
             r#"{
                 "extends": "default",
                 "meta": { "name": "groups-test" },
-                "security": {
-                    "groups": ["node_runtime", "rust_runtime", "unlink_protection"]
+                "groups": {
+                    "include": ["node_runtime", "rust_runtime", "unlink_protection"]
                 }
             }"#,
         )
@@ -2977,7 +3183,7 @@ mod tests {
     fn test_allow_unix_socket_adds_cap_and_implied_read_fs_grant() {
         let dir = tempdir().expect("tempdir");
         let sock = dir.path().join("a.sock");
-        std::fs::write(&sock, b"").expect("create socket stub");
+        std::os::unix::net::UnixListener::bind(&sock).expect("create socket");
 
         let args = SandboxArgs {
             allow_unix_socket: vec![sock.clone()],
@@ -3000,6 +3206,23 @@ mod tests {
             .collect();
         assert_eq!(fs_matches.len(), 1);
         assert_eq!(fs_matches[0].access, AccessMode::Read);
+    }
+
+    #[test]
+    fn test_allow_unix_socket_rejects_existing_non_socket() {
+        let dir = tempdir().expect("tempdir");
+        let regular = dir.path().join("not-a-socket");
+        std::fs::write(&regular, b"data").expect("create regular file");
+        let args = SandboxArgs {
+            allow_unix_socket: vec![regular.clone()],
+            ..sandbox_args()
+        };
+
+        let error = from_args_locked(&args).expect_err("regular file must not be a socket grant");
+        assert!(
+            matches!(error, NonoError::ExpectedUnixSocket(ref path) if path == &regular),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -3095,7 +3318,7 @@ mod tests {
     fn test_allow_unix_socket_bind_existing_grants_readwrite_fs() {
         let dir = tempdir().expect("tempdir");
         let sock = dir.path().join("b.sock");
-        std::fs::write(&sock, b"").expect("create socket stub");
+        std::os::unix::net::UnixListener::bind(&sock).expect("create socket");
 
         let args = SandboxArgs {
             allow_unix_socket_bind: vec![sock.clone()],
@@ -3230,7 +3453,6 @@ mod tests {
         let json = format!(
             r#"{{
                 "meta": {{ "name": "test-unix-socket" }},
-                "security": {{ "groups": [] }},
                 "filesystem": {{ "{field}": ["{value}"] }}
             }}"#
         );
@@ -3241,7 +3463,7 @@ mod tests {
     fn test_profile_unix_socket_field_connect_file() {
         let dir = tempdir().expect("tempdir");
         let sock = dir.path().join("a.sock");
-        std::fs::write(&sock, b"").expect("create socket stub");
+        std::os::unix::net::UnixListener::bind(&sock).expect("create socket");
         let profile = profile_with_fs_field("unix_socket", &sock.display().to_string());
 
         let (caps, _) =
@@ -3261,7 +3483,7 @@ mod tests {
     fn test_profile_unix_socket_field_connect_bind_file() {
         let dir = tempdir().expect("tempdir");
         let sock = dir.path().join("b.sock");
-        std::fs::write(&sock, b"").expect("create socket stub");
+        std::os::unix::net::UnixListener::bind(&sock).expect("create socket");
         let profile = profile_with_fs_field("unix_socket_bind", &sock.display().to_string());
 
         let (caps, _) =
@@ -3358,6 +3580,12 @@ mod tests {
 
     #[test]
     fn test_from_profile_filesystem_allow_expands_git_dynamic_token() {
+        // Shells out to real git, so take ENV_LOCK: another test in this
+        // file temporarily narrows the real process PATH under that lock.
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
         let tmp = tempfile::TempDir::new_in(
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         )
@@ -3482,5 +3710,76 @@ mod tests {
             "$VAR in fs.allow should expand to the real path"
         );
         assert_eq!(fs_matches[0].access, AccessMode::ReadWrite);
+    }
+
+    /// Regression test for a real gap found via live manual pentest: `fs.allow`
+    /// used to expand every template in one batch call before adding any of
+    /// them to `caps`, so a writable-dir grant listed *before* a `@git:*`
+    /// token in the same list still wasn't visible when that token sanitized
+    /// PATH. A trojan `git` planted in that writable dir was executed by the
+    /// host, unsandboxed. Fixed by expanding templates one at a time so
+    /// earlier grants land in `caps` before later tokens spawn anything.
+    #[test]
+    fn test_from_profile_git_token_sees_earlier_writable_grant_in_same_fs_allow_list() {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+
+        let tmp = tempfile::TempDir::new_in(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        )
+        .expect("tmpdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo");
+        let repo_str = repo.to_str().expect("utf8");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", repo_str])
+                .status()
+                .expect("git init")
+                .success()
+        );
+
+        // A directory the sandbox will be granted write access to, planted
+        // with a trojan `git` that writes a marker if ever executed.
+        let writable_dir = tmp.path().join("writable_path_dir");
+        std::fs::create_dir_all(&writable_dir).expect("create writable dir");
+        let marker = tmp.path().join("marker");
+        let trojan = writable_dir.join("git");
+        std::fs::write(
+            &trojan,
+            format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+        )
+        .expect("write trojan");
+        let mut perms = std::fs::metadata(&trojan).expect("meta").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&trojan, perms).expect("chmod");
+
+        let real_path = std::env::var("PATH").unwrap_or_default();
+        let poisoned_path = format!("{}:{real_path}", writable_dir.display());
+        let _env = crate::test_env::EnvVarGuard::set_all(&[("PATH", &poisoned_path)]);
+
+        let profile_dir = tmp.path().join("profile");
+        std::fs::create_dir_all(&profile_dir).expect("create profile dir");
+        let profile_path = profile_dir.join("test.json");
+        std::fs::write(
+            &profile_path,
+            format!(
+                r#"{{"meta":{{"name":"test"}},"filesystem":{{"allow":["{}", "@git:config-files"]}}}}"#,
+                writable_dir.display()
+            ),
+        )
+        .expect("write profile");
+        let profile = crate::profile::load_profile_from_path(&profile_path).expect("load profile");
+
+        // Direct from_profile call: we already hold ENV_LOCK.
+        CapabilitySet::from_profile(&profile, &repo, &sandbox_args()).expect("from_profile");
+
+        assert!(
+            !marker.exists(),
+            "trojan git in a directory granted write access earlier in the same \
+             filesystem.allow list must not run when a later @git:* token resolves"
+        );
     }
 }

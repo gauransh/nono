@@ -11,11 +11,13 @@ use crate::cli::{
 };
 use crate::config::embedded;
 use crate::policy::{self, AllowOps, DenyOps, Group};
+use crate::profile::inspection::Inspection;
 use crate::profile::{self, Profile, WorkdirAccess};
 use crate::theme;
 use colored::Colorize;
 use nono::{NonoError, Result};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
@@ -123,14 +125,21 @@ fn cmd_init(args: ProfileInitArgs) -> Result<()> {
         }
     }
 
-    // Validate --extends target exists in any of the three sources the
-    // resolver knows about (user dir, pack store, built-in).
-    if let Some(ref base) = args.extends
-        && !profile_exists(base)
-    {
-        return Err(NonoError::ProfileParse(extends_target_not_found_message(
-            base,
-        )));
+    // A generated layer can be authored before a device is enrolled, so a
+    // reserved platform base skips the local existence check. A malformed
+    // selector still fails here rather than at the next launch.
+    if let Some(ref base) = args.extends {
+        match profile::platform_base_selector(base) {
+            Some(selector) => {
+                selector?;
+            }
+            None if !profile_exists(base) => {
+                return Err(NonoError::ProfileParse(extends_target_not_found_message(
+                    base,
+                )));
+            }
+            None => {}
+        }
     }
 
     // Validate --groups against embedded policy
@@ -252,9 +261,7 @@ fn build_skeleton(args: &ProfileInitArgs) -> serde_json::Value {
     );
     root.insert("workdir".to_string(), serde_json::Value::Object(workdir));
 
-    // filesystem (minimal has allow + read; full adds all fields, including
-    // the canonical replacements for the legacy `policy` patch keys —
-    // see deprecated_schema.rs for the migration mapping).
+    // filesystem (minimal has allow + read; full adds all fields).
     let mut filesystem = serde_json::Map::new();
     filesystem.insert("allow".to_string(), serde_json::Value::Array(vec![]));
     filesystem.insert("read".to_string(), serde_json::Value::Array(vec![]));
@@ -322,7 +329,7 @@ fn build_skeleton(args: &ProfileInitArgs) -> serde_json::Value {
 
         // NOTE: open_urls, allow_launch_services, and allow_gpu are intentionally
         // omitted. Emitting them would replace inherited values from base profiles like
-        // claude-code (which grants OAuth2 origins, launch services, and GPU access).
+        // package profiles (which may grant OAuth2 origins, launch services, and GPU access).
         // Absent = inherit from base. Authors who need to override these
         // should add them explicitly.
     }
@@ -330,13 +337,8 @@ fn build_skeleton(args: &ProfileInitArgs) -> serde_json::Value {
     serde_json::Value::Object(root)
 }
 
-/// Check if a profile exists (built-in, user, or pack-provided).
-///
-/// Mirrors the resolver in `profile::load_profile_inner`: user dir →
-/// pack-store → built-in. Without the pack-store check, formerly-builtin
-/// profiles that have moved to registry packs (claude-code, codex)
-/// would falsely fail `nono profile init --extends <name>` validation
-/// even when `nono profile show <name>` resolves them fine.
+/// Check whether a bare user/built-in profile or a fully-qualified installed
+/// package profile exists.
 fn profile_exists(name: &str) -> bool {
     if profile::builtin::get_builtin(name).is_some() {
         return true;
@@ -346,15 +348,14 @@ fn profile_exists(name: &str) -> bool {
     {
         return true;
     }
-    profile::find_pack_store_profile(name).is_some()
+    profile::find_installed_package_profile(name).is_some()
 }
 
-/// Update the validation error so users know all three sources were
-/// considered. Used by `cmd_init`'s `--extends` check.
+/// Explain the accepted inheritance sources for `cmd_init --extends`.
 fn extends_target_not_found_message(name: &str) -> String {
     format!(
-        "Base profile '{name}' not found (built-in, user, or installed pack). \
-         If it's provided by a registry pack, run `nono pull <namespace>/<pack>` first."
+        "Base profile '{name}' not found (built-in, user, or fully-qualified installed package). \
+         Package profiles must use `<namespace>/<pack>`."
     )
 }
 
@@ -675,18 +676,16 @@ fn expand_paths_json(paths: &[String]) -> serde_json::Value {
 
 /// Determine the actual source of a loaded profile.
 ///
-/// Load precedence is user-first (profile/mod.rs), so a user file with a
-/// built-in name shadows the built-in. We must check the filesystem to
-/// report the real source accurately.
+/// Bare-name load precedence is user-first (profile/mod.rs), so a user file
+/// with a built-in name shadows the built-in. Fully-qualified package names
+/// are a separate namespace.
 fn profile_source(name: &str) -> &'static str {
     let builtin_names = profile::builtin::list_builtin();
     let is_pack = profile::list_pack_store_profiles()
         .iter()
         .any(|(n, _)| n == name);
     if profile::is_user_override(name) {
-        if is_pack {
-            "user (overrides pack)"
-        } else if builtin_names.contains(&name.to_string()) {
+        if builtin_names.contains(&name.to_string()) {
             "user (overrides built-in)"
         } else {
             "user"
@@ -702,28 +701,25 @@ fn profile_source(name: &str) -> &'static str {
 
 pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
     let builtin_names = profile::builtin::list_builtin();
+    let inspection = Inspection::default();
     let all_names = profile::list_profiles();
-    // (install_as -> pack ref) for the catalogue. Used to bucket pack
-    // profiles under their own section and surface the providing pack.
-    let pack_profiles: std::collections::HashMap<String, String> =
-        profile::list_pack_store_profiles().into_iter().collect();
+    let pack_profiles: std::collections::HashSet<String> = profile::list_pack_store_profiles()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
 
     let mut builtin_profiles: Vec<(String, Result<Profile>)> = Vec::new();
     let mut user_profiles: Vec<(String, Result<Profile>)> = Vec::new();
-    let mut pack_entries: Vec<(String, String, Result<Profile>)> = Vec::new();
+    let mut pack_entries: Vec<(String, Result<Profile>)> = Vec::new();
 
     for name in &all_names {
-        // Use the no-migrate loader so listing never triggers an
-        // install prompt for pack-provided profiles whose pack happens
-        // to be installed via the resolver self-heal path.
-        let p = profile::load_profile_no_migrate(name);
-        // Categorize by actual source. Precedence: user override > pack
-        // store > built-in. User overrides of either built-in or pack
-        // names go under user section to make shadowing visible.
+        let p = inspection.named(name, &[]).map(|(profile, _)| profile);
+        // Categorize by actual source. Bare user profiles may override
+        // built-ins; fully-qualified package names cannot be shadowed.
         if profile::is_user_override(name) {
             user_profiles.push((name.clone(), p));
-        } else if let Some(pack_ref) = pack_profiles.get(name) {
-            pack_entries.push((name.clone(), pack_ref.clone(), p));
+        } else if pack_profiles.contains(name) {
+            pack_entries.push((name.clone(), p));
         } else if builtin_names.contains(name) {
             builtin_profiles.push((name.clone(), p));
         } else {
@@ -735,19 +731,16 @@ pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
         let format_entry = |name: &str, result: &Result<Profile>| {
             let source = profile_source(name);
             let extends = profile::load_profile_extends(name).unwrap_or_default();
-            let pack = pack_profiles.get(name).cloned();
             match result {
                 Ok(p) => serde_json::json!({
                     "name": name,
                     "source": source,
-                    "pack": pack,
                     "description": p.meta.description.as_deref().unwrap_or(""),
                     "extends": extends,
                 }),
                 Err(e) => serde_json::json!({
                     "name": name,
                     "source": source,
-                    "pack": pack,
                     "error": format!("{}", e),
                 }),
             }
@@ -756,7 +749,7 @@ pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
         let arr: Vec<serde_json::Value> = builtin_profiles
             .iter()
             .map(|(n, p)| format_entry(n, p))
-            .chain(pack_entries.iter().map(|(n, _, p)| format_entry(n, p)))
+            .chain(pack_entries.iter().map(|(n, p)| format_entry(n, p)))
             .chain(user_profiles.iter().map(|(n, p)| format_entry(n, p)))
             .collect();
         println!("{}", to_json(&serde_json::Value::Array(arr))?);
@@ -765,21 +758,42 @@ pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
 
     let t = theme::current();
     let total = builtin_profiles.len() + pack_entries.len() + user_profiles.len();
+    let name_width = all_names
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(16)
+        .max(16);
+    let description_width = user_profiles
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().ok())
+        .map(|profile| {
+            profile
+                .meta
+                .description
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .count()
+        })
+        .max()
+        .unwrap_or(42)
+        .max(42);
     println!("{}: {} profiles", prefix(), total);
 
     if !builtin_profiles.is_empty() {
         println!();
         println!("  {}", theme::fg("Built-in:", t.subtext).bold());
         for (name, result) in &builtin_profiles {
-            print_profile_line(name, result, t);
+            print_profile_line(name, result, name_width, description_width, false, t);
         }
     }
 
     if !pack_entries.is_empty() {
         println!();
         println!("  {}", theme::fg("Packages:", t.subtext).bold());
-        for (name, pack_ref, result) in &pack_entries {
-            print_pack_profile_line(name, pack_ref, result, t);
+        for (name, result) in &pack_entries {
+            print_pack_profile_line(name, result, name_width, t);
         }
     }
 
@@ -794,30 +808,32 @@ pub(crate) fn cmd_list(args: ProfileListArgs) -> Result<()> {
             .bold()
         );
         for (name, result) in &user_profiles {
-            print_profile_line(name, result, t);
+            print_profile_line(name, result, name_width, description_width, true, t);
         }
     }
 
     Ok(())
 }
 
-/// Like `print_profile_line` but appends the providing pack ref so the
-/// user sees `claude-code  Anthropic Claude Code …  nolabs-ai/claude`.
-fn print_pack_profile_line(name: &str, pack_ref: &str, result: &Result<Profile>, t: &theme::Theme) {
+/// Print a fully-qualified package profile and its description or load error.
+fn print_pack_profile_line(
+    name: &str,
+    result: &Result<Profile>,
+    name_width: usize,
+    t: &theme::Theme,
+) {
     match result {
         Ok(p) => {
             let desc = p.meta.description.as_deref().unwrap_or("").to_string();
-            let pack_label = format!("from {pack_ref}");
             println!(
-                "    {:<16} {:<42} {}",
+                "    {:<name_width$} {}",
                 theme::fg(name, t.text).bold(),
                 theme::fg(&desc, t.subtext),
-                theme::fg(&pack_label, t.overlay),
             );
         }
         Err(e) => {
             println!(
-                "    {:<16} {}",
+                "    {:<name_width$} {}",
                 theme::fg(name, t.text).bold(),
                 theme::fg(&format!("[error: {}]", e), t.red),
             );
@@ -825,23 +841,40 @@ fn print_pack_profile_line(name: &str, pack_ref: &str, result: &Result<Profile>,
     }
 }
 
-fn print_profile_line(name: &str, result: &Result<Profile>, t: &theme::Theme) {
+fn print_profile_line(
+    name: &str,
+    result: &Result<Profile>,
+    name_width: usize,
+    description_width: usize,
+    show_extends: bool,
+    t: &theme::Theme,
+) {
     match result {
         Ok(p) => {
             let desc = p.meta.description.as_deref().unwrap_or("").to_string();
-            let extends = profile::load_profile_extends(name)
-                .map(|v| format!("extends {}", v.join(", ")))
-                .unwrap_or_default();
-            println!(
-                "    {:<16} {:<42} {}",
-                theme::fg(name, t.text).bold(),
-                theme::fg(&desc, t.subtext),
-                theme::fg(&extends, t.overlay),
-            );
+            let extends = show_extends
+                .then(|| profile::load_profile_extends(name))
+                .flatten()
+                .filter(|bases| !bases.is_empty())
+                .map(|v| format!("extends {}", v.join(", ")));
+            if let Some(extends) = extends {
+                println!(
+                    "    {:<name_width$} {:<description_width$} {}",
+                    theme::fg(name, t.text).bold(),
+                    theme::fg(&desc, t.subtext),
+                    theme::fg(&extends, t.overlay),
+                );
+            } else {
+                println!(
+                    "    {:<name_width$} {}",
+                    theme::fg(name, t.text).bold(),
+                    theme::fg(&desc, t.subtext),
+                );
+            }
         }
         Err(e) => {
             println!(
-                "    {:<16} {}",
+                "    {:<name_width$} {}",
                 theme::fg(name, t.text).bold(),
                 theme::fg(&format!("[error: {}]", e), t.red),
             );
@@ -855,23 +888,36 @@ fn print_profile_line(name: &str, result: &Result<Profile>, t: &theme::Theme) {
 
 #[allow(deprecated)] // reads profile.commands.{allow,deny} (deprecated v0.33.0)
 pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
+    if matches!(args.format, Some(crate::cli::ProfileShowFormat::Bundle)) {
+        // A reserved platform base is device-specific, as it is in `extends`.
+        if profile::platform_base_selector(&args.profile).is_some() {
+            return Err(NonoError::ProfileInheritance(format!(
+                "'{}' depends on a device assignment and cannot be exported in a policy bundle",
+                args.profile
+            )));
+        }
+        let bundle = profile::bundle::files::export(std::path::Path::new(&args.profile))?;
+        println!(
+            "{}",
+            serde_json::to_string(&bundle)
+                .map_err(|error| NonoError::ProfileParse(error.to_string()))?
+        );
+        return Ok(());
+    }
     // Order matters: `load_profile_extends` opens an internal
     // `WarningSuppressionGuard` for its preview parse, so deprecation
-    // warnings fire only on the subsequent real `load_profile` call —
-    // exactly once per legacy key per file (the design's contract,
-    // line 141). DO NOT swap or merge these two calls without
-    // preserving that suppression scope, or warnings will double-emit.
-    // See the regression test `legacy_all_keys_shows_byte_equal_canonical_equivalent`
-    // in tests/deprecated_schema.rs which asserts the exact 9-warning
-    // count on `legacy_all_keys.json`.
+    // warnings fire only on the subsequent real `load_profile` call.
+    // DO NOT swap or merge these two calls without preserving that
+    // suppression scope, or warnings will double-emit.
     let raw_extends = profile::load_profile_extends(&args.profile);
-    let profile = profile::load_profile_no_migrate(&args.profile)?;
+    let inspection = Inspection::default();
+    let (profile, assigned_policy) = inspection.named(&args.profile, &[])?;
 
     if matches!(args.format, Some(crate::cli::ProfileShowFormat::Manifest)) {
         let workdir = std::env::current_dir().map_err(|e| {
             NonoError::ConfigParse(format!("cannot determine working directory: {e}"))
         })?;
-        let manifest = resolve_to_manifest(&profile, &workdir)?;
+        let manifest = resolve_to_manifest(&profile, &workdir, assigned_policy.as_ref())?;
         let json = manifest.to_json()?;
         println!("{json}");
         return Ok(());
@@ -966,6 +1012,13 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
             theme::fg(if elev { "enabled" } else { "disabled" }, t.text)
         );
     }
+    if let Some(enabled) = profile.security.session_socket_auth {
+        println!(
+            "  {} {}",
+            theme::fg("Session socket authentication:", t.subtext),
+            theme::fg(if enabled { "enabled" } else { "disabled" }, t.text)
+        );
+    }
     if let Some(policy) = profile.security.wsl2_proxy_policy {
         println!(
             "  {} {}",
@@ -979,6 +1032,27 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
             theme::fg("Linux AF_UNIX mediation:", t.subtext),
             theme::fg(&format!("{mode:?}"), t.text)
         );
+    }
+
+    // Session lifecycle hooks. These are merged through `extends`, so show
+    // the resolved before/after values rather than the profile's raw input.
+    if profile.session_hooks.before.is_some() || profile.session_hooks.after.is_some() {
+        println!();
+        println!("  {}", theme::fg("Session hooks:", t.subtext).bold());
+        for (name, hook) in [
+            ("before", profile.session_hooks.before.as_ref()),
+            ("after", profile.session_hooks.after.as_ref()),
+        ] {
+            if let Some(hook) = hook {
+                println!(
+                    "    {}: {}{}",
+                    theme::fg(name, t.subtext),
+                    theme::fg(&hook.script.display().to_string(), t.text),
+                    hook.timeout_secs
+                        .map_or_else(String::new, |timeout| { format!(" (timeout: {timeout}s)") })
+                );
+            }
+        }
     }
 
     // Filesystem
@@ -1049,7 +1123,14 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
                 .iter()
                 .map(|e| match e {
                     profile::AllowDomainEntry::Plain(s) => s.clone(),
-                    profile::AllowDomainEntry::WithEndpoints { domain, endpoints } => {
+                    profile::AllowDomainEntry::WithEndpoints {
+                        domain,
+                        endpoint_policy: Some(_),
+                        ..
+                    } => format!("{} (endpoint policy)", domain),
+                    profile::AllowDomainEntry::WithEndpoints {
+                        domain, endpoints, ..
+                    } => {
                         format!("{} ({} endpoint rules)", domain, endpoints.len())
                     }
                 })
@@ -1130,6 +1211,25 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
         }
     }
 
+    // Command policies (merged command-mediation configuration).
+    if let Some(cp) = &profile.command_policies
+        && (!cp.commands.is_empty() || cp.has_non_command_fields())
+    {
+        println!();
+        println!("  {}", theme::fg("Command policies:", t.subtext).bold());
+        for name in cp.commands.keys() {
+            println!("    {}", theme::fg(name, t.text));
+        }
+        println!();
+        println!(
+            "  {}",
+            theme::fg(
+                "Hint: use --json for the full command_policies structure.",
+                t.yellow
+            )
+        );
+    }
+
     // Workdir
     if profile.workdir.access != WorkdirAccess::None {
         println!();
@@ -1155,6 +1255,43 @@ pub(crate) fn cmd_show(args: ProfileShowArgs) -> Result<()> {
                 theme::fg(g, t.text)
             );
         }
+    }
+
+    if let Some(show) = profile.show_approval_view {
+        println!();
+        println!(
+            "  {}  {}",
+            theme::fg("Remote approval view:", t.subtext).bold(),
+            theme::fg(if show { "on" } else { "off" }, t.text)
+        );
+    }
+
+    // Session recording
+    if let Some(recording) = profile
+        .session_recording
+        .as_ref()
+        .filter(|recording| recording.is_enabled())
+    {
+        let mut parts = vec![if recording.required == Some(true) {
+            "required".to_string()
+        } else {
+            "on".to_string()
+        }];
+        if recording.input == Some(crate::profile::SessionRecordingInput::Off) {
+            parts.push("input off".to_string());
+        }
+        if let Some(max_bytes) = recording.max_bytes {
+            parts.push(format!("max {max_bytes} bytes"));
+        }
+        if let Some(file) = recording.file.as_deref() {
+            parts.push(format!("file {file}"));
+        }
+        println!();
+        println!(
+            "  {}  {}",
+            theme::fg("Session recording:", t.subtext).bold(),
+            theme::fg(&parts.join(", "), t.text)
+        );
     }
 
     // Open URLs
@@ -1241,6 +1378,9 @@ fn profile_to_json(
     // Serialize with the right rename_all annotations, so values render as
     // snake_case (`isolated`, `allow_same_sandbox`, …).
     let mut security = serde_json::Map::new();
+    if let Some(enabled) = profile.security.session_socket_auth {
+        security.insert("session_socket_auth".into(), serde_json::json!(enabled));
+    }
     if let Some(v) = profile.security.signal_mode {
         security.insert("signal_mode".into(), serde_json::json!(v));
     }
@@ -1262,8 +1402,7 @@ fn profile_to_json(
         val["linux"] = serde_json::json!({ "af_unix_mediation": v });
     }
 
-    // Filesystem (canonical schema). Legacy keys deserialize into these fields
-    // via `deprecated_schema::LegacyPolicyPatch` before reaching `Profile`.
+    // Filesystem (canonical schema).
     val["filesystem"] = serde_json::json!({
         "allow": profile.filesystem.allow,
         "read": profile.filesystem.read,
@@ -1321,6 +1460,13 @@ fn profile_to_json(
         "exclude_globs": profile.rollback.exclude_globs,
     });
 
+    if let Some(recording) = profile.session_recording.as_ref() {
+        val["session_recording"] = serde_json::json!(recording);
+    }
+    if let Some(show) = profile.show_approval_view {
+        val["show_approval_view"] = serde_json::json!(show);
+    }
+
     // Env credentials
     if !profile.env_credentials.mappings.is_empty() {
         val["env_credentials"] = serde_json::json!(profile.env_credentials.mappings);
@@ -1346,6 +1492,10 @@ fn profile_to_json(
         val["hooks"] = serde_json::Value::Object(hooks);
     }
 
+    if profile.session_hooks.before.is_some() || profile.session_hooks.after.is_some() {
+        val["session_hooks"] = serde_json::json!(profile.session_hooks);
+    }
+
     // Open URLs
     if let Some(ref urls) = profile.open_urls {
         val["open_urls"] = serde_json::json!({
@@ -1367,6 +1517,13 @@ fn profile_to_json(
         val["unsafe_macos_seatbelt_rules"] = serde_json::json!(profile.unsafe_macos_seatbelt_rules);
     }
 
+    // Resolved command-mediation configuration (merged through extends).
+    if let Some(ref cp) = profile.command_policies
+        && let Ok(v) = serde_json::to_value(cp)
+    {
+        val["command_policies"] = v;
+    }
+
     val
 }
 
@@ -1376,8 +1533,9 @@ fn profile_to_json(
 
 #[allow(deprecated)] // reads commands.{allow,deny} (deprecated v0.33.0)
 pub(crate) fn cmd_diff(args: ProfileDiffArgs) -> Result<()> {
-    let p1 = profile::load_profile_no_migrate(&args.profile1)?;
-    let p2 = profile::load_profile_no_migrate(&args.profile2)?;
+    let inspection = Inspection::default();
+    let (p1, _) = inspection.named(&args.profile1, &[])?;
+    let (p2, _) = inspection.named(&args.profile2, &[])?;
 
     if args.json {
         let val = diff_to_json(&args.profile1, &args.profile2, &p1, &p2);
@@ -1485,6 +1643,12 @@ pub(crate) fn cmd_diff(args: ProfileDiffArgs) -> Result<()> {
     }
 
     // Security scalar fields
+    any_diff |= diff_scalar_option(
+        "session_socket_auth",
+        &p1.security.session_socket_auth.map(|v| v.to_string()),
+        &p2.security.session_socket_auth.map(|v| v.to_string()),
+        t,
+    );
     any_diff |= diff_scalar_option(
         "capability_elevation",
         &p1.security.capability_elevation.map(|v| format!("{v}")),
@@ -1937,6 +2101,18 @@ pub(crate) fn cmd_diff(args: ProfileDiffArgs) -> Result<()> {
                     new.env_var
                 );
             }
+            if old.phantom_format != new.phantom_format {
+                println!(
+                    "      {} phantom_format: {:?}",
+                    theme::fg("-", t.red),
+                    old.phantom_format
+                );
+                println!(
+                    "      {} phantom_format: {:?}",
+                    theme::fg("+", t.green),
+                    new.phantom_format
+                );
+            }
         }
     }
 
@@ -2041,6 +2217,11 @@ fn diff_to_json(name1: &str, name2: &str, p1: &Profile, p2: &Profile) -> serde_j
             "profile1": p1.security.capability_elevation,
             "profile2": p2.security.capability_elevation,
             "changed": p1.security.capability_elevation != p2.security.capability_elevation,
+        },
+        "session_socket_auth": {
+            "profile1": p1.security.session_socket_auth,
+            "profile2": p2.security.session_socket_auth,
+            "changed": p1.security.session_socket_auth != p2.security.session_socket_auth,
         },
         "wsl2_proxy_policy": {
             "profile1": p1.security.wsl2_proxy_policy,
@@ -2280,6 +2461,12 @@ fn diff_custom_credentials_json(
                 serde_json::json!({"profile1": old.env_var, "profile2": new.env_var}),
             );
         }
+        if old.phantom_format != new.phantom_format {
+            detail.insert(
+                "phantom_format".into(),
+                serde_json::json!({"profile1": old.phantom_format, "profile2": new.phantom_format}),
+            );
+        }
         changed_details.insert((*k).clone(), serde_json::Value::Object(detail));
     }
 
@@ -2318,7 +2505,7 @@ fn classify_profile_error(e: &NonoError) -> &'static str {
 /// types `nono profile validate claude-docs` arrives here with the bare
 /// name. We mirror the same precedence as `--profile`: the literal path
 /// wins if it exists, otherwise look up the user profile dir, then the
-/// installed pack store, then the `.json` form of the bare name. If
+/// an exact fully-qualified installed package. If
 /// nothing matches, return the original input so the existing
 /// not-found error path produces a readable message.
 fn resolve_validate_target(input: &std::path::Path) -> std::path::PathBuf {
@@ -2336,7 +2523,7 @@ fn resolve_validate_target(input: &std::path::Path) -> std::path::PathBuf {
     {
         return p;
     }
-    if let Some((p, _)) = profile::find_pack_store_profile(name) {
+    if let Some((p, _)) = profile::find_installed_package_profile(name) {
         return p;
     }
     input.to_path_buf()
@@ -2356,7 +2543,6 @@ fn resolve_validate_draft_target(input: &std::path::Path) -> Result<std::path::P
 }
 
 pub(crate) fn cmd_validate(args: ProfileValidateArgs) -> Result<()> {
-    let pol = policy::load_embedded_policy()?;
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -2380,15 +2566,17 @@ pub(crate) fn cmd_validate(args: ProfileValidateArgs) -> Result<()> {
     // matches exactly the number of deprecation lines printed — no
     // dedupe or state walking required.
     let guard = crate::deprecation_warnings::WarningCounterGuard::begin();
-    let profile = match profile::load_profile_from_path(&target_path) {
-        Ok(p) => Some(p),
+    let inspection = Inspection::default();
+    let (profile, assigned_policy) = match inspection.path(&target_path) {
+        Ok((p, policy)) => (Some(p), policy),
         Err(e) => {
             let label = classify_profile_error(&e);
             errors.push(format!("{}: {}", label, e));
-            None
+            (None, None)
         }
     };
     let deprecation_count = guard.finish();
+    let pol = policy_for_inspection(assigned_policy.as_ref())?;
 
     if let Some(ref profile) = profile {
         // Step 2: Check group references
@@ -2564,8 +2752,12 @@ pub(crate) fn cmd_promote(args: ProfilePromoteArgs) -> Result<()> {
             raw_profile.meta.name, args.name
         )));
     }
-    let resolved_profile = profile::resolve_and_finalize_profile(raw_profile)?;
-    validate_promote_profile(&resolved_profile)?;
+    let inspection = Inspection::default();
+    let (resolved_profile, assigned_policy) = inspection.draft(raw_profile)?;
+    validate_promote_profile(
+        &resolved_profile,
+        policy_for_inspection(assigned_policy.as_ref())?.as_ref(),
+    )?;
 
     let target_exists = regular_file_exists(&target_path, "target profile")?;
     let current_bytes = if target_exists {
@@ -2585,7 +2777,7 @@ pub(crate) fn cmd_promote(args: ProfilePromoteArgs) -> Result<()> {
     }
 
     if let Some(current) = current_bytes.as_deref() {
-        verify_base_hash(&base_path, current)?;
+        verify_or_infer_base_hash(&base_path, current)?;
     }
 
     print_promote_diff(&args.name, current_bytes.as_deref(), &draft_bytes);
@@ -2610,8 +2802,7 @@ pub(crate) fn cmd_promote(args: ProfilePromoteArgs) -> Result<()> {
     Ok(())
 }
 
-fn validate_promote_profile(profile: &Profile) -> Result<()> {
-    let pol = policy::load_embedded_policy()?;
+fn validate_promote_profile(profile: &Profile, pol: &policy::Policy) -> Result<()> {
     let mut errors = Vec::new();
 
     for group_name in &profile.groups.include {
@@ -2657,15 +2848,38 @@ fn reserved_profile_source(name: &str) -> Result<Option<&'static str>> {
     if pol.profiles.contains_key(name) {
         return Ok(Some("built-in"));
     }
-    if profile::find_pack_store_profile(name).is_some() {
+    if profile::find_installed_package_profile(name).is_some() {
         return Ok(Some("installed pack"));
     }
     Ok(None)
 }
 
-fn verify_base_hash(base_path: &Path, current_bytes: &[u8]) -> Result<()> {
-    let base_bytes = read_regular_file(base_path, "profile draft base hash")?;
-    let provided = std::str::from_utf8(&base_bytes)
+fn verify_or_infer_base_hash(base_path: &Path, current_bytes: &[u8]) -> Result<()> {
+    // Single open: do not exists-check then read. A concurrent swap to a
+    // symlink, or a vanish between check and use, must fail closed.
+    match read_regular_file(base_path, "profile draft base hash") {
+        Ok(base_bytes) => verify_base_hash_bytes(base_path, &base_bytes, current_bytes),
+        Err(NonoError::ProfileRead { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            // Agents often write only the draft JSON. Infer the baseline from
+            // the live profile so promote can still show a diff; staleness
+            // relative to an older draft-time snapshot cannot be proven.
+            eprintln!(
+                "{} missing {}; treating the current profile as the draft baseline. \
+                 Concurrent edits to the live profile since the draft was written cannot be detected. \
+                 To pin a baseline next time, write the live profile SHA-256 hex to that path.",
+                prefix(),
+                base_path.display()
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_base_hash_bytes(base_path: &Path, base_bytes: &[u8], current_bytes: &[u8]) -> Result<()> {
+    let provided = std::str::from_utf8(base_bytes)
         .map_err(|e| NonoError::ProfileParse(format!("base hash is not UTF-8: {e}")))?
         .trim();
     if provided.len() != 64 || !provided.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -2692,10 +2906,9 @@ fn read_regular_file(path: &Path, label: &str) -> Result<Vec<u8>> {
     {
         options.custom_flags(nix::libc::O_NOFOLLOW);
     }
-    let mut file = options.open(path).map_err(|e| NonoError::ProfileRead {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
+    let mut file = options
+        .open(path)
+        .map_err(|e| profile_file_open_error(path, label, e))?;
     let metadata = file.metadata().map_err(|e| NonoError::ProfileRead {
         path: path.to_path_buf(),
         source: e,
@@ -2713,6 +2926,20 @@ fn read_regular_file(path: &Path, label: &str) -> Result<Vec<u8>> {
             source: e,
         })?;
     Ok(bytes)
+}
+
+fn profile_file_open_error(path: &Path, label: &str, error: std::io::Error) -> NonoError {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(nix::libc::ELOOP) {
+        return NonoError::ProfileParse(format!(
+            "{label} must not be a symlink: {}",
+            path.display()
+        ));
+    }
+    NonoError::ProfileRead {
+        path: path.to_path_buf(),
+        source: error,
+    }
 }
 
 fn regular_file_exists(path: &Path, label: &str) -> Result<bool> {
@@ -2854,6 +3081,13 @@ fn emit_deprecation_summary(count: usize) {
 // Profile → Manifest compilation
 // ---------------------------------------------------------------------------
 
+fn policy_for_inspection(assigned: Option<&policy::Policy>) -> Result<Cow<'_, policy::Policy>> {
+    match assigned {
+        Some(policy) => Ok(Cow::Borrowed(policy)),
+        None => policy::load_embedded_policy().map(Cow::Owned),
+    }
+}
+
 /// Compile a resolved profile into a capability manifest.
 ///
 /// This produces a fully-resolved, portable manifest with absolute paths.
@@ -2862,8 +3096,15 @@ fn emit_deprecation_summary(count: usize) {
 fn resolve_to_manifest(
     prof: &Profile,
     workdir: &std::path::Path,
+    assigned_policy: Option<&policy::Policy>,
 ) -> Result<nono::manifest::CapabilityManifest> {
     use nono::manifest;
+
+    if prof.security.session_socket_auth == Some(true) {
+        return Err(NonoError::ConfigParse(
+            "session_socket_auth is CLI policy and cannot be represented in a capability manifest; use --profile to preserve it".to_string(),
+        ));
+    }
 
     // Helper: expand a path template and convert to string for the manifest
     let expand = |tmpl: &str| -> Result<String> {
@@ -2915,7 +3156,7 @@ fn resolve_to_manifest(
     // commands. Groups are the primary source of system read paths, deny
     // rules, and dangerous command blocks. Without this, the exported
     // manifest is weaker than the profile.
-    let loaded_policy = policy::load_embedded_policy()?;
+    let loaded_policy = policy_for_inspection(assigned_policy)?;
     let mut scratch_caps = nono::CapabilitySet::new();
     let resolved_groups =
         policy::resolve_groups(&loaded_policy, &prof.groups.include, &mut scratch_caps)?;
@@ -3029,14 +3270,32 @@ fn resolve_to_manifest(
         manifest::NetworkMode::Unrestricted
     };
 
+    // Manifest export of network endpoints is left as is here; it already has
+    // known gaps. The manifest has no deny or approve rules, so entries with
+    // endpoint_policy are rejected rather than exported partially.
+    if let Some(entry) = prof.network.allow_domain.iter().find(|e| {
+        matches!(
+            e,
+            profile::AllowDomainEntry::WithEndpoints {
+                endpoint_policy: Some(_),
+                ..
+            }
+        )
+    }) {
+        return Err(NonoError::ProfileParse(format!(
+            "allow_domain entry '{}' uses endpoint_policy, which a capability manifest cannot represent",
+            entry.domain()
+        )));
+    }
+
     let manifest_endpoints: Vec<manifest::NetworkEndpoint> = prof
         .network
         .allow_domain
         .iter()
         .filter_map(|e| match e {
-            profile::AllowDomainEntry::WithEndpoints { domain, endpoints }
-                if !endpoints.is_empty() =>
-            {
+            profile::AllowDomainEntry::WithEndpoints {
+                domain, endpoints, ..
+            } if !endpoints.is_empty() => {
                 let host: manifest::NetworkEndpointHost = domain.as_str().try_into().ok()?;
                 let rules = endpoints
                     .iter()
@@ -3184,6 +3443,12 @@ fn resolve_to_manifest(
             })
             .collect::<Result<Vec<_>>>()?;
 
+        if cred.phantom_format.is_some() {
+            eprintln!(
+                "warning: custom credential '{name}': `phantom_format` is not representable in the capability manifest and was omitted"
+            );
+        }
+
         credentials.push(manifest::Credential {
             name: name
                 .parse()
@@ -3278,9 +3543,55 @@ fn make_fs_grant(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn test_diff_custom_credentials_json_reports_phantom_format() {
+        let base: profile::CustomCredentialDef = serde_json::from_str(
+            r#"{"upstream":"https://api.github.com","credential_key":"k","env_var":"GH_TOKEN"}"#,
+        )
+        .unwrap();
+        let formatted = profile::CustomCredentialDef {
+            phantom_format: Some("ghp_{}".to_string()),
+            ..base.clone()
+        };
+        let old = std::collections::HashMap::from([("github".to_string(), base)]);
+        let new = std::collections::HashMap::from([("github".to_string(), formatted)]);
+        let diff = diff_custom_credentials_json(&old, &new);
+        assert_eq!(
+            diff["changed"]["github"]["phantom_format"],
+            serde_json::json!({"profile1": null, "profile2": "ghp_{}"})
+        );
+    }
     use super::*;
     use crate::profile::Profile;
     use std::path::PathBuf;
+
+    #[test]
+    fn session_socket_auth_survives_profile_show_and_cannot_be_lost_in_manifest_export() {
+        for enabled in [None, Some(false), Some(true)] {
+            let mut profile = Profile::default();
+            profile.security.session_socket_auth = enabled;
+            let shown = profile_to_json("test", &profile, &None);
+            let restored: profile::SecurityConfig =
+                serde_json::from_value(shown["security"].clone()).expect("shown security settings");
+            assert_eq!(restored.session_socket_auth, enabled);
+            let manifest = resolve_to_manifest(&profile, std::path::Path::new("/tmp"), None);
+            if enabled == Some(true) {
+                assert!(
+                    manifest
+                        .expect_err("manifest cannot preserve authentication")
+                        .to_string()
+                        .contains("session_socket_auth")
+                );
+            } else {
+                assert!(
+                    manifest.is_ok(),
+                    "default manifest export remains compatible"
+                );
+            }
+        }
+    }
 
     /// The profile authoring guide is compiled into the binary and surfaced
     /// via `nono profile guide`. It must not instruct users to run the
@@ -3675,9 +3986,8 @@ mod tests {
         assert!(!minimal_obj.contains_key("network"));
         assert!(!minimal_obj.contains_key("hooks"));
 
-        // Full filesystem has all canonical fields, including the new
-        // `deny` and `bypass_protection` (canonical replacements for the
-        // legacy `policy` patch — see deprecated_schema.rs).
+        // Full filesystem has all canonical fields, including `deny` and
+        // `bypass_protection`.
         let full_fs = full_obj["filesystem"].as_object().expect("fs object");
         assert!(full_fs.contains_key("write"));
         assert!(full_fs.contains_key("allow_file"));
@@ -3918,6 +4228,65 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
+    fn profile_to_json_includes_merged_command_policies()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("base.json"),
+            r#"{
+                "meta": { "name": "base" },
+                "command_policies": {
+                    "commands": {
+                        "git": {
+                            "can_use": ["node"]
+                        }
+                    }
+                }
+            }"#,
+        )?;
+        let child_path = dir.path().join("child.json");
+        std::fs::write(
+            &child_path,
+            r#"{
+                "extends": "base",
+                "meta": { "name": "child" },
+                "command_policies": {
+                    "commands": {
+                        "node": {},
+                        "npm": {}
+                    }
+                }
+            }"#,
+        )?;
+
+        let profile = profile::load_profile_from_path(&child_path)?;
+        let value = profile_to_json("child", &profile, &Some(vec!["base".to_string()]));
+
+        let commands = value["command_policies"]["commands"]
+            .as_object()
+            .expect("command_policies.commands object");
+        assert!(
+            commands.contains_key("git"),
+            "merged profile should inherit git"
+        );
+        assert!(
+            commands.contains_key("node"),
+            "merged profile should include node"
+        );
+        assert!(
+            commands.contains_key("npm"),
+            "merged profile should include npm"
+        );
+        assert_eq!(
+            commands["git"]["can_use"],
+            serde_json::json!(["node"]),
+            "child should inherit base git.can_use"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_diff_shows_differences() {
         let p1 = profile::load_profile("default").expect("default should load");
         let p2 = profile::load_profile("linux-host-compat").expect("linux-host-compat should load");
@@ -4049,6 +4418,49 @@ mod tests {
     }
 
     #[test]
+    fn promote_existing_profile_infers_missing_base_hash() {
+        let _guard = match crate::test_env::ENV_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let xdg = dir.path().join("config");
+        std::fs::create_dir_all(&xdg).expect("create xdg");
+        let xdg_str = xdg.to_str().expect("utf8 xdg");
+        let _env = crate::test_env::EnvVarGuard::set_all(&[("XDG_CONFIG_HOME", xdg_str)]);
+
+        let profiles_dir = profile::user_profile_dir().expect("profile dir");
+        let draft_dir = profile::user_profile_draft_dir().expect("draft dir");
+        std::fs::create_dir_all(&profiles_dir).expect("create profiles");
+        std::fs::create_dir_all(&draft_dir).expect("create drafts");
+
+        let target = profile::get_user_profile_path("agent-local").expect("target path");
+        let old = b"{\n  \"meta\": { \"name\": \"agent-local\" },\n  \"filesystem\": { \"read\": [\"/tmp\"] }\n}\n";
+        std::fs::write(&target, old).expect("write target");
+        let draft = profile::get_user_profile_draft_path("agent-local").expect("draft path");
+        std::fs::write(
+            &draft,
+            "{\n  \"meta\": { \"name\": \"agent-local\" },\n  \"filesystem\": { \"read\": [\"/var/tmp\"] }\n}\n",
+        )
+        .expect("write draft");
+
+        // No .base file: promote should still succeed using the live profile as baseline.
+        let result = cmd_promote(ProfilePromoteArgs {
+            name: "agent-local".to_string(),
+            diff: false,
+            yes: true,
+            help: None,
+        });
+        assert!(
+            result.is_ok(),
+            "promote without .base should succeed: {result:?}"
+        );
+        let promoted = std::fs::read_to_string(&target).expect("read promoted");
+        assert!(promoted.contains("/var/tmp"));
+        assert!(!draft.exists(), "draft should be removed after promote");
+    }
+
+    #[test]
     fn promote_existing_profile_requires_matching_base_hash() {
         let _guard = match crate::test_env::ENV_LOCK.lock() {
             Ok(guard) => guard,
@@ -4075,19 +4487,23 @@ mod tests {
         )
         .expect("write draft");
 
-        let missing_base = cmd_promote(ProfilePromoteArgs {
+        let base = profile::get_user_profile_draft_base_path("agent-local").expect("base path");
+        std::fs::write(&base, "0".repeat(64)).expect("write mismatched base");
+        let mismatched = cmd_promote(ProfilePromoteArgs {
             name: "agent-local".to_string(),
             diff: false,
             yes: true,
             help: None,
         });
-        assert!(
-            missing_base.is_err(),
-            "existing profile promote must require .base"
-        );
+        assert!(mismatched.is_err(), "mismatched .base must still fail");
 
-        let base = profile::get_user_profile_draft_base_path("agent-local").expect("base path");
-        std::fs::write(&base, sha256_hex(old)).expect("write base");
+        std::fs::write(&base, sha256_hex(old)).expect("write matching base");
+        // Re-write draft (previous promote attempt did not consume it on error).
+        std::fs::write(
+            &draft,
+            "{\n  \"meta\": { \"name\": \"agent-local\" },\n  \"filesystem\": { \"read\": [\"/var/tmp\"] }\n}\n",
+        )
+        .expect("rewrite draft");
         let result = cmd_promote(ProfilePromoteArgs {
             name: "agent-local".to_string(),
             diff: false,
@@ -4097,6 +4513,40 @@ mod tests {
         assert!(result.is_ok(), "promote should succeed: {result:?}");
         let promoted = std::fs::read_to_string(&target).expect("read promoted");
         assert!(promoted.contains("/var/tmp"));
+    }
+
+    #[test]
+    fn verify_or_infer_base_hash_infers_when_file_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("agent-local.base");
+        let result = verify_or_infer_base_hash(&missing, b"current-profile");
+        assert!(
+            result.is_ok(),
+            "missing base file should infer the live profile: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_or_infer_base_hash_rejects_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let referent = dir.path().join("real.base");
+        std::fs::write(&referent, "0".repeat(64)).expect("write referent");
+        let link = dir.path().join("agent-local.base");
+        std::os::unix::fs::symlink(&referent, &link).expect("symlink");
+        let err = verify_or_infer_base_hash(&link, b"current-profile")
+            .expect_err("symlink base must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("symlink"), "expected symlink error, got {msg}");
+    }
+
+    #[test]
+    fn verify_or_infer_base_hash_accepts_matching_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let current = b"live-profile-bytes";
+        let base = dir.path().join("agent-local.base");
+        std::fs::write(&base, sha256_hex(current)).expect("write hash");
+        verify_or_infer_base_hash(&base, current).expect("matching regular file should pass");
     }
 
     #[test]

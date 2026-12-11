@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 const STYLES: Styles = Styles::plain().header(Style::new().bold());
+const COMMAND_HELP: &str = "{about}\n\n\x1b[1mUSAGE\x1b[0m\n  {usage}\n\n{all-args}\n{after-help}";
 
 /// nono - The opposite of YOLO
 ///
@@ -41,14 +42,18 @@ const STYLES: Styles = Styles::plain().header(Style::new().bold());
   stop       Stop a running sandbox session
   detach     Detach from an interactive runtime session
   attach     Attach to a detached runtime session
-  connect    Connect this terminal to a session hosted by nono-console
   logs       View runtime session event logs
   inspect    Show detailed runtime session state
+  replay     Play a session's terminal recording back
+  transcript Print a session's terminal recording as text
   session    Manage runtime session storage
   rollback   Manage rollback sessions (browse, restore, cleanup)
-  audit      View audit trail of sandboxed commands
-  platform   Enroll with and inspect an audit control plane
   trust      Manage file trust and attestation
+
+\x1b[1mPLATFORM & AUDIT\x1b[0m
+  platform   Manage sign-in, tenants, and device enrollment
+  remote     Launch, list, and connect to remote sessions
+  audit      Inspect local audit evidence and delivery
 
 \x1b[1mPACKS\x1b[0m
   pull       Install a signed nono pack from the registry
@@ -181,7 +186,7 @@ pub enum Commands {
     Wrap(Box<WrapArgs>),
 
     // ── Exploration & debugging ─────────────────────────────────────────
-    /// Check why filesystem, network, scope, or command access would be allowed or denied
+    /// Check why filesystem, Unix socket, network, scope, or command access would be allowed or denied
     #[command(help_template = "\
 {about}
 
@@ -194,18 +199,19 @@ pub enum Commands {
   nono why --path ~/.ssh --op read             # Check if ~/.ssh is readable
   nono why --path ./src --op write --allow .   # Check with capability context
   nono why --json --path ~/.aws --op read      # JSON output for agents
+  nono why --unix-socket /run/docker.sock      # Query pathname Unix socket connect access
   nono why --host api.openai.com --port 443    # Query network access
   nono why --self --path /var --op write       # Inside sandbox, query own capabilities
   nono why --profile gh --command gh -- issue comment 1052
-                                                # Query ETI command argv policy
+                                                # Query command-policy argv rules
 
-\x1b[1mETI TOOL DENIALS\x1b[0m
-  `nono why --command <cmd> -- <args...>` diagnoses tool-sandbox argv policy.
+\x1b[1mCOMMAND-POLICY DENIALS\x1b[0m
+  `nono why --command <cmd> -- <args...>` diagnoses command-policy argv rules.
   A message like:
 
-    nono: tool-sandbox denied gh: Command 'gh' is blocked: agents may read issues but not comment on them
+    nono: command policy denied gh: Command 'gh' is blocked: agents may read issues but not comment on them
 
-  is an ephemeral tool invocation command-policy denial from
+  is a command-policy denial from
   command_policies.commands.<name>.from.<caller>.invocation_policy. If the
   command uses proxy credentials, also check endpoint_policy for HTTP method
   and path rules.
@@ -227,6 +233,7 @@ pub enum Commands {
   nono proxy --port 8080 --no-auth             # Open loopback proxy (no token required)
   nono proxy --allow-domain github.com         # Allowlist a host
   nono proxy --profile my-profile              # Load network settings from a profile
+  nono proxy -p default --extends extra-domains # Compose profile layers for this run
 ")]
     Proxy(Box<ProxyArgs>),
 
@@ -269,7 +276,7 @@ pub enum Commands {
 ")]
     Audit(AuditArgs),
 
-    /// Enroll with and inspect an audit control plane
+    /// Manage sign-in, tenants, and device enrollment
     #[command(subcommand_help_heading = "COMMANDS", disable_help_subcommand = true)]
     #[command(help_template = "\
 {about}
@@ -280,11 +287,19 @@ pub enum Commands {
 {all-args}
 {after-help}")]
     #[command(after_help = "\x1b[1mEXAMPLES\x1b[0m
-  nono platform enroll --url https://nono.example.com --token \"$TOKEN\"
+  nono platform login --url https://nono.example.com
+  nono platform tenant use acme
   nono platform status
   nono platform status --json
 ")]
     Platform(PlatformArgs),
+
+    /// Launch, list, and connect to remote sessions
+    #[command(help_template = COMMAND_HELP, subcommand_help_heading = "COMMANDS", disable_help_subcommand = true)]
+    #[command(
+        after_help = "EXAMPLES:\n  nono remote run --agent claude --workspace project\n  nono remote list\n  nono remote connect"
+    )]
+    Remote(RemoteArgs),
 
     /// Manage file trust and attestation
     #[command(subcommand_help_heading = "COMMANDS", disable_help_subcommand = true)]
@@ -308,7 +323,7 @@ pub enum Commands {
 ")]
     Trust(TrustArgs),
 
-    /// List local or remote sandboxed sessions
+    /// List local sandboxed sessions
     #[command(help_template = "\
 {about}
 
@@ -323,12 +338,6 @@ pub enum Commands {
 
     # Show all sessions (including exited)
     nono ps --all
-
-    # Show sessions hosted by the enrolled tenant's nono-console
-    nono ps --remote
-
-    # Show all remote sessions as JSON
-    nono ps --remote --all --json
 
     # JSON output
     nono ps --json
@@ -407,29 +416,6 @@ IN-BAND DETACH:
     )]
     Attach(AttachArgs),
 
-    /// Connect this terminal to a session hosted by nono-console
-    #[command(
-        help_template = "\
-{about}
-
-\x1b[1mUSAGE\x1b[0m
-  nono connect [session|url] [flags]
-
-{all-args}
-{after-help}",
-        after_help = "EXAMPLES:
-    # Discover the enrolled tenant's console, list live sessions, then choose one
-    nono connect
-
-    # Attach directly by global session ID
-    nono connect local:host:abc123
-
-    # Escape hatch: use a complete WebSocket attach URL
-    nono connect wss://console.example.com/api/v1/sessions/local:host:abc123/terminal
-"
-    )]
-    Connect(ConnectArgs),
-
     /// View event log for a session
     #[command(help_template = "\
 {about}
@@ -475,27 +461,45 @@ IN-BAND DETACH:
 ")]
     Inspect(InspectArgs),
 
-    /// Clean up old session files
+    /// Play a session's terminal recording back
     #[command(help_template = "\
 {about}
 
 \x1b[1mUSAGE\x1b[0m
-  nono prune [flags]
+  nono replay [flags] <session>
 
 {all-args}
 {after-help}")]
     #[command(after_help = "EXAMPLES:
-    # Preview what would be cleaned
-    nono prune --dry-run
+    # Replay a recorded session
+    nono replay a3f7c2
 
-    # Remove sessions older than 7 days
-    nono prune --older-than 7
+    # Twice as fast, with pauses capped at 2 seconds
+    nono replay --speed 2 --idle-limit 2 a3f7c2
 
-    # Keep only 10 most recent sessions
-    nono prune --keep 10
+    # Start 90 seconds in, or at the first suspend
+    nono replay --from 1:30 a3f7c2
+    nono replay --from suspended a3f7c2
 ")]
-    #[command(hide = true)]
-    Prune(PruneArgs),
+    Replay(ReplayArgs),
+
+    /// Print a session's terminal recording as readable text
+    #[command(help_template = "\
+{about}
+
+\x1b[1mUSAGE\x1b[0m
+  nono transcript [flags] <session>
+
+{all-args}
+{after-help}")]
+    #[command(after_help = "EXAMPLES:
+    # Readable text
+    nono transcript a3f7c2
+
+    # Structured entries
+    nono transcript --format json a3f7c2
+")]
+    Transcript(TranscriptArgs),
 
     /// Manage runtime session storage
     #[command(subcommand_help_heading = "COMMANDS")]
@@ -515,30 +519,6 @@ IN-BAND DETACH:
     Session(SessionArgs),
 
     // ── Policy & profiles ────────────────────────────────────────────────
-    /// [deprecated] Use 'nono profile' instead
-    #[command(subcommand_help_heading = "COMMANDS")]
-    #[command(help_template = "\
-{about}
-
-\x1b[1mUSAGE\x1b[0m
-  nono policy <command>
-
-\x1b[1mNOTE\x1b[0m
-  These commands are deprecated. Use the corresponding 'nono profile'
-  form; every invocation of 'nono policy <sub>' prints a deprecation
-  warning to stderr.
-
-{all-args}
-{after-help}")]
-    #[command(after_help = "\x1b[1mEXAMPLES\x1b[0m
-  nono policy groups        # deprecated -> use 'nono profile groups'
-  nono policy profiles      # deprecated -> use 'nono profile list'
-  nono policy show <name>   # deprecated -> use 'nono profile show <name>'
-  nono policy diff a b      # deprecated -> use 'nono profile diff a b'
-  nono policy validate <f>  # deprecated -> use 'nono profile validate <f>'
-")]
-    Policy(crate::deprecated_policy::PolicyArgs),
-
     /// Create, inspect, and compare nono profiles
     #[command(subcommand_help_heading = "COMMANDS")]
     #[command(help_template = "\
@@ -554,9 +534,9 @@ IN-BAND DETACH:
   nono profile init my-agent --extends default --groups deny_credentials
                                                # Extend an existing profile
   nono profile init my-agent --full            # Generate a full skeleton
-  nono profile list                            # List all profiles (built-in and user)
-  nono profile show claude-code                # Show a fully resolved profile
-  nono profile diff default claude-code        # Compare two profiles
+  nono profile list                            # List built-in, package, and user profiles
+  nono profile show nolabs-ai/claude            # Show an installed package profile
+  nono profile diff default nolabs-ai/claude    # Compare two profiles
   nono profile validate my-agent               # Validate a profile by name
   nono profile validate ~/my-profile.json      # Validate a profile file
   nono profile validate --draft my-profile     # Validate a profile draft
@@ -737,6 +717,10 @@ pub struct PullArgs {
     /// Copy project instructions into the current directory
     #[arg(long, help_heading = "OPTIONS")]
     pub init: bool,
+
+    /// Fetch verified pack files without applying wiring or project installation
+    #[arg(long, conflicts_with = "init", help_heading = "OPTIONS")]
+    pub fetch_only: bool,
 
     /// Print help
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
@@ -925,28 +909,17 @@ pub struct CompletionsArgs {
     pub help: Option<bool>,
 }
 
-// NOTE: `PolicyArgs`, `PolicyCommands`, and `Policy*Args` types that
-// backed `nono policy <sub>` now live in `crate::deprecated_policy`. They
-// share their inner arg shapes with `ProfileGroupsArgs` / `ProfileListArgs`
-// / `ProfileShowArgs` / `ProfileDiffArgs` / `ProfileValidateArgs` via
-// `pub use` aliases so there is no parallel set of types to keep in sync.
-
 #[derive(Parser, Debug)]
-#[command(disable_help_flag = true)]
 pub struct ProfileCmdArgs {
     #[command(subcommand)]
     pub command: ProfileCommands,
-
-    /// Print help
-    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
-    pub help: Option<bool>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum ProfileCommands {
     /// Generate a skeleton profile JSON file
     Init(ProfileInitArgs),
-    /// List all available profiles (built-in and user)
+    /// List all available profiles (built-in, package, and user)
     List(ProfileListArgs),
     /// Show a fully resolved profile
     Show(ProfileShowArgs),
@@ -1015,7 +988,7 @@ pub struct ProfileShowArgs {
     /// Show raw paths before expansion (e.g., $HOME instead of /Users/luke)
     #[arg(long)]
     pub raw: bool,
-    /// Output format: 'profile' (default) or 'manifest' (capability manifest JSON)
+    /// Output format: profile, manifest, or bundle (self-contained files)
     #[arg(long, value_enum, value_name = "FORMAT")]
     pub format: Option<ProfileShowFormat>,
 }
@@ -1024,6 +997,8 @@ pub struct ProfileShowArgs {
 pub enum ProfileShowFormat {
     Profile,
     Manifest,
+    /// File inventory and contents for platform signing; no files are executed.
+    Bundle,
 }
 
 #[derive(Parser, Debug)]
@@ -1090,6 +1065,12 @@ pub struct ProfileGroupsArgs {
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct SandboxArgs {
+    #[arg(skip)]
+    pub(crate) policy_inputs: crate::platform_policy::inputs::PolicyInputs,
+    #[arg(skip)]
+    pub(crate) managed_profile: Option<crate::profile::bundle::ManagedProfile>,
+    #[arg(skip)]
+    pub(crate) policy_session: Option<crate::platform_policy::PolicySession>,
     // ── Filesystem ───────────────────────────────────────────────────────
     /// Allow read+write access to a directory (recursive)
     #[arg(
@@ -1130,8 +1111,8 @@ pub struct SandboxArgs {
     /// If the path exists, implies --allow-file on the socket. If it
     /// does not yet exist (the typical bind(2) case), implies --allow
     /// on the parent directory so the kernel can create the socket
-    /// file. Prefer --allow-unix-socket-dir-bind for runtime-generated
-    /// filenames.
+    /// file. A covering deny therefore requires bypassing the parent.
+    /// Prefer --allow-unix-socket-dir-bind for runtime-generated filenames.
     #[arg(long, value_name = "SOCKET", help_heading = "FILESYSTEM")]
     pub allow_unix_socket_bind: Vec<PathBuf>,
 
@@ -1158,21 +1139,17 @@ pub struct SandboxArgs {
     #[arg(long, value_name = "DIR", help_heading = "FILESYSTEM")]
     pub allow_unix_socket_subtree_bind: Vec<PathBuf>,
 
-    /// Override a deny rule for a path. Pair with --allow/--read/--write grant
-    /// ALIAS(canonical="--bypass-protection", introduced="v0.41.0", remove_by="v1.0.0", issue="#594")
+    /// Override a deny rule. Pair with a filesystem or Unix socket grant
     #[arg(
         long = "bypass-protection",
-        alias = "override-deny",
         value_name = "PATH",
         help_heading = "FILESYSTEM"
     )]
     pub bypass_protection: Vec<PathBuf>,
 
     /// Suppress save-profile prompts for denials under this path. Does not grant access
-    /// ALIAS(canonical="--suppress-save-prompt", introduced="v0.52.0", remove_by="indefinite", issue="#875")
     #[arg(
         long = "suppress-save-prompt",
-        alias = "ignore-denied",
         value_name = "PATH",
         help_heading = "FILESYSTEM"
     )]
@@ -1188,10 +1165,8 @@ pub struct SandboxArgs {
 
     // ── Network ──────────────────────────────────────────────────────────
     /// Block outbound network access (allowed by default)
-    /// ALIAS(canonical="--block-net", introduced="v0.0.0", remove_by="indefinite", issue="#302")
     #[arg(
         long = "block-net",
-        alias = "net-block",
         conflicts_with = "allow_net",
         env = "NONO_BLOCK_NET",
         value_parser = clap::builder::BoolishValueParser::new(),
@@ -1201,10 +1176,8 @@ pub struct SandboxArgs {
     pub block_net: bool,
 
     /// Deprecated compatibility flag. Network is unrestricted by default.
-    /// ALIAS(canonical="--allow-net", introduced="v0.0.0", remove_by="indefinite", issue="#302")
     #[arg(
         long = "allow-net",
-        alias = "net-allow",
         env = "NONO_ALLOW_NET",
         value_parser = clap::builder::BoolishValueParser::new(),
         action = clap::ArgAction::SetTrue,
@@ -1234,11 +1207,8 @@ pub struct SandboxArgs {
     /// Add a domain to the proxy allowlist (repeatable).
     /// Use a plain hostname for unrestricted access, or a URL with a path glob
     /// to restrict to specific endpoints (e.g., https://github.com/org/**)
-    /// ALIAS(canonical="--allow-domain", introduced="v0.0.0", remove_by="indefinite", issue="#415")
     #[arg(
         long = "allow-domain",
-        alias = "allow-proxy",
-        alias = "proxy-allow",
         env = "NONO_ALLOW_DOMAIN",
         value_name = "DOMAIN_OR_URL",
         help_heading = "NETWORK"
@@ -1257,23 +1227,11 @@ pub struct SandboxArgs {
     pub deny_proxy: Vec<String>,
 
     /// Allow the sandboxed child to listen on a TCP port (repeatable)
-    /// ALIAS(canonical="--listen-port", introduced="v0.0.0", remove_by="indefinite", issue="#415")
-    #[arg(
-        long = "listen-port",
-        alias = "allow-bind",
-        value_name = "PORT",
-        help_heading = "NETWORK"
-    )]
+    #[arg(long = "listen-port", value_name = "PORT", help_heading = "NETWORK")]
     pub allow_bind: Vec<u16>,
 
     /// Allow bidirectional localhost TCP on a port: connect + listen (repeatable)
-    /// ALIAS(canonical="--open-port", introduced="v0.0.0", remove_by="indefinite", issue="#415")
-    #[arg(
-        long = "open-port",
-        alias = "allow-port",
-        value_name = "PORT",
-        help_heading = "NETWORK"
-    )]
+    #[arg(long = "open-port", value_name = "PORT", help_heading = "NETWORK")]
     pub allow_port: Vec<u16>,
 
     /// Allow outbound TCP connect to a specific port (repeatable; Linux Landlock V4+ only)
@@ -1285,10 +1243,8 @@ pub struct SandboxArgs {
     pub allow_connect_port: Vec<u16>,
 
     /// Chain outbound traffic through an upstream proxy (host:port)
-    /// ALIAS(canonical="--upstream-proxy", introduced="v0.0.0", remove_by="indefinite", issue="#415")
     #[arg(
         long = "upstream-proxy",
-        alias = "external-proxy",
         value_name = "HOST:PORT",
         env = "NONO_UPSTREAM_PROXY",
         help_heading = "NETWORK"
@@ -1296,10 +1252,8 @@ pub struct SandboxArgs {
     pub external_proxy: Option<String>,
 
     /// Route these domains direct instead of through the upstream proxy
-    /// ALIAS(canonical="--upstream-bypass", introduced="v0.0.0", remove_by="indefinite", issue="#415")
     #[arg(
         long = "upstream-bypass",
-        alias = "external-proxy-bypass",
         value_name = "DOMAIN",
         env = "NONO_UPSTREAM_BYPASS",
         value_delimiter = ',',
@@ -1336,10 +1290,8 @@ pub struct SandboxArgs {
 
     // ── Credentials ──────────────────────────────────────────────────────
     /// Inject credentials via reverse proxy for a service (repeatable)
-    /// ALIAS(canonical="--credential", introduced="v0.0.0", remove_by="v1.0.0", issue="#143")
     #[arg(
         long = "credential",
-        alias = "proxy-credential",
         env = "NONO_CREDENTIAL",
         value_name = "SERVICE",
         help_heading = "CREDENTIALS"
@@ -1404,6 +1356,16 @@ pub struct SandboxArgs {
     #[arg(long, help_heading = "OPTIONS")]
     pub allow_gpu: bool,
 
+    /// Refuse to start instead of warning when a filesystem grant overlaps a
+    /// directory on PATH. nono's own credential/browser brokers already
+    /// sanitize PATH before resolving anything by bare name, so this isn't
+    /// about protecting them — it's about the directory itself: once the
+    /// sandboxed process can plant a same-named binary there, anything else
+    /// on the host that later resolves that name (a shell, cron, another
+    /// tool) runs it with full privileges, outside nono entirely
+    #[arg(long, help_heading = "OPTIONS")]
+    pub strict_broker_path: bool,
+
     /// Linux sandbox enforcement mechanism [auto|landlock|external] (default: auto).
     ///
     /// auto     — Landlock plus a static seccomp baseline for restricted
@@ -1415,6 +1377,30 @@ pub struct SandboxArgs {
     #[cfg(target_os = "linux")]
     #[arg(long, help_heading = "OPTIONS", value_name = "POLICY")]
     pub sandbox_policy: Option<crate::profile::LinuxSandboxPolicy>,
+
+    /// Run the command in new Linux namespaces (opt-in, NEP-0004).
+    ///
+    /// Comma-separated list of: net, loopback, ipc, uts, mounts. Always adds a
+    /// user namespace. `loopback` (requires `net`) allows TCP bind/connect on
+    /// any port of the namespace's own loopback, for local dev servers and
+    /// tests. `mounts` masks host IPC endpoints ($XDG_RUNTIME_DIR, the D-Bus
+    /// system bus, container runtime sockets) and gives the session a private
+    /// /tmp; granted paths stay reachable through the masks.
+    /// `net` leaves only loopback; egress is possible only through the session
+    /// proxy, so it requires --block-net or a proxied network policy and cannot
+    /// be combined with direct-access grants (--open-port, --listen-port,
+    /// --allow-connect-port, network.no_proxy). Adds to any `linux.isolate`
+    /// set by the profile; it cannot remove it. Fails at startup if this host
+    /// cannot create the namespaces.
+    #[cfg(target_os = "linux")]
+    #[arg(
+        long,
+        help_heading = "OPTIONS",
+        value_name = "NAMESPACES",
+        value_enum,
+        value_delimiter = ','
+    )]
+    pub isolate: Vec<IsolateNamespace>,
 
     /// Allow HTTP/2 multiplexing for upstream proxy connections.
     ///
@@ -1540,6 +1526,15 @@ pub struct ProxyArgs {
     )]
     pub profile: Option<String>,
 
+    /// Extend the selected profile with an additional base profile for this invocation
+    #[arg(
+        long,
+        value_name = "PROFILE",
+        requires = "profile",
+        help_heading = "PROXY"
+    )]
+    pub extends: Vec<String>,
+
     /// Maximum concurrent client connections (0 = unlimited). Raise this when
     /// driving highly parallel clients such as `docker pull`, which opens many
     /// simultaneous tunnels and can exhaust the default limit.
@@ -1565,11 +1560,8 @@ pub struct ProxyArgs {
     /// Add a domain to the proxy allowlist (repeatable).
     /// Plain hostname for unrestricted access, or a URL with a path glob
     /// to restrict to specific endpoints (e.g., https://github.com/org/**)
-    /// ALIAS(canonical="--allow-domain", introduced="v0.0.0", remove_by="indefinite", issue="#415")
     #[arg(
         long = "allow-domain",
-        alias = "allow-proxy",
-        alias = "proxy-allow",
         env = "NONO_ALLOW_DOMAIN",
         value_name = "DOMAIN_OR_URL",
         help_heading = "NETWORK"
@@ -1587,10 +1579,8 @@ pub struct ProxyArgs {
     pub deny_proxy: Vec<String>,
 
     /// Chain outbound traffic through an upstream proxy (host:port)
-    /// ALIAS(canonical="--upstream-proxy", introduced="v0.0.0", remove_by="indefinite", issue="#415")
     #[arg(
         long = "upstream-proxy",
-        alias = "external-proxy",
         value_name = "HOST:PORT",
         env = "NONO_UPSTREAM_PROXY",
         help_heading = "NETWORK"
@@ -1598,10 +1588,8 @@ pub struct ProxyArgs {
     pub external_proxy: Option<String>,
 
     /// Route these domains direct instead of through the upstream proxy
-    /// ALIAS(canonical="--upstream-bypass", introduced="v0.0.0", remove_by="indefinite", issue="#415")
     #[arg(
         long = "upstream-bypass",
-        alias = "external-proxy-bypass",
         value_name = "DOMAIN",
         env = "NONO_UPSTREAM_BYPASS",
         value_delimiter = ',',
@@ -1668,10 +1656,8 @@ pub struct ProxyArgs {
 
     // ── Credentials ──────────────────────────────────────────────────────
     /// Inject credentials via reverse proxy for a service (repeatable)
-    /// ALIAS(canonical="--credential", introduced="v0.0.0", remove_by="v1.0.0", issue="#143")
     #[arg(
         long = "credential",
-        alias = "proxy-credential",
         env = "NONO_CREDENTIAL",
         value_name = "SERVICE",
         help_heading = "CREDENTIALS"
@@ -1697,6 +1683,8 @@ pub struct ProxyArgs {
 
 #[derive(Parser, Debug, Clone, Default)]
 pub struct WrapSandboxArgs {
+    #[arg(skip)]
+    pub(crate) policy_inputs: crate::platform_policy::inputs::PolicyInputs,
     // ── Filesystem ───────────────────────────────────────────────────────
     /// Allow read+write access to a directory (recursive)
     #[arg(
@@ -1737,8 +1725,8 @@ pub struct WrapSandboxArgs {
     /// If the path exists, implies --allow-file on the socket. If it
     /// does not yet exist (the typical bind(2) case), implies --allow
     /// on the parent directory so the kernel can create the socket
-    /// file. Prefer --allow-unix-socket-dir-bind for runtime-generated
-    /// filenames.
+    /// file. A covering deny therefore requires bypassing the parent.
+    /// Prefer --allow-unix-socket-dir-bind for runtime-generated filenames.
     #[arg(long, value_name = "SOCKET", help_heading = "FILESYSTEM")]
     pub allow_unix_socket_bind: Vec<PathBuf>,
 
@@ -1765,21 +1753,17 @@ pub struct WrapSandboxArgs {
     #[arg(long, value_name = "DIR", help_heading = "FILESYSTEM")]
     pub allow_unix_socket_subtree_bind: Vec<PathBuf>,
 
-    /// Override a deny rule for a path. Pair with --allow/--read/--write grant
-    /// ALIAS(canonical="--bypass-protection", introduced="v0.41.0", remove_by="v1.0.0", issue="#594")
+    /// Override a deny rule. Pair with a filesystem or Unix socket grant
     #[arg(
         long = "bypass-protection",
-        alias = "override-deny",
         value_name = "PATH",
         help_heading = "FILESYSTEM"
     )]
     pub bypass_protection: Vec<PathBuf>,
 
     /// Suppress save-profile prompts for denials under this path. Does not grant access
-    /// ALIAS(canonical="--suppress-save-prompt", introduced="v0.52.0", remove_by="indefinite", issue="#875")
     #[arg(
         long = "suppress-save-prompt",
-        alias = "ignore-denied",
         value_name = "PATH",
         help_heading = "FILESYSTEM"
     )]
@@ -1795,10 +1779,8 @@ pub struct WrapSandboxArgs {
 
     // ── Network ──────────────────────────────────────────────────────────
     /// Block outbound network access (allowed by default)
-    /// ALIAS(canonical="--block-net", introduced="v0.0.0", remove_by="indefinite", issue="#302")
     #[arg(
         long = "block-net",
-        alias = "net-block",
         env = "NONO_BLOCK_NET",
         value_parser = clap::builder::BoolishValueParser::new(),
         action = clap::ArgAction::SetTrue,
@@ -1807,23 +1789,11 @@ pub struct WrapSandboxArgs {
     pub block_net: bool,
 
     /// Allow the sandboxed child to listen on a TCP port (repeatable)
-    /// ALIAS(canonical="--listen-port", introduced="v0.0.0", remove_by="indefinite", issue="#415")
-    #[arg(
-        long = "listen-port",
-        alias = "allow-bind",
-        value_name = "PORT",
-        help_heading = "NETWORK"
-    )]
+    #[arg(long = "listen-port", value_name = "PORT", help_heading = "NETWORK")]
     pub allow_bind: Vec<u16>,
 
     /// Allow bidirectional localhost TCP on a port: connect + listen (repeatable)
-    /// ALIAS(canonical="--open-port", introduced="v0.0.0", remove_by="indefinite", issue="#415")
-    #[arg(
-        long = "open-port",
-        alias = "allow-port",
-        value_name = "PORT",
-        help_heading = "NETWORK"
-    )]
+    #[arg(long = "open-port", value_name = "PORT", help_heading = "NETWORK")]
     pub allow_port: Vec<u16>,
 
     /// Allow outbound TCP connect to a specific port (repeatable; Linux Landlock V4+ only)
@@ -1924,9 +1894,44 @@ pub struct WrapSandboxArgs {
     pub dry_run: bool,
 }
 
+/// A namespace that `--isolate` can request.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum IsolateNamespace {
+    /// Network namespace containing only loopback.
+    Net,
+    /// TCP on the isolated network namespace's own loopback (requires `net`).
+    Loopback,
+    /// IPC namespace.
+    Ipc,
+    /// UTS namespace.
+    Uts,
+    /// Mount namespace masking host IPC endpoints, with a private /tmp.
+    Mounts,
+}
+
+#[cfg(target_os = "linux")]
+impl SandboxArgs {
+    /// The isolation set requested on the command line.
+    pub fn isolate_config(&self) -> crate::profile::LinuxIsolateConfig {
+        let has = |namespace| self.isolate.contains(&namespace);
+        crate::profile::LinuxIsolateConfig {
+            network: has(IsolateNamespace::Net),
+            loopback: has(IsolateNamespace::Loopback),
+            ipc: has(IsolateNamespace::Ipc),
+            uts: has(IsolateNamespace::Uts),
+            mounts: has(IsolateNamespace::Mounts),
+            extra_masks: Vec::new(),
+        }
+    }
+}
+
 impl From<WrapSandboxArgs> for SandboxArgs {
     fn from(args: WrapSandboxArgs) -> Self {
         Self {
+            policy_inputs: args.policy_inputs,
+            managed_profile: None,
+            policy_session: None,
             allow: args.allow,
             read: args.read,
             write: args.write,
@@ -1967,6 +1972,10 @@ impl From<WrapSandboxArgs> for SandboxArgs {
             extends: args.extends,
             allow_launch_services: args.allow_launch_services,
             allow_gpu: args.allow_gpu,
+            // Not exposed as a `wrap` flag, matching its already-minimal flag
+            // surface (e.g. no `--memory`). `wrap` still gets the warning,
+            // which is unconditional — only the strict refusal is opt-in.
+            strict_broker_path: false,
             allow_http2: false,
             config: args.config,
             verbose: args.verbose,
@@ -1977,6 +1986,8 @@ impl From<WrapSandboxArgs> for SandboxArgs {
             dry_run: args.dry_run,
             #[cfg(target_os = "linux")]
             sandbox_policy: None,
+            #[cfg(target_os = "linux")]
+            isolate: Vec::new(),
         }
     }
 }
@@ -1990,8 +2001,19 @@ pub struct RunArgs {
     /// Start the session without attaching the current terminal.
     /// The supervisor keeps the sandboxed process running in the background;
     /// use `nono attach <session>` later to inspect or interact with it.
-    #[arg(long, help_heading = "OPTIONS")]
+    /// ALIAS(canonical="--detached", introduced="unreleased", remove_by="indefinite", issue="N/A")
+    #[arg(long, alias = "detach", help_heading = "OPTIONS")]
     pub detached: bool,
+
+    /// Keep the agent terminal visible while waiting for remote approval
+    #[arg(
+        long,
+        env = NO_APPROVAL_VIEW_ENV,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        action = clap::ArgAction::SetTrue,
+        help_heading = "OPTIONS"
+    )]
+    pub no_approval_view: bool,
 
     /// How long (seconds) to wait for a detached session to become attachable.
     /// Only meaningful with --detached. Env: NONO_DETACH_STARTUP_TIMEOUT.
@@ -2067,10 +2089,43 @@ pub struct RunArgs {
     )]
     pub startup_timeout_secs: Option<u64>,
 
+    /// Sustained number of denied network syscalls recorded individually per
+    /// second (default 20). Denials beyond the budget are still denied and are
+    /// reported in one summary audit event. Overrides
+    /// `diagnostics.network_denial_audit.rate_per_sec`.
+    #[arg(
+        long = "network-denial-audit-rate",
+        value_name = "PER_SEC",
+        value_parser = clap::value_parser!(u32)
+            .range(1..=i64::from(crate::profile::NETWORK_DENIAL_AUDIT_MAX_RATE)),
+        help_heading = "OPTIONS"
+    )]
+    pub network_denial_audit_rate: Option<u32>,
+
+    /// Number of denied network syscalls that may be recorded individually in
+    /// one burst (default 50). Overrides
+    /// `diagnostics.network_denial_audit.burst`.
+    #[arg(
+        long = "network-denial-audit-burst",
+        value_name = "COUNT",
+        value_parser = clap::value_parser!(u32)
+            .range(1..=i64::from(crate::profile::NETWORK_DENIAL_AUDIT_MAX_BURST)),
+        help_heading = "OPTIONS"
+    )]
+    pub network_denial_audit_burst: Option<u32>,
+
     /// Disable the audit trail for this session
     #[arg(
         long,
-        conflicts_with_all = ["audit_integrity", "no_audit_integrity", "rollback"],
+        conflicts_with_all = [
+            "audit_integrity",
+            "no_audit_integrity",
+            "rollback",
+            "record",
+            "record_required",
+            "record_file",
+            "deliver_to",
+        ],
         help_heading = "OPTIONS"
     )]
     pub no_audit: bool,
@@ -2120,6 +2175,9 @@ pub struct RunArgs {
     )]
     pub capability_elevation: bool,
 
+    #[command(flatten)]
+    pub recording: RecordingArgs,
+
     /// Command to run inside the sandbox (optional if profile specifies `binary`)
     #[arg(hide = true)]
     pub command: Vec<OsString>,
@@ -2127,6 +2185,75 @@ pub struct RunArgs {
     /// Print help
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
     pub help: Option<bool>,
+}
+
+pub(crate) const NO_APPROVAL_VIEW_ENV: &str = "NONO_NO_APPROVAL_VIEW";
+
+#[derive(Parser, Debug)]
+#[command(trailing_var_arg = true)]
+#[command(disable_help_flag = true)]
+pub struct RemoteLaunchArgs {
+    /// Server-managed agent to launch
+    #[arg(long)]
+    pub agent: String,
+    /// Remote workspace name or ID; prompts when omitted in a terminal
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// Tenant for this command; overrides NONO_TENANT and the saved choice
+    #[arg(long)]
+    pub tenant: Option<String>,
+    /// Platform origin; defaults to the signed-in platform
+    #[arg(long)]
+    pub platform_url: Option<String>,
+    /// Console origin; defaults to the signed-in tenant's console
+    #[arg(long)]
+    pub console: Option<String>,
+    /// Runs API token file; normally human CLI sign-in is used
+    #[arg(long)]
+    pub run_token_file: Option<PathBuf>,
+    /// Console token file; normally human CLI sign-in is used
+    #[arg(long)]
+    pub connect_token_file: Option<PathBuf>,
+    /// Launch without attaching this terminal
+    #[arg(long, alias = "detach")]
+    pub detached: bool,
+    /// Initial instruction for the remote agent
+    pub command: Vec<OsString>,
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
+}
+
+#[derive(Parser, Debug)]
+#[command(disable_help_flag = true)]
+pub struct RemoteArgs {
+    #[command(subcommand)]
+    pub command: RemoteCommands,
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RemoteCommands {
+    /// Launch an agent in a remote workspace and attach
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(
+        after_help = "EXAMPLES:\n  nono remote run --agent claude --workspace project\n  nono remote run --tenant acme --agent claude --detached 'Review the project'"
+    )]
+    Run(RemoteLaunchArgs),
+    /// List remote sessions in the selected tenant
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(
+        after_help = "EXAMPLES:\n  nono remote list\n  nono remote list --all --json\n  nono remote list --tenant personal"
+    )]
+    List(RemoteListArgs),
+    /// Choose a remote session or connect directly
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(
+        after_help = "EXAMPLES:\n  nono remote connect\n  nono remote connect --tenant acme local:host:abc123"
+    )]
+    Connect(ConnectArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -2153,9 +2280,57 @@ pub struct ShellArgs {
     )]
     pub startup_timeout_secs: Option<u64>,
 
+    #[command(flatten)]
+    pub recording: RecordingArgs,
+
     /// Print help
     #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
     pub help: Option<bool>,
+}
+
+/// Session terminal recording (NEP-0010). These flags can only raise what
+/// the profile sets: they never turn recording off.
+#[derive(clap::Args, Debug, Default, Clone)]
+pub struct RecordingArgs {
+    /// Record the session's terminal into the audit log
+    #[arg(
+        long,
+        env = "NONO_RECORD",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        action = clap::ArgAction::SetTrue,
+        help_heading = "RECORDING"
+    )]
+    pub record: bool,
+
+    /// Stop the session rather than run it unrecorded (implies --record)
+    #[arg(
+        long,
+        env = "NONO_RECORD_REQUIRED",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        action = clap::ArgAction::SetTrue,
+        help_heading = "RECORDING"
+    )]
+    pub record_required: bool,
+
+    /// Also write the finished recording, and a chunk manifest beside it, to
+    /// this new file (implies --record)
+    #[arg(
+        long,
+        value_name = "PATH",
+        env = "NONO_RECORD_FILE",
+        help_heading = "RECORDING"
+    )]
+    pub record_file: Option<PathBuf>,
+
+    /// Upload the recording as it is made (implies --record). RECEIVER is
+    /// `platform`, the platform this host is enrolled with
+    #[arg(
+        long,
+        value_name = "RECEIVER",
+        env = "NONO_DELIVER_TO",
+        help_heading = "RECORDING"
+    )]
+    pub deliver_to: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -2204,7 +2379,7 @@ pub struct SetupArgs {
 #[derive(Parser, Debug)]
 #[command(disable_help_flag = true)]
 pub struct WhyArgs {
-    /// Tool-sandbox command name to check (ETI command policy)
+    /// Command name to check against command policy
     #[arg(long, help_heading = "QUERY")]
     pub command: Option<String>,
 
@@ -2219,6 +2394,29 @@ pub struct WhyArgs {
     /// Path to check
     #[arg(long, help_heading = "QUERY")]
     pub path: Option<PathBuf>,
+
+    /// Pathname AF_UNIX socket to check
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["command", "path", "host", "scope"],
+        help_heading = "QUERY"
+    )]
+    pub unix_socket: Option<PathBuf>,
+
+    /// Unix socket operation to check (default: connect)
+    #[arg(
+        long,
+        value_enum,
+        value_name = "OP",
+        requires = "unix_socket",
+        help_heading = "QUERY"
+    )]
+    pub socket_op: Option<WhySocketOp>,
+
+    /// Match absolute literal paths against profile rules without resolving them on this host
+    #[arg(long, requires_all = ["path", "profile"], help_heading = "QUERY")]
+    pub lexical_profile_path: bool,
 
     /// Operation to check: read, write, or readwrite
     #[arg(long, value_enum, help_heading = "QUERY")]
@@ -2235,6 +2433,18 @@ pub struct WhyArgs {
     /// Network port (default 443)
     #[arg(long, default_value = "443", help_heading = "QUERY")]
     pub port: u16,
+
+    /// Add a domain to the proxy allowlist for this query (repeatable)
+    #[arg(
+        long = "allow-domain",
+        value_name = "DOMAIN_OR_URL",
+        help_heading = "QUERY"
+    )]
+    pub allow_proxy: Vec<String>,
+
+    /// Block a domain through the proxy for this query (repeatable)
+    #[arg(long = "deny-domain", value_name = "DOMAIN", help_heading = "QUERY")]
+    pub deny_proxy: Vec<String>,
 
     /// Output JSON instead of human-readable format
     #[arg(long, help_heading = "OPTIONS")]
@@ -2269,9 +2479,32 @@ pub struct WhyArgs {
     #[arg(long, value_name = "FILE", help_heading = "CONTEXT")]
     pub write_file: Vec<PathBuf>,
 
+    /// Exact pathname Unix sockets to allow connect access (for query context)
+    #[arg(long, value_name = "SOCKET", help_heading = "CONTEXT")]
+    pub allow_unix_socket: Vec<PathBuf>,
+
+    /// Exact pathname Unix sockets to allow connect and bind (for query context)
+    #[arg(long, value_name = "SOCKET", help_heading = "CONTEXT")]
+    pub allow_unix_socket_bind: Vec<PathBuf>,
+
+    /// Direct-child pathname Unix sockets to allow in a directory (for query context)
+    #[arg(long, value_name = "DIR", help_heading = "CONTEXT")]
+    pub allow_unix_socket_dir: Vec<PathBuf>,
+
+    /// Direct-child pathname Unix sockets to allow connect and bind (for query context)
+    #[arg(long, value_name = "DIR", help_heading = "CONTEXT")]
+    pub allow_unix_socket_dir_bind: Vec<PathBuf>,
+
+    /// Descendant pathname Unix sockets to allow in a subtree (for query context)
+    #[arg(long, value_name = "DIR", help_heading = "CONTEXT")]
+    pub allow_unix_socket_subtree: Vec<PathBuf>,
+
+    /// Descendant pathname Unix sockets to allow connect and bind (for query context)
+    #[arg(long, value_name = "DIR", help_heading = "CONTEXT")]
+    pub allow_unix_socket_subtree_bind: Vec<PathBuf>,
+
     /// Block network access (for query context)
-    /// ALIAS(canonical="--block-net", introduced="v0.0.0", remove_by="indefinite", issue="#302")
-    #[arg(long = "block-net", alias = "net-block", help_heading = "CONTEXT")]
+    #[arg(long = "block-net", help_heading = "CONTEXT")]
     pub block_net: bool,
 
     /// Use a named profile for query context
@@ -2306,6 +2539,15 @@ pub enum WhyOp {
     /// Read and write access
     #[value(name = "readwrite")]
     ReadWrite,
+}
+
+/// Pathname Unix socket operation type for why command
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum WhySocketOp {
+    /// Connect to an existing socket
+    Connect,
+    /// Bind and create a socket at this path
+    Bind,
 }
 
 /// Landlock scope type for why command
@@ -2520,12 +2762,95 @@ pub struct PlatformArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum PlatformCommands {
+    /// Authenticate, select a tenant, and enroll this installation
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(
+        after_help = "EXAMPLES:\n  nono platform login\n  nono platform login --url https://nono.example.com --tenant acme\n  nono platform login --no-enroll"
+    )]
+    Login(LoginArgs),
+    /// Revoke the human CLI sign-in; keep device enrollment
+    #[command(help_template = COMMAND_HELP)]
+    #[command(after_help = "EXAMPLES:\n  nono platform logout")]
+    Logout(LogoutArgs),
+    /// List tenants or change the saved tenant
+    #[command(help_template = COMMAND_HELP, subcommand_help_heading = "COMMANDS", disable_help_subcommand = true)]
+    #[command(
+        after_help = "EXAMPLES:\n  nono platform tenant list\n  nono platform tenant use acme --no-enroll"
+    )]
+    Tenant(TenantArgs),
+    /// Replace an unenrolled device key after fresh authorization; revocation requires operator restoration
+    #[command(name = "re-enroll", help_template = COMMAND_HELP, next_help_heading = "OPTIONS", mut_arg("no_enroll", |arg| arg.hide(true)))]
+    #[command(
+        after_help = "EXAMPLES:\n  nono platform re-enroll\n  nono platform re-enroll --tenant acme"
+    )]
+    ReEnroll(LoginArgs),
+
     /// Exchange a one-time token for an audit-only enrolled identity
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(
+        after_help = "EXAMPLES:\n  nono platform enroll --url https://nono.example.com --token <token>\n  nono platform enroll --url https://nono.example.com --token <token> --workload"
+    )]
     Enroll(PlatformEnrollArgs),
-    /// Show the locally enrolled platform identity
+    /// Show the saved CLI context and local audit enrollment
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(after_help = "EXAMPLES:\n  nono platform status\n  nono platform status --json")]
     Status(PlatformStatusArgs),
-    /// Remove the local platform enrollment
+    /// Unenroll this device on the platform and disable its local enrollment
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(
+        after_help = "EXAMPLES:\n  nono platform unenroll\n  nono platform unenroll --delete-key\n  nono platform unenroll --local-only"
+    )]
     Unenroll(PlatformUnenrollArgs),
+}
+
+#[derive(Parser, Debug)]
+#[command(disable_help_flag = true)]
+pub struct TenantArgs {
+    #[command(subcommand)]
+    pub command: TenantCommands,
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TenantCommands {
+    /// List accessible tenants and mark the saved default
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(
+        after_help = "EXAMPLES:\n  nono platform tenant list\n  nono platform tenant list --json"
+    )]
+    List(TenantListArgs),
+    /// Save the default tenant and ensure enrollment unless opted out
+    #[command(help_template = COMMAND_HELP, next_help_heading = "OPTIONS")]
+    #[command(
+        after_help = "EXAMPLES:\n  nono platform tenant use acme\n  nono platform tenant use personal --no-enroll"
+    )]
+    Use(TenantUseArgs),
+}
+
+#[derive(Parser, Debug)]
+#[command(disable_help_flag = true)]
+pub struct TenantListArgs {
+    /// Output as JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
+}
+
+#[derive(Parser, Debug)]
+#[command(disable_help_flag = true)]
+pub struct TenantUseArgs {
+    /// Tenant name, slug, ID, or personal
+    pub tenant: String,
+    /// Skip creating an enrollment; retain an existing matching registration
+    #[arg(long, env = "NONO_NO_ENROLL", value_parser = clap::builder::BoolishValueParser::new())]
+    pub no_enroll: bool,
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
 }
 
 #[derive(Parser, Debug)]
@@ -2558,7 +2883,59 @@ pub struct PlatformEnrollArgs {
 
 #[derive(Parser, Debug)]
 #[command(disable_help_flag = true)]
+pub struct LoginArgs {
+    /// Operator-facing label for this installation
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Platform origin for a self-hosted platform; defaults to the platform
+    /// you last signed in to, else https://app.nolabs.ai
+    #[arg(long, env = "NONO_PLATFORM_URL")]
+    pub url: Option<String>,
+
+    /// Tenant to work in (name, slug, ID, or personal); switches without a browser
+    /// when already signed in. Remote commands can override this choice for one command
+    #[arg(long)]
+    pub tenant: Option<String>,
+
+    /// Sign in without enrolling this device; existing enrollment is retained
+    #[arg(long, env = "NONO_NO_ENROLL", value_parser = clap::builder::BoolishValueParser::new())]
+    pub no_enroll: bool,
+
+    /// Replace a revoked enrollment with a new device key after fresh sign-in
+    #[arg(skip)]
+    pub re_enroll: bool,
+
+    /// Sign in through a local browser and a loopback redirect
+    #[arg(long, conflicts_with = "device_code")]
+    pub browser: bool,
+
+    /// Sign in with a user code on any device (for SSH sessions and containers)
+    #[arg(long)]
+    pub device_code: bool,
+
+    /// Print the sign-in URL instead of opening a browser
+    #[arg(long)]
+    pub no_open: bool,
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
+}
+
+#[derive(Parser, Debug)]
+#[command(disable_help_flag = true)]
+pub struct LogoutArgs {
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
+}
+
+#[derive(Parser, Debug)]
+#[command(disable_help_flag = true)]
 pub struct PlatformStatusArgs {
+    /// Fetch and verify the current platform policy assignment
+    #[arg(long)]
+    pub refresh: bool,
     /// Print status as JSON
     #[arg(long)]
     pub json: bool,
@@ -2571,6 +2948,10 @@ pub struct PlatformStatusArgs {
 #[derive(Parser, Debug)]
 #[command(disable_help_flag = true)]
 pub struct PlatformUnenrollArgs {
+    /// Disable this installation locally without notifying the platform
+    #[arg(long)]
+    pub local_only: bool,
+
     /// Also delete the local signing key (the next enrollment mints a new one)
     #[arg(long)]
     pub delete_key: bool,
@@ -2606,6 +2987,10 @@ pub struct AuditListArgs {
     /// Show only the N most recent sessions
     #[arg(long, value_name = "N")]
     pub recent: Option<usize>,
+
+    /// Hide the per-session mediated tool summary
+    #[arg(long)]
+    pub no_tools: bool,
 
     /// Output as JSON
     #[arg(long)]
@@ -2661,6 +3046,10 @@ pub struct AuditCleanupArgs {
     #[arg(long, value_name = "DAYS")]
     pub older_than: Option<u64>,
 
+    /// Remove oldest sessions until the remaining total is under N megabytes
+    #[arg(long, value_name = "MB")]
+    pub max_total_size: Option<u64>,
+
     /// Show what would be removed without deleting
     #[arg(long)]
     pub dry_run: bool,
@@ -2693,25 +3082,35 @@ pub enum SessionCommands {
 
 #[derive(Parser, Debug)]
 pub struct PsArgs {
-    /// List sessions hosted by the enrolled tenant's nono-console
-    #[arg(long)]
-    pub remote: bool,
-
-    /// nono-console origin override (valid only with --remote)
-    #[arg(long, requires = "remote")]
-    pub console: Option<String>,
-
-    /// Explicit console token-file override (valid only with --remote)
-    #[arg(long, value_name = "PATH", requires = "remote")]
-    pub token_file: Option<PathBuf>,
-
     /// Output as JSON
     #[arg(long)]
     pub json: bool,
+    /// Include exited local sessions
+    #[arg(long)]
+    pub all: bool,
+}
 
+#[derive(Parser, Debug)]
+#[command(disable_help_flag = true)]
+pub struct RemoteListArgs {
+    /// Tenant for this command; overrides NONO_TENANT and the saved choice
+    #[arg(long)]
+    pub tenant: Option<String>,
+    /// nono-console origin override
+    #[arg(long)]
+    pub console: Option<String>,
+    /// Explicit console token-file override
+    #[arg(long, value_name = "PATH")]
+    pub token_file: Option<PathBuf>,
+    /// Output as JSON
+    #[arg(long)]
+    pub json: bool,
     /// Include exited sessions
     #[arg(long)]
     pub all: bool,
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
 }
 
 #[derive(Parser, Debug)]
@@ -2745,11 +3144,16 @@ pub struct AttachArgs {
 }
 
 #[derive(Parser, Debug)]
+#[command(disable_help_flag = true)]
 pub struct ConnectArgs {
     /// Session name/global ID, or a complete ws(s) terminal URL
     pub target: Option<String>,
 
-    /// nono-console origin; defaults to signed discovery from device enrollment
+    /// Tenant for this command; overrides NONO_TENANT and the saved choice
+    #[arg(long)]
+    pub tenant: Option<String>,
+
+    /// Console origin; defaults to the signed-in tenant's console
     #[arg(long, env = "NONO_CONSOLE_URL")]
     pub console: Option<String>,
 
@@ -2760,6 +3164,9 @@ pub struct ConnectArgs {
     /// Spectate without sending terminal input (reserved until console fan-out lands)
     #[arg(long)]
     pub read_only: bool,
+    /// Print help
+    #[arg(long, short = 'h', action = clap::ArgAction::Help, help_heading = "OPTIONS")]
+    pub help: Option<bool>,
 }
 
 #[derive(Parser, Debug)]
@@ -2778,6 +3185,53 @@ pub struct LogsArgs {
     /// Output as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Parser, Debug)]
+pub struct ReplayArgs {
+    /// Session ID, prefix or name
+    pub session: String,
+
+    /// Playback speed multiplier
+    #[arg(long, value_name = "N", default_value_t = 1.0, value_parser = parse_positive_f64)]
+    pub speed: f64,
+
+    /// Cap pauses at this many seconds
+    #[arg(long, value_name = "SECS", value_parser = parse_positive_f64)]
+    pub idle_limit: Option<f64>,
+
+    /// Start at a time (SECS, MM:SS or HH:MM:SS) or at the first marker with
+    /// this name (for example suspended, resumed, resize)
+    #[arg(long, value_name = "TIME|MARKER")]
+    pub from: Option<String>,
+}
+
+fn parse_positive_f64(value: &str) -> std::result::Result<f64, String> {
+    let parsed: f64 = value
+        .parse()
+        .map_err(|_| format!("`{value}` is not a number"))?;
+    if parsed.is_finite() && parsed > 0.0 {
+        Ok(parsed)
+    } else {
+        Err(format!("`{value}` must be greater than zero"))
+    }
+}
+
+/// Output format for `nono transcript`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TranscriptFormat {
+    Text,
+    Json,
+}
+
+#[derive(Parser, Debug)]
+pub struct TranscriptArgs {
+    /// Session ID, prefix or name
+    pub session: String,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = TranscriptFormat::Text)]
+    pub format: TranscriptFormat,
 }
 
 #[derive(Parser, Debug)]
@@ -3026,6 +3480,71 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn test_why_unix_socket_defaults_to_connect() {
+        let cli = Cli::parse_from(["nono", "why", "--unix-socket", "/run/example.sock"]);
+        let Commands::Why(args) = cli.command else {
+            panic!("expected why command");
+        };
+        assert_eq!(args.unix_socket, Some(PathBuf::from("/run/example.sock")));
+        assert!(args.socket_op.is_none());
+    }
+
+    #[test]
+    fn test_why_unix_socket_bind_parses() {
+        let cli = Cli::parse_from([
+            "nono",
+            "why",
+            "--unix-socket",
+            "/run/example.sock",
+            "--socket-op",
+            "bind",
+        ]);
+        let Commands::Why(args) = cli.command else {
+            panic!("expected why command");
+        };
+        assert!(matches!(args.socket_op, Some(WhySocketOp::Bind)));
+    }
+
+    #[test]
+    fn test_why_unix_socket_context_grant_parses() {
+        let cli = Cli::parse_from([
+            "nono",
+            "why",
+            "--unix-socket",
+            "/run/example.sock",
+            "--allow-unix-socket",
+            "/run/example.sock",
+        ]);
+        let Commands::Why(args) = cli.command else {
+            panic!("expected why command");
+        };
+        assert_eq!(
+            args.allow_unix_socket,
+            vec![PathBuf::from("/run/example.sock")]
+        );
+    }
+
+    #[test]
+    fn test_why_unix_socket_conflicts_with_path() {
+        assert!(
+            Cli::try_parse_from([
+                "nono",
+                "why",
+                "--path",
+                "/run/example.sock",
+                "--unix-socket",
+                "/run/example.sock",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_why_socket_op_requires_unix_socket() {
+        assert!(Cli::try_parse_from(["nono", "why", "--socket-op", "bind"]).is_err());
+    }
+
+    #[test]
     fn test_run_basic() {
         let cli = Cli::parse_from(["nono", "run", "--allow", ".", "echo", "hello"]);
         match cli.command {
@@ -3223,6 +3742,54 @@ mod tests {
     }
 
     #[test]
+    fn test_proxy_extends_parse() {
+        let cli = Cli::parse_from([
+            "nono",
+            "proxy",
+            "--profile",
+            "default",
+            "--extends",
+            "extra-domains",
+        ]);
+        match cli.command {
+            Commands::Proxy(args) => {
+                assert_eq!(args.profile.as_deref(), Some("default"));
+                assert_eq!(args.extends, vec!["extra-domains".to_string()]);
+            }
+            _ => panic!("Expected Proxy command"),
+        }
+    }
+
+    #[test]
+    fn test_proxy_extends_requires_profile() {
+        let result = Cli::try_parse_from(["nono", "proxy", "--extends", "base"]);
+        assert!(result.is_err(), "--extends without --profile should fail");
+    }
+
+    #[test]
+    fn test_proxy_extends_repeated_preserves_order() {
+        let cli = Cli::parse_from([
+            "nono",
+            "proxy",
+            "--profile",
+            "agent",
+            "--extends",
+            "linux-host-compat",
+            "--extends",
+            "extra-domains",
+        ]);
+        match cli.command {
+            Commands::Proxy(args) => {
+                assert_eq!(
+                    args.extends,
+                    vec!["linux-host-compat".to_string(), "extra-domains".to_string()]
+                );
+            }
+            _ => panic!("Expected Proxy command"),
+        }
+    }
+
+    #[test]
     fn test_wrap_basic() {
         let cli = Cli::parse_from(["nono", "wrap", "--allow", ".", "--", "cargo", "build"]);
         match cli.command {
@@ -3399,6 +3966,150 @@ mod tests {
     }
 
     #[test]
+    fn test_run_and_shell_recording_flags_parse() {
+        let cli = Cli::parse_from([
+            "nono",
+            "run",
+            "--record",
+            "--record-required",
+            "--record-file",
+            "artifacts/session.cast",
+            "--",
+            "true",
+        ]);
+        match cli.command {
+            Commands::Run(args) => {
+                assert!(args.recording.record);
+                assert!(args.recording.record_required);
+                assert_eq!(
+                    args.recording.record_file,
+                    Some(PathBuf::from("artifacts/session.cast"))
+                );
+            }
+            _ => panic!("Expected Run command"),
+        }
+        let cli = Cli::parse_from(["nono", "shell", "--record-required"]);
+        match cli.command {
+            Commands::Shell(args) => assert!(args.recording.record_required),
+            _ => panic!("Expected Shell command"),
+        }
+    }
+
+    #[test]
+    fn test_recording_flags_conflict_with_no_audit() {
+        for flag in ["--record", "--record-required"] {
+            assert!(
+                Cli::try_parse_from(["nono", "run", flag, "--no-audit", "--", "true"]).is_err(),
+                "{flag} with --no-audit must be rejected"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "nono",
+                "run",
+                "--record-file",
+                "x.cast",
+                "--no-audit",
+                "--",
+                "true"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_recording_flags_read_environment() {
+        let _env_lock = crate::test_env::ENV_LOCK.lock().expect("env lock");
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("NONO_RECORD", "1"),
+            ("NONO_RECORD_REQUIRED", "true"),
+            ("NONO_RECORD_FILE", "/artifacts/session.cast"),
+        ]);
+        let cli = Cli::parse_from(["nono", "run", "--", "true"]);
+        match cli.command {
+            Commands::Run(args) => {
+                assert!(args.recording.record);
+                assert!(args.recording.record_required);
+                assert_eq!(
+                    args.recording.record_file,
+                    Some(PathBuf::from("/artifacts/session.cast"))
+                );
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
+    fn test_no_approval_view_boolean_env_and_flag_precedence() {
+        let _env_lock = crate::test_env::ENV_LOCK.lock().expect("env lock");
+        for (value, flags, expected) in [
+            ("0", &[][..], false),
+            ("false", &[][..], false),
+            ("1", &[][..], true),
+            ("true", &[][..], true),
+            ("false", &["--no-approval-view"][..], true),
+        ] {
+            let _env = crate::test_env::EnvVarGuard::set_all(&[(NO_APPROVAL_VIEW_ENV, value)]);
+            let cli = Cli::parse_from(["nono", "run"].into_iter().chain(flags.iter().copied()));
+            let Commands::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            assert_eq!(
+                args.no_approval_view, expected,
+                "env value {value:?}, flags {flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_run_network_denial_audit_flags_parse() {
+        let cli = Cli::parse_from([
+            "nono",
+            "run",
+            "--network-denial-audit-rate",
+            "100",
+            "--network-denial-audit-burst",
+            "500",
+            "--",
+            "echo",
+        ]);
+        match cli.command {
+            Commands::Run(args) => {
+                assert_eq!(args.network_denial_audit_rate, Some(100));
+                assert_eq!(args.network_denial_audit_burst, Some(500));
+            }
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_network_denial_audit_flags_default_to_unset() {
+        let cli = Cli::parse_from(["nono", "run", "--", "echo"]);
+        match cli.command {
+            Commands::Run(args) => {
+                assert_eq!(args.network_denial_audit_rate, None);
+                assert_eq!(args.network_denial_audit_burst, None);
+            }
+            _ => panic!("expected run command"),
+        }
+    }
+
+    #[test]
+    fn test_run_network_denial_audit_flags_reject_out_of_range() {
+        for bad in [
+            ["--network-denial-audit-rate", "0"],
+            ["--network-denial-audit-rate", "1001"],
+            ["--network-denial-audit-burst", "0"],
+            ["--network-denial-audit-burst", "10001"],
+            ["--network-denial-audit-rate", "-1"],
+            ["--network-denial-audit-burst", "abc"],
+        ] {
+            let parsed = Cli::try_parse_from(["nono", "run", bad[0], bad[1], "--", "echo"]);
+            assert!(parsed.is_err(), "{bad:?} must be rejected at parse time");
+        }
+    }
+
+    #[test]
     fn test_audit_list() {
         let cli = Cli::parse_from(["nono", "audit", "list", "--today"]);
         match cli.command {
@@ -3460,6 +4171,21 @@ mod tests {
     }
 
     #[test]
+    fn test_audit_cleanup_max_total_size() {
+        let cli = Cli::parse_from(["nono", "audit", "cleanup", "--max-total-size", "500"]);
+        match cli.command {
+            Commands::Audit(args) => match args.command {
+                AuditCommands::Cleanup(cleanup_args) => {
+                    assert_eq!(cleanup_args.max_total_size, Some(500));
+                    assert!(cleanup_args.keep.is_none());
+                }
+                _ => panic!("Expected Cleanup subcommand"),
+            },
+            _ => panic!("Expected Audit command"),
+        }
+    }
+
+    #[test]
     fn test_session_cleanup() {
         let cli = Cli::parse_from(["nono", "session", "cleanup", "--older-than", "7"]);
         match cli.command {
@@ -3470,15 +4196,6 @@ mod tests {
                 }
             },
             _ => panic!("Expected Session command"),
-        }
-    }
-
-    #[test]
-    fn test_prune_still_parses_as_hidden_compat_command() {
-        let cli = Cli::parse_from(["nono", "prune", "--dry-run"]);
-        match cli.command {
-            Commands::Prune(args) => assert!(args.dry_run),
-            _ => panic!("Expected hidden Prune command"),
         }
     }
 
@@ -3753,6 +4470,18 @@ mod tests {
     }
 
     #[test]
+    fn test_no_audit_flag_parses() {
+        let cli = Cli::parse_from(["nono", "run", "--allow", ".", "--no-audit", "echo", "hello"]);
+        match cli.command {
+            Commands::Run(args) => {
+                assert!(args.no_audit);
+                assert!(!args.no_audit_integrity);
+            }
+            _ => panic!("Expected Run command"),
+        }
+    }
+
+    #[test]
     fn test_no_audit_integrity_flag_parses() {
         let cli = Cli::parse_from([
             "nono",
@@ -3866,7 +4595,7 @@ mod tests {
     }
 
     #[test]
-    fn test_network_flag_aliases_still_parse() {
+    fn test_network_flags_parse() {
         let cli = Cli::parse_from([
             "nono",
             "run",
@@ -3902,39 +4631,7 @@ mod tests {
             _ => panic!("Expected Run command"),
         }
 
-        let cli = Cli::parse_from([
-            "nono",
-            "run",
-            "--allow",
-            ".",
-            "--net-allow",
-            "echo",
-            "hello",
-        ]);
-        match cli.command {
-            Commands::Run(args) => {
-                assert!(args.sandbox.allow_net);
-            }
-            _ => panic!("Expected Run command"),
-        }
-
-        let cli = Cli::parse_from([
-            "nono",
-            "run",
-            "--allow",
-            ".",
-            "--proxy-allow",
-            "api.openai.com",
-            "echo",
-        ]);
-        match cli.command {
-            Commands::Run(args) => {
-                assert_eq!(args.sandbox.allow_proxy, vec!["api.openai.com"]);
-            }
-            _ => panic!("Expected Run command"),
-        }
-
-        let cli = Cli::parse_from(["nono", "why", "--host", "example.com", "--net-block"]);
+        let cli = Cli::parse_from(["nono", "why", "--host", "example.com", "--block-net"]);
         match cli.command {
             Commands::Why(args) => {
                 assert!(args.block_net);
@@ -3974,7 +4671,7 @@ mod tests {
     }
 
     #[test]
-    fn test_why_help_mentions_eti_command_policy_denials() {
+    fn test_why_help_mentions_command_policy_denials() {
         let mut cmd = Cli::command();
         let help = cmd
             .find_subcommand_mut("why")
@@ -3982,7 +4679,7 @@ mod tests {
             .render_long_help()
             .to_string();
 
-        assert!(help.contains("ETI TOOL DENIALS"), "{help}");
+        assert!(help.contains("COMMAND-POLICY DENIALS"), "{help}");
         assert!(
             help.contains("command_policies.commands.<name>.from.<caller>.invocation_policy"),
             "{help}"
@@ -4096,32 +4793,6 @@ mod tests {
     }
 
     #[test]
-    fn test_override_deny_alias_populates_bypass_protection() {
-        // The legacy `--override-deny` flag is retained as a clap alias for
-        // `--bypass-protection`. This test locks in that parsing behavior so
-        // removing the alias in the v1.0.0 cleanup is deliberate, not accidental.
-        let cli = Cli::parse_from([
-            "nono",
-            "run",
-            "--override-deny",
-            "/tmp/test",
-            "--allow",
-            "/tmp/test",
-            "echo",
-        ]);
-        match cli.command {
-            Commands::Run(args) => {
-                assert_eq!(args.sandbox.bypass_protection.len(), 1);
-                assert_eq!(
-                    args.sandbox.bypass_protection[0],
-                    PathBuf::from("/tmp/test")
-                );
-            }
-            _ => panic!("Expected Run command"),
-        }
-    }
-
-    #[test]
     fn test_suppress_save_prompt_multiple() {
         let cli = Cli::parse_from([
             "nono",
@@ -4144,28 +4815,6 @@ mod tests {
                 assert_eq!(
                     args.sandbox.suppress_save_prompt[1],
                     PathBuf::from("/tmp/b")
-                );
-            }
-            _ => panic!("Expected Run command"),
-        }
-    }
-
-    #[test]
-    fn test_ignore_denied_alias_maps_to_suppress_save_prompt() {
-        let cli = Cli::parse_from([
-            "nono",
-            "run",
-            "--ignore-denied",
-            "/tmp/a",
-            "--allow",
-            ".",
-            "echo",
-        ]);
-        match cli.command {
-            Commands::Run(args) => {
-                assert_eq!(
-                    args.sandbox.suppress_save_prompt,
-                    vec![PathBuf::from("/tmp/a")]
                 );
             }
             _ => panic!("Expected Run command"),
@@ -4337,11 +4986,11 @@ mod tests {
     }
 
     #[test]
-    fn test_ps_remote_flags_parse() {
+    fn test_remote_list_flags_parse() {
         let cli = Cli::try_parse_from([
             "nono",
-            "ps",
-            "--remote",
+            "remote",
+            "list",
             "--all",
             "--json",
             "--console",
@@ -4350,10 +4999,13 @@ mod tests {
             "/tmp/console-token",
         ])
         .expect("ps remote flags must parse");
-        let Commands::Ps(args) = cli.command else {
+        let Commands::Remote(RemoteArgs {
+            command: RemoteCommands::List(args),
+            ..
+        }) = cli.command
+        else {
             panic!("expected Commands::Ps");
         };
-        assert!(args.remote);
         assert!(args.all);
         assert!(args.json);
         assert_eq!(args.console.as_deref(), Some("https://console.example.com"));
@@ -4409,6 +5061,21 @@ mod tests {
     fn test_profile_no_subcommand() {
         let result = Cli::try_parse_from(["nono", "profile"]);
         assert!(result.is_err(), "profile without subcommand should fail");
+    }
+
+    #[test]
+    fn test_profile_subcommand_help_is_available() {
+        for subcommand in [
+            "init", "list", "show", "diff", "validate", "promote", "groups", "schema", "guide",
+        ] {
+            let error = Cli::try_parse_from(["nono", "profile", subcommand, "--help"])
+                .expect_err("--help should exit through clap");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "profile {subcommand} --help should display help"
+            );
+        }
     }
 
     #[test]
@@ -4507,6 +5174,104 @@ mod tests {
         panic!("expected Commands::Profile(Validate(..))");
     }
 
+    #[test]
+    fn platform_and_remote_commands_have_one_canonical_path() {
+        for args in [
+            vec!["platform", "login", "--no-enroll"],
+            vec!["platform", "logout"],
+            vec!["platform", "status", "--json"],
+            vec!["platform", "tenant", "list", "--json"],
+            vec!["platform", "tenant", "use", "acme", "--no-enroll"],
+            vec!["platform", "re-enroll", "--tenant", "personal"],
+            vec![
+                "remote",
+                "run",
+                "--agent",
+                "claude",
+                "--workspace",
+                "project",
+                "--tenant",
+                "acme",
+                "--detached",
+            ],
+            vec!["remote", "list", "--tenant", "acme", "--json"],
+            vec![
+                "remote",
+                "connect",
+                "--tenant",
+                "personal",
+                "local:host:abc",
+            ],
+        ] {
+            let mut command = vec!["nono"];
+            command.extend(args);
+            assert!(Cli::try_parse_from(&command).is_ok(), "{command:?}");
+        }
+        for args in [
+            vec!["login"],
+            vec!["logout"],
+            vec!["connect"],
+            vec!["ps", "--remote"],
+            vec!["run", "--remote", "--agent", "claude"],
+            vec!["platform", "login", "--re-enroll"],
+            vec!["platform", "tenant", "use"],
+            vec!["remote", "run"],
+            vec!["remote", "run", "--agent", "claude", "--allow", "/tmp"],
+        ] {
+            let mut command = vec!["nono"];
+            command.extend(args);
+            assert!(Cli::try_parse_from(&command).is_err(), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn platform_and_remote_help_uses_consistent_sections() {
+        fn check(command: &clap::Command) {
+            let mut command = command.clone();
+            let help = command.render_help().to_string();
+            for section in ["USAGE", "EXAMPLES"] {
+                assert!(help.contains(section), "{}: {help}", command.get_name());
+            }
+            for child in command.get_subcommands() {
+                check(child);
+            }
+        }
+        let root = Cli::command();
+        for name in ["platform", "remote"] {
+            check(root.find_subcommand(name).expect("group"));
+        }
+    }
+
+    #[test]
+    fn nested_platform_and_remote_help_is_available_from_the_cli() {
+        for path in [
+            vec!["platform", "login"],
+            vec!["platform", "logout"],
+            vec!["platform", "tenant"],
+            vec!["platform", "tenant", "list"],
+            vec!["platform", "tenant", "use"],
+            vec!["platform", "enroll"],
+            vec!["platform", "unenroll"],
+            vec!["platform", "re-enroll"],
+            vec!["platform", "status"],
+            vec!["remote"],
+            vec!["remote", "run"],
+            vec!["remote", "list"],
+            vec!["remote", "connect"],
+        ] {
+            let mut args = vec!["nono"];
+            args.extend(path);
+            args.push("--help");
+            let error = Cli::try_parse_from(&args).expect_err("help exits parsing");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "{args:?}: {error}"
+            );
+            assert!(!error.to_string().contains("Options:"), "{error}");
+        }
+    }
+
     /// All subcommand names that must appear in the root help template.
     /// If you add a new command to the `Commands` enum, add it here too.
     const ALL_SUBCOMMANDS: &[&str] = &[
@@ -4520,13 +5285,15 @@ mod tests {
         "stop",
         "detach",
         "attach",
-        "connect",
         "logs",
         "inspect",
+        "replay",
+        "transcript",
         "session",
         "rollback",
         "audit",
         "platform",
+        "remote",
         "trust",
         "policy",
         "profile",

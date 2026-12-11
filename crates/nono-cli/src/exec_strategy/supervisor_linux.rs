@@ -30,7 +30,9 @@ enum InitialCapabilityMatch<'a> {
 /// Token-bucket rate limiter for supervisor expansion requests.
 ///
 /// Prevents a compromised agent from flooding the terminal with approval prompts.
-/// Defaults to 10 requests/second with a burst of 5.
+/// Defaults to 10 requests/second with a burst of 5. It must only gate
+/// decisions that can reach an interactive prompt: applying it to fixed policy
+/// decisions makes allowed operations fail under bursty load.
 pub(super) struct RateLimiter {
     /// Maximum tokens (burst capacity)
     capacity: u32,
@@ -78,11 +80,236 @@ impl RateLimiter {
     }
 }
 
+/// Bounds the bookkeeping a flood of policy-denied network syscalls can create.
+///
+/// This never influences enforcement: a denied syscall is always denied with
+/// `EACCES`, and an allowed syscall never consumes budget. It only decides
+/// whether a denial is recorded individually (audit event and AF_UNIX
+/// diagnostics, both of which grow memory). Denials past the budget are
+/// counted and reported as a single summary audit event, so suppression is
+/// itself observable.
+pub(super) struct NetworkDenialThrottle {
+    limiter: RateLimiter,
+    suppressed: u64,
+}
+
+impl NetworkDenialThrottle {
+    pub(super) fn new(limits: crate::profile::NetworkDenialAuditLimits) -> Self {
+        Self {
+            limiter: RateLimiter::new(limits.rate_per_sec, limits.burst),
+            suppressed: 0,
+        }
+    }
+
+    /// Returns true if this denial should be recorded individually. Otherwise
+    /// it is counted as suppressed.
+    fn admit(&mut self) -> bool {
+        if self.limiter.try_acquire() {
+            true
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            false
+        }
+    }
+
+    fn take_suppressed(&mut self) -> u64 {
+        std::mem::take(&mut self.suppressed)
+    }
+}
+
 pub(super) struct SeccompNotificationState<'a> {
     pub(super) rate_limiter: &'a mut RateLimiter,
     pub(super) denials: &'a mut Vec<DenialRecord>,
     pub(super) trust_interceptor: Option<&'a mut TrustInterceptor>,
     pub(super) pty: Option<&'a mut crate::pty_proxy::PtyProxy>,
+    pub(super) unix_socket_decisions: &'a mut UnixSocketSessionDecisions,
+    /// Present when the approval backend can decide concurrently: file-open
+    /// approvals are then decided on worker threads instead of this one.
+    pub(super) approvals: Option<&'a mut ConcurrentApprovals>,
+}
+
+/// Most file-open approvals decided on worker threads at once. Past this, new
+/// requests are denied: deciding them on the supervisor thread instead would
+/// stall every other trapped open again.
+pub(super) const MAX_CONCURRENT_APPROVALS: usize = 64;
+
+/// A file-open approval sent to the backend. Everything needed to act on the
+/// decision stays here, on the supervisor thread; a worker only gets a copy of
+/// the request.
+struct PendingFsApproval {
+    notify_fd: std::os::fd::RawFd,
+    notif_id: u64,
+    path: std::path::PathBuf,
+    canonicalized: std::path::PathBuf,
+    access: AccessMode,
+    procfs_context: ProcfsAccessContext,
+    verified_digest: Option<String>,
+    request: nono::supervisor::ApprovalRequest,
+    decision_started: Instant,
+}
+
+type ApprovalOutcome = (u64, Result<ApprovalDecision>);
+
+/// File-open approvals decided off the supervisor thread.
+///
+/// Only the backend call runs on a worker. The worker sends its result over a
+/// channel and wakes the supervisor's `poll()` through a socket pair; the
+/// supervisor thread then records, audits and acts on it in
+/// [`finish_fs_approval`], exactly as for a synchronous decision. Workers never
+/// touch the seccomp notify fd.
+pub(super) struct ConcurrentApprovals {
+    backend: Arc<dyn ApprovalBackend>,
+    pending: std::collections::HashMap<u64, PendingFsApproval>,
+    next_ticket: u64,
+    results_tx: std::sync::mpsc::Sender<ApprovalOutcome>,
+    results_rx: std::sync::mpsc::Receiver<ApprovalOutcome>,
+    wake_rx: std::os::unix::net::UnixStream,
+    wake_tx: Arc<std::os::unix::net::UnixStream>,
+    /// Set once pending decisions are abandoned; workers still deciding stop
+    /// contacting reviewers (see `with_approval_cancellation`).
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ConcurrentApprovals {
+    pub(super) fn new(backend: Arc<dyn ApprovalBackend>) -> Result<Self> {
+        let wake_error =
+            |e: std::io::Error| NonoError::SandboxInit(format!("approval wake socket: {e}"));
+        let (wake_rx, wake_tx) = std::os::unix::net::UnixStream::pair().map_err(wake_error)?;
+        // Neither end may block: the supervisor drains whatever is there, and
+        // a worker facing a full buffer can skip its byte because a wake-up is
+        // already queued.
+        wake_rx.set_nonblocking(true).map_err(wake_error)?;
+        wake_tx.set_nonblocking(true).map_err(wake_error)?;
+        let (results_tx, results_rx) = std::sync::mpsc::channel();
+        Ok(Self {
+            backend,
+            pending: std::collections::HashMap::new(),
+            next_ticket: 0,
+            results_tx,
+            results_rx,
+            wake_rx,
+            wake_tx: Arc::new(wake_tx),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Readable when a worker has finished; poll it to apply decisions promptly.
+    pub(super) fn wake_fd(&self) -> std::os::fd::RawFd {
+        self.wake_rx.as_raw_fd()
+    }
+
+    /// Decide `pending` on a worker thread. Gives it back when the in-flight
+    /// cap is reached or no worker can start; the caller must then deny it.
+    fn submit(
+        &mut self,
+        pending: Box<PendingFsApproval>,
+    ) -> std::result::Result<(), Box<PendingFsApproval>> {
+        if self.pending.len() >= MAX_CONCURRENT_APPROVALS {
+            return Err(pending);
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        let backend = Arc::clone(&self.backend);
+        let request = pending.request.clone();
+        let results = self.results_tx.clone();
+        let wake = Arc::clone(&self.wake_tx);
+        let cancelled = Arc::clone(&self.cancelled);
+        let spawned = std::thread::Builder::new()
+            .name("approval".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::approval_runtime::with_approval_cancellation(cancelled, || {
+                        backend.request_approval(&request)
+                    })
+                }))
+                .unwrap_or_else(|_| {
+                    Err(NonoError::SandboxInit(
+                        "approval worker panicked".to_string(),
+                    ))
+                });
+                // Both fail only once the supervisor has gone, and then no
+                // one is left to apply the decision.
+                let _ = results.send((ticket, result));
+                let _ = std::io::Write::write(&mut &*wake, &[1]);
+            });
+        match spawned {
+            Ok(_) => {
+                self.pending.insert(ticket, *pending);
+                Ok(())
+            }
+            Err(e) => {
+                warn!("Cannot start approval worker: {}", e);
+                Err(pending)
+            }
+        }
+    }
+
+    /// Apply every decision that has arrived. Supervisor thread only.
+    pub(super) fn complete_ready(
+        &mut self,
+        config: &SupervisorConfig<'_>,
+        denials: &mut Vec<DenialRecord>,
+    ) {
+        let mut buf = [0u8; 64];
+        while matches!(std::io::Read::read(&mut &self.wake_rx, &mut buf), Ok(n) if n > 0) {}
+        while let Ok((ticket, result)) = self.results_rx.try_recv() {
+            let Some(pending) = self.pending.remove(&ticket) else {
+                continue;
+            };
+            if let Err(e) = finish_fs_approval(config, denials, pending, result) {
+                debug!("Error completing file-open approval: {}", e);
+            }
+        }
+    }
+
+    /// Deny and audit every decision still pending, for when the supervisor
+    /// stops servicing notifications. A trapped open waits until the
+    /// supervisor answers it, so leaving one unanswered would hang that
+    /// process; the audit record shows the request was never decided.
+    pub(super) fn abandon_pending(&mut self, config: &SupervisorConfig<'_>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.cancel_workers();
+        for (_, pending) in self.pending.drain() {
+            let _ = nono::sandbox::deny_notif(pending.notify_fd, pending.notif_id);
+            let decision = ApprovalDecision::Denied {
+                reason: "session ended before a decision".to_string(),
+            };
+            if let Err(e) =
+                record_capability_audit(config, pending.request, pending.decision_started, decision)
+            {
+                debug!("Error auditing abandoned file-open approval: {}", e);
+            }
+        }
+    }
+}
+
+impl ConcurrentApprovals {
+    /// Tell workers still deciding that nobody will apply their decision.
+    fn cancel_workers(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for ConcurrentApprovals {
+    fn drop(&mut self) {
+        self.cancel_workers();
+    }
+}
+
+/// Session-scoped answers to unix socket approvals, keyed by canonical path and operation.
+pub(super) type UnixSocketSessionDecisions =
+    std::collections::HashMap<(std::path::PathBuf, UnixSocketOp), ApprovalDecision>;
+
+/// What the network handler needs to put a unix socket request to the
+/// approval backend. Absent while draining after the child exits.
+struct UnixSocketApproval<'a> {
+    child: Pid,
+    rate_limiter: &'a mut RateLimiter,
+    pty: Option<&'a mut crate::pty_proxy::PtyProxy>,
+    decisions: &'a mut UnixSocketSessionDecisions,
 }
 
 /// Read the TGID (thread group ID / process ID) of a thread from /proc/<tid>/status.
@@ -188,20 +415,33 @@ pub(super) fn handle_seccomp_notification(
     initial_caps: &[InitialCapability],
     state: SeccompNotificationState<'_>,
 ) -> Result<()> {
+    let notif = nono::sandbox::recv_notif(notify_fd)?;
+    handle_received_filesystem_notification(notify_fd, child, config, initial_caps, state, notif)
+}
+
+fn handle_received_filesystem_notification(
+    notify_fd: std::os::fd::RawFd,
+    child: Pid,
+    config: &SupervisorConfig<'_>,
+    initial_caps: &[InitialCapability],
+    state: SeccompNotificationState<'_>,
+    notif: nono::sandbox::SeccompNotif,
+) -> Result<()> {
     use nono::sandbox::{
         SYS_OPENAT, SYS_OPENAT2, classify_access_from_flags, continue_notif, deny_notif, inject_fd,
-        notif_id_valid, read_notif_path, read_open_how, recv_notif, resolve_notif_path,
-        respond_notif_errno, validate_openat2_size,
+        notif_id_valid, read_notif_path, read_open_how, resolve_notif_path, respond_notif_errno,
+        validate_openat2_size,
     };
     let SeccompNotificationState {
         rate_limiter,
         denials,
         mut trust_interceptor,
         pty,
+        unix_socket_decisions: _,
+        approvals,
     } = state;
 
     // 1. Receive the notification
-    let notif = recv_notif(notify_fd)?;
 
     // 2. Read the path from the child's memory (args[1] = pathname for openat/openat2)
     //    Then resolve dirfd-relative paths using /proc/PID/fd/DIRFD or /proc/PID/cwd.
@@ -315,7 +555,11 @@ pub(super) fn handle_seccomp_notification(
         std::borrow::Cow::Borrowed(canonicalized.as_path())
     };
 
-    // 4. Check protected roots BEFORE initial-set fast-path.
+    // 4. Check protected roots BEFORE initial-set fast-path. The one exception
+    // is an exact file the initial set grants: grant construction rejects any
+    // user or profile path inside a protected root, so such a grant is one nono
+    // made itself (the TLS-intercept trust bundle under the session directory).
+    // Without it, elevation would deny what Landlock allows.
     let protected_root = crate::protected_paths::overlapping_protected_root(
         &canonicalized,
         false,
@@ -327,7 +571,8 @@ pub(super) fn handle_seccomp_notification(
             false,
             config.protected_roots,
         )
-    });
+    })
+    .filter(|_| !grants_exact_file(&cap_check_path, access, initial_caps));
     if let Some(protected_root) = protected_root {
         debug!(
             "Seccomp: path {} blocked by protected root {}",
@@ -409,6 +654,7 @@ pub(super) fn handle_seccomp_notification(
                     &path,
                     &access,
                     config.protected_roots,
+                    config.deny_paths,
                     None,
                     Some(procfs_context),
                 ) {
@@ -484,6 +730,48 @@ pub(super) fn handle_seccomp_notification(
             return Ok(());
         }
         Err(_) => {}
+    }
+
+    // The procfs deny rules re-run when a granted path is opened, so asking a
+    // reviewer about another process's /proc entry can only end in a denial.
+    // Deny it here instead of sending hundreds of unanswerable approvals.
+    // Deny rules (deny groups and profile `filesystem.deny`) win over
+    // approvals: never ask a reviewer to open a path the policy denies.
+    if is_under_deny_path(&path, config.deny_paths)
+        || is_under_deny_path(&resolved_path, config.deny_paths)
+        || is_under_deny_path(&canonicalized, config.deny_paths)
+    {
+        debug!(
+            "Seccomp: path {} is denied by policy; denied without approval",
+            canonicalized.display()
+        );
+        record_denial(
+            denials,
+            DenialRecord {
+                path: canonicalized.clone(),
+                access,
+                reason: DenialReason::PolicyBlocked,
+            },
+        );
+        let _ = deny_notif(notify_fd, notif.id);
+        return Ok(());
+    }
+
+    if procfs_access_never_grantable(&resolved_path, &canonicalized, procfs_context) {
+        debug!(
+            "Seccomp: procfs path {} is never grantable; denied without approval",
+            resolved_path.display()
+        );
+        record_denial(
+            denials,
+            DenialRecord {
+                path: canonicalized.clone(),
+                access,
+                reason: DenialReason::PolicyBlocked,
+            },
+        );
+        let _ = deny_notif(notify_fd, notif.id);
+        return Ok(());
     }
 
     if !config.seccomp_policy.capability_elevation {
@@ -566,9 +854,68 @@ pub(super) fn handle_seccomp_notification(
         child_pid: child.as_raw() as u32,
         session_id: config.session_id.to_string(),
     };
-    let decision_started: Instant = Instant::now();
+    let pending = PendingFsApproval {
+        notify_fd,
+        notif_id: notif.id,
+        path,
+        canonicalized,
+        access,
+        procfs_context,
+        verified_digest,
+        request,
+        decision_started: Instant::now(),
+    };
 
-    let decision = match super::request_approval_with_relay_paused(config, &request, pty) {
+    // A backend that can decide concurrently answers on a worker thread, so
+    // the supervisor keeps servicing every other notification meanwhile.
+    if let Some(approvals) = approvals {
+        if let Err(pending) = approvals.submit(Box::new(pending)) {
+            debug!(
+                "Seccomp: {} approvals already in flight; denying {}",
+                MAX_CONCURRENT_APPROVALS,
+                pending.canonicalized.display()
+            );
+            record_denial(
+                denials,
+                DenialRecord {
+                    path: pending.canonicalized,
+                    access: pending.access,
+                    reason: DenialReason::RateLimited,
+                },
+            );
+            let _ = deny_notif(notify_fd, pending.notif_id);
+        }
+        return Ok(());
+    }
+
+    let decision = super::request_approval_with_relay(config, &pending.request, child, pty);
+    finish_fs_approval(config, denials, pending, decision)
+}
+
+/// Record, audit and act on the backend's answer to a file-open approval.
+///
+/// Runs on the supervisor thread for both synchronous and concurrent
+/// decisions, so a decision is applied the same way however it was reached.
+fn finish_fs_approval(
+    config: &SupervisorConfig<'_>,
+    denials: &mut Vec<DenialRecord>,
+    pending: PendingFsApproval,
+    decision: Result<ApprovalDecision>,
+) -> Result<()> {
+    use nono::sandbox::{deny_notif, inject_fd, notif_id_valid, respond_notif_errno};
+    let PendingFsApproval {
+        notify_fd,
+        notif_id,
+        path,
+        canonicalized,
+        access,
+        procfs_context,
+        verified_digest,
+        request,
+        decision_started,
+    } = pending;
+
+    let decision = match decision {
         Ok(d) => {
             if d.is_denied() {
                 record_denial(
@@ -595,7 +942,7 @@ pub(super) fn handle_seccomp_notification(
             let decision = ApprovalDecision::Denied {
                 reason: format!("Approval backend error: {e}"),
             };
-            let deny_result = deny_notif(notify_fd, notif.id);
+            let deny_result = deny_notif(notify_fd, notif_id);
             let audit_result = record_capability_audit(config, request, decision_started, decision);
             deny_result?;
             audit_result?;
@@ -605,12 +952,12 @@ pub(super) fn handle_seccomp_notification(
     if let Err(audit_error) =
         record_capability_audit(config, request, decision_started, decision.clone())
     {
-        let _ = deny_notif(notify_fd, notif.id);
+        let _ = deny_notif(notify_fd, notif_id);
         return Err(audit_error);
     }
 
     // 9. Second TOCTOU check before acting on the decision
-    if !notif_id_valid(notify_fd, notif.id)? {
+    if !notif_id_valid(notify_fd, notif_id)? {
         debug!("Seccomp notification expired (second TOCTOU check)");
         return Ok(());
     }
@@ -622,17 +969,18 @@ pub(super) fn handle_seccomp_notification(
             &path,
             &access,
             config.protected_roots,
+            config.deny_paths,
             verified_digest.as_deref(),
             Some(procfs_context),
         ) {
             Ok(file) => {
-                if let Err(e) = inject_fd(notify_fd, notif.id, file.as_raw_fd()) {
+                if let Err(e) = inject_fd(notify_fd, notif_id, file.as_raw_fd()) {
                     debug!(
                         "inject_fd failed for approved path {}: {}",
                         canonicalized.display(),
                         e
                     );
-                    let _ = deny_notif(notify_fd, notif.id);
+                    let _ = deny_notif(notify_fd, notif_id);
                 }
             }
             Err(e) => {
@@ -642,14 +990,14 @@ pub(super) fn handle_seccomp_notification(
                     e
                 );
                 if e.is_policy_blocked() {
-                    let _ = deny_notif(notify_fd, notif.id);
+                    let _ = deny_notif(notify_fd, notif_id);
                 } else {
-                    let _ = respond_notif_errno(notify_fd, notif.id, e.errno());
+                    let _ = respond_notif_errno(notify_fd, notif_id, e.errno());
                 }
             }
         }
     } else {
-        let _ = deny_notif(notify_fd, notif.id);
+        let _ = deny_notif(notify_fd, notif_id);
     }
 
     Ok(())
@@ -660,12 +1008,47 @@ pub(super) fn handle_seccomp_notification(
 /// Split out as an explicit type so the (testable) policy logic is decoupled
 /// from the (untestable) seccomp-notify response plumbing. Callers translate
 /// `Allow` to `continue_notif(…)` and `Deny` to `respond_notif_errno(…, EACCES)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NetworkDecision {
     /// Allow the operation.
     Allow,
     /// Fail the syscall with `EACCES`.
     Deny,
+    /// A pathname unix socket outside the granted set that the approval
+    /// backend may answer; denied when no backend can be consulted.
+    Ask {
+        path: std::path::PathBuf,
+        op: UnixSocketOp,
+    },
+}
+
+/// Whether a trapped network syscall on address `family` carries no policy
+/// decision under `policy`, so the supervisor must resume it untouched.
+///
+/// The network BPF filter traps `connect`/`bind`/`sendto`/`sendmsg`/`sendmmsg`
+/// by syscall number and cannot see the address family, so every mode
+/// receives sockaddrs it does not mediate:
+///
+/// - **AF_UNIX-only mode** (`linux.af_unix_mediation = "pathname"`, no
+///   proxy): TCP/UDP is Landlock's job, so non-`AF_UNIX` passes through.
+/// - **Proxy-only mode without AF_UNIX mediation** (`network.allow_domain`
+///   etc.): the filter exists to force TCP through the proxy. Unix-domain IPC
+///   is out of scope and stays governed by Landlock filesystem rules exactly
+///   as it is without a proxy, so `AF_UNIX` passes through. Denying it here
+///   broke JVM attach, Mockito, and every other local-IPC user the moment a
+///   domain allowlist was configured (issue #1901).
+/// - **Combined mode** (proxy + AF_UNIX mediation): everything is in scope.
+///
+/// Callers use this both for the policy decision (`Allow`) and to skip the
+/// rate limiter, so high-volume out-of-scope traffic cannot starve the
+/// decisions that matter.
+pub(super) fn network_notification_out_of_scope(policy: SeccompPolicy, family: u16) -> bool {
+    let is_unix = family == libc::AF_UNIX as u16;
+    match (policy.proxy_fallback, policy.af_unix_mediation) {
+        (false, true) => !is_unix,
+        (true, false) => is_unix,
+        _ => false,
+    }
 }
 
 /// Pure policy function: given a trapped syscall and the sockaddr the child
@@ -676,19 +1059,28 @@ pub(super) enum NetworkDecision {
 ///
 /// Policy:
 ///
-/// 1. **Pathname `AF_UNIX` is allowlist-mediated.** Filesystem-backed Unix
-///    sockets like `/tmp/test.sock` are IPC bound to a real path, so the
+/// 0. **Out-of-scope families pass through** (see
+///    [`network_notification_out_of_scope`]). In proxy-only mode without
+///    `linux.af_unix_mediation`, every `AF_UNIX` operation is allowed; in
+///    AF_UNIX-only mode, every non-`AF_UNIX` operation is allowed.
+///
+/// 1. **Pathname `AF_UNIX` is allowlist-mediated** when
+///    `linux.af_unix_mediation = "pathname"` is enabled. Filesystem-backed
+///    Unix sockets like `/tmp/test.sock` are IPC bound to a real path, so the
 ///    supervisor canonicalizes that path and checks it against explicit
 ///    [`UnixSocketCapability`] grants.
 ///
-///    **Abstract and unnamed `AF_UNIX` are denied.** The abstract namespace
-///    (`sun_path[0] == '\0'`) lives outside the filesystem, so pathname
-///    capabilities cannot mediate it. Unnamed sockets (addrlen == 2) have
-///    no path to check.
+///    **Abstract and unnamed `AF_UNIX` are denied** in that mode. The
+///    abstract namespace (`sun_path[0] == '\0'`) lives outside the
+///    filesystem, so pathname capabilities cannot mediate it. Unnamed sockets
+///    (addrlen == 2) have no path to check.
 ///
-/// 2. For `AF_INET`/`AF_INET6`:
-///    - `connect()` is allowed only to `127.0.0.1:proxy_port` (the nono proxy).
-///    - `bind()` is allowed on ports in `proxy_bind_ports` or within any range in `proxy_bind_port_ranges`.
+/// 2. For `AF_INET`/`AF_INET6` in proxy-only mode:
+///    - `connect()` is allowed to `127.0.0.1:proxy_port` (the nono proxy), to
+///      an explicitly granted `connect_port`, or to an explicitly granted
+///      localhost IPC port (the latter only on loopback).
+///    - `bind()` is allowed on ports in `proxy_bind_ports` or explicitly
+///      granted localhost IPC ports and ranges.
 ///    - Everything else is denied.
 pub(super) fn decide_network_notification(
     child_pid: u32,
@@ -700,9 +1092,21 @@ pub(super) fn decide_network_notification(
         SYS_BIND, SYS_CONNECT, SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO, UnixSocketKind,
     };
 
-    // AF_UNIX: allow only filesystem-backed (pathname) sockets that match an
-    // explicit socket capability. Abstract/unnamed sockets bypass pathname
-    // mediation, so deny them.
+    if network_notification_out_of_scope(config.seccomp_policy, sockaddr.family) {
+        debug!(
+            "Seccomp network mediation: family={} is out of scope for this mode \
+             (proxy_fallback={}, af_unix_mediation={}); allowing syscall nr={}",
+            sockaddr.family,
+            config.seccomp_policy.proxy_fallback,
+            config.seccomp_policy.af_unix_mediation,
+            syscall
+        );
+        return NetworkDecision::Allow;
+    }
+
+    // AF_UNIX with mediation enabled: allow only filesystem-backed (pathname)
+    // sockets that match an explicit socket capability. Abstract/unnamed
+    // sockets bypass pathname mediation, so deny them.
     if sockaddr.family == libc::AF_UNIX as u16 {
         match sockaddr.unix_kind {
             Some(UnixSocketKind::Pathname) => {
@@ -726,23 +1130,26 @@ pub(super) fn decide_network_notification(
         }
     }
 
-    if config.seccomp_policy.af_unix_mediation {
-        debug!(
-            "AF_UNIX-only seccomp mediation: allowing non-AF_UNIX syscall family={} nr={}",
-            sockaddr.family, syscall
-        );
-        return NetworkDecision::Allow;
-    }
-
     match syscall {
         SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG | SYS_SENDMMSG => {
-            // Allow connect/sendto/sendmsg/sendmmsg only to loopback + proxy port.
+            // An explicit `connect_port` grants direct connect() to that TCP
+            // port. Proxy and bidirectional localhost IPC grants remain loopback-only.
             // sendto/sendmsg/sendmmsg with a destination address is semantically
-            // equivalent to connect for network reach-out (issue #1089).
-            if sockaddr.is_loopback && sockaddr.port == config.proxy_port {
+            // equivalent to connect for network reach-out (issue #1089), but a TCP
+            // connect-port grant does not authorize those datagram-style syscalls.
+            let allowed_connect_port =
+                syscall == SYS_CONNECT && config.caps.tcp_connect_ports().contains(&sockaddr.port);
+            let allowed_loopback_port = sockaddr.port == config.proxy_port
+                || config.caps.localhost_ports().contains(&sockaddr.port)
+                || config
+                    .caps
+                    .localhost_port_ranges()
+                    .iter()
+                    .any(|&(start, end)| sockaddr.port >= start && sockaddr.port <= end);
+            if allowed_connect_port || (sockaddr.is_loopback && allowed_loopback_port) {
                 debug!(
-                    "Proxy seccomp: allowing network syscall nr={} to loopback:{}",
-                    syscall, sockaddr.port
+                    "Proxy seccomp: allowing network syscall nr={} to family={} port={} loopback={}",
+                    syscall, sockaddr.family, sockaddr.port, sockaddr.is_loopback
                 );
                 NetworkDecision::Allow
             } else {
@@ -756,6 +1163,12 @@ pub(super) fn decide_network_notification(
         SYS_BIND => {
             let port = sockaddr.port;
             let allowed = config.proxy_bind_ports.contains(&port)
+                || config.caps.localhost_ports().contains(&port)
+                || config
+                    .caps
+                    .localhost_port_ranges()
+                    .iter()
+                    .any(|&(start, end)| port >= start && port <= end)
                 || config
                     .proxy_bind_port_ranges
                     .iter()
@@ -849,6 +1262,16 @@ fn decide_af_unix_pathname(
             canonical.display()
         );
         NetworkDecision::Allow
+    } else if unix_socket_approvable(canonical.as_path(), op, config) {
+        debug!(
+            "Proxy seccomp: AF_UNIX {} on {} needs approval",
+            op,
+            canonical.display()
+        );
+        NetworkDecision::Ask {
+            path: canonical,
+            op,
+        }
     } else {
         debug!(
             "Proxy seccomp: denying AF_UNIX {} on {}: no matching capability",
@@ -857,6 +1280,90 @@ fn decide_af_unix_pathname(
         );
         NetworkDecision::Deny
     }
+}
+
+/// Whether a socket outside the granted set may be put to the approval
+/// backend. Mirrors file elevation: only with `capability_elevation`, never
+/// for nono's protected state or a path the policy denies, and never for
+/// datagram sends, which would ask once per message.
+fn unix_socket_approvable(
+    canonical: &std::path::Path,
+    op: UnixSocketOp,
+    config: &SupervisorConfig<'_>,
+) -> bool {
+    config.seccomp_policy.capability_elevation
+        && matches!(op, UnixSocketOp::Connect | UnixSocketOp::Bind)
+        && (op != UnixSocketOp::Bind
+            || canonical.parent().is_some_and(|parent| {
+                config
+                    .caps
+                    .path_covered_with_access(parent, AccessMode::Write)
+            }))
+        && crate::protected_paths::overlapping_protected_root(
+            canonical,
+            false,
+            config.protected_roots,
+        )
+        .is_none()
+        && !is_under_deny_path(canonical, config.deny_paths)
+}
+
+/// Put a unix socket request to the approval backend, honouring and
+/// recording session-scoped answers. Every failure path denies.
+fn request_unix_socket_approval(
+    config: &SupervisorConfig<'_>,
+    approval: Option<&mut UnixSocketApproval<'_>>,
+    path: &std::path::Path,
+    op: UnixSocketOp,
+) -> Result<ApprovalDecision> {
+    let Some(approval) = approval else {
+        return Ok(ApprovalDecision::Denied {
+            reason: "approval unavailable after the sandboxed process exited".to_string(),
+        });
+    };
+    let key = (path.to_path_buf(), op);
+    if let Some(decision) = approval.decisions.get(&key) {
+        return Ok(decision.clone());
+    }
+    if !approval.rate_limiter.try_acquire() {
+        debug!("Rate limited unix socket approval for {}", path.display());
+        return Ok(ApprovalDecision::Denied {
+            reason: "approval rate limit exceeded".to_string(),
+        });
+    }
+
+    let request = nono::supervisor::ApprovalRequest::UnixSocket {
+        request_id: format!("unix-socket-{}", unique_request_id()),
+        path: path.to_path_buf(),
+        op,
+        reason: Some("Sandbox intercepted unix socket operation (seccomp-notify)".to_string()),
+        child_pid: approval.child.as_raw() as u32,
+        session_id: config.session_id.to_string(),
+    };
+    let decision_started = Instant::now();
+    let decision = match super::request_approval_with_relay(
+        config,
+        &request,
+        approval.child,
+        approval.pty.as_deref_mut(),
+    ) {
+        Ok(decision) => decision,
+        Err(e) => {
+            warn!("Approval backend error for unix socket request: {}", e);
+            ApprovalDecision::Denied {
+                reason: format!("Approval backend error: {e}"),
+            }
+        }
+    };
+    let session_scoped = matches!(
+        decision,
+        ApprovalDecision::GrantedForSession | ApprovalDecision::DeniedForSession
+    );
+    record_capability_audit(config, request, decision_started, decision.clone())?;
+    if session_scoped {
+        approval.decisions.insert(key, decision.clone());
+    }
+    Ok(decision)
 }
 
 fn resolve_af_unix_sockaddr_path(
@@ -936,20 +1443,82 @@ fn canonicalize_unix_socket_bind_path(
 /// `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which preserves platform compatibility
 /// but carries the documented userspace-pointer TOCTOU limitation described
 /// by `read_notif_sockaddr`.
+pub(super) fn handle_combined_notification(
+    notify_fd: std::os::fd::RawFd,
+    child: Pid,
+    config: &SupervisorConfig<'_>,
+    initial_caps: &[InitialCapability],
+    state: SeccompNotificationState<'_>,
+    network_throttle: &mut NetworkDenialThrottle,
+    ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
+) -> Result<()> {
+    let notif = nono::sandbox::recv_notif(notify_fd)?;
+    if matches!(
+        notif.data.nr,
+        nono::sandbox::SYS_OPENAT | nono::sandbox::SYS_OPENAT2
+    ) {
+        if !config.seccomp_policy.needs_openat_notify() {
+            return nono::sandbox::deny_notif(notify_fd, notif.id);
+        }
+        handle_received_filesystem_notification(
+            notify_fd,
+            child,
+            config,
+            initial_caps,
+            state,
+            notif,
+        )
+    } else {
+        handle_received_network_notification(
+            notify_fd,
+            config,
+            network_throttle,
+            state.denials,
+            ipc_denials,
+            Some(UnixSocketApproval {
+                child,
+                rate_limiter: state.rate_limiter,
+                pty: state.pty,
+                decisions: state.unix_socket_decisions,
+            }),
+            notif,
+        )
+    }
+}
+
 pub(super) fn handle_network_notification(
     notify_fd: std::os::fd::RawFd,
     config: &SupervisorConfig<'_>,
-    rate_limiter: &mut RateLimiter,
+    network_throttle: &mut NetworkDenialThrottle,
     denials: &mut Vec<DenialRecord>,
     ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
 ) -> nono::error::Result<()> {
+    let notif = nono::sandbox::recv_notif(notify_fd)?;
+    handle_received_network_notification(
+        notify_fd,
+        config,
+        network_throttle,
+        denials,
+        ipc_denials,
+        None,
+        notif,
+    )
+}
+
+fn handle_received_network_notification(
+    notify_fd: std::os::fd::RawFd,
+    config: &SupervisorConfig<'_>,
+    network_throttle: &mut NetworkDenialThrottle,
+    denials: &mut Vec<DenialRecord>,
+    ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
+    mut approval: Option<UnixSocketApproval<'_>>,
+    notif: nono::sandbox::SeccompNotif,
+) -> nono::error::Result<()> {
     use nono::sandbox::{
         SYS_BIND, SYS_CONNECT, SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO, continue_notif, deny_notif,
-        notif_id_valid, read_mmsghdr_dests, read_msghdr_dest, read_notif_sockaddr, recv_notif,
+        notif_id_valid, read_mmsghdr_dests, read_msghdr_dest, read_notif_sockaddr,
         respond_notif_errno,
     };
-
-    let notif = recv_notif(notify_fd)?;
 
     // Read sockaddr from child's memory. The location depends on the syscall:
     //   connect(fd, sockaddr*, addrlen):   args[1] = sockaddr*, args[2] = addrlen
@@ -1085,29 +1654,20 @@ pub(super) fn handle_network_notification(
         }
     };
 
-    // In AfUnixOnly mode the BPF filter traps by syscall number and cannot
-    // distinguish address families, so TCP/UDP calls arrive here too. They
-    // carry no policy decision — pass them through without consuming a
-    // rate-limiter token, which would otherwise starve legitimate network
-    // traffic once the burst is exhausted.
-    if config.seccomp_policy.af_unix_mediation
-        && sockaddrs.iter().all(|s| s.family != libc::AF_UNIX as u16)
+    // The BPF filter traps by syscall number and cannot distinguish address
+    // families, so every mode receives sockaddrs it does not mediate: TCP/UDP
+    // in AF_UNIX-only mode, and AF_UNIX in proxy-only mode without
+    // `linux.af_unix_mediation`. Those carry no policy decision — pass them
+    // through without consuming a rate-limiter token, which would otherwise
+    // starve legitimate traffic once the burst is exhausted.
+    if sockaddrs
+        .iter()
+        .all(|s| network_notification_out_of_scope(config.seccomp_policy, s.family))
     {
         if let Err(e) = continue_notif(notify_fd, notif.id) {
-            debug!(
-                "continue_notif failed for non-AF_UNIX pass-through (AfUnixOnly): {}",
-                e
-            );
+            debug!("continue_notif failed for out-of-scope pass-through: {}", e);
             return deny_notif(notify_fd, notif.id);
         }
-        return Ok(());
-    }
-
-    // Rate limit: guard AF_UNIX mediation decisions and proxy-mode decisions
-    // against notification flooding from a compromised child.
-    if !rate_limiter.try_acquire() {
-        debug!("Rate limited network seccomp notification, denying");
-        let _ = deny_notif(notify_fd, notif.id);
         return Ok(());
     }
 
@@ -1118,17 +1678,62 @@ pub(super) fn handle_network_notification(
     }
 
     for sockaddr in &sockaddrs {
-        match decide_network_notification(notif.pid, notif.data.nr, sockaddr, config) {
-            NetworkDecision::Allow => {}
-            NetworkDecision::Deny => {
-                record_af_unix_ipc_denial(sockaddr, notif.pid, notif.data.nr, denials, ipc_denials);
-                respond_notif_errno(notify_fd, notif.id, libc::EACCES)?;
-                if let Err(err) = record_network_audit_denial(config, sockaddr, notif.data.nr) {
-                    warn!("Failed to record network denial audit event: {}", err);
+        let approval_denial =
+            match decide_network_notification(notif.pid, notif.data.nr, sockaddr, config) {
+                NetworkDecision::Allow => continue,
+                NetworkDecision::Deny => None,
+                NetworkDecision::Ask { path, op } => {
+                    match request_unix_socket_approval(config, approval.as_mut(), &path, op) {
+                        Ok(decision) => {
+                            if !notif_id_valid(notify_fd, notif.id)? {
+                                return Ok(());
+                            }
+                            match decision {
+                                ApprovalDecision::Granted | ApprovalDecision::GrantedForSession => {
+                                    continue;
+                                }
+                                ApprovalDecision::Denied { reason } => {
+                                    Some(format!("approval denied: {reason}"))
+                                }
+                                ApprovalDecision::DeniedForSession => {
+                                    Some("approval denied for this session".to_string())
+                                }
+                                ApprovalDecision::Timeout => Some("approval timed out".to_string()),
+                            }
+                        }
+                        Err(e) => {
+                            let _ = respond_notif_errno(notify_fd, notif.id, libc::EACCES);
+                            return Err(e);
+                        }
+                    }
                 }
-                return Ok(());
-            }
+            };
+        // Enforcement is unconditional: the throttle only bounds how
+        // much bookkeeping this denial may create.
+        let record = network_throttle.admit();
+        if record {
+            flush_suppressed_network_denials(config, network_throttle);
+            record_af_unix_ipc_denial(
+                sockaddr,
+                notif.pid,
+                notif.data.nr,
+                denials,
+                ipc_denials,
+                approval_denial.as_deref(),
+            );
         }
+        respond_notif_errno(notify_fd, notif.id, libc::EACCES)?;
+        if record
+            && let Err(err) = record_network_audit_denial(
+                config,
+                sockaddr,
+                notif.data.nr,
+                approval_denial.as_deref(),
+            )
+        {
+            warn!("Failed to record network denial audit event: {}", err);
+        }
+        return Ok(());
     }
 
     if let Err(e) = continue_notif(notify_fd, notif.id) {
@@ -1147,6 +1752,7 @@ fn record_af_unix_ipc_denial(
     syscall: i32,
     denials: &mut Vec<DenialRecord>,
     ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
+    approval_denial: Option<&str>,
 ) {
     if sockaddr.family != libc::AF_UNIX as u16 {
         return;
@@ -1161,7 +1767,7 @@ fn record_af_unix_ipc_denial(
     ipc_denials.push(nono::diagnostic::IpcDenialRecord::new(
         target,
         operation,
-        reason,
+        approval_denial.map_or(reason, str::to_string),
         remediation,
     ));
 
@@ -1253,10 +1859,53 @@ fn record_network_audit_denial(
     config: &SupervisorConfig<'_>,
     sockaddr: &nono::sandbox::SockaddrInfo,
     syscall: i32,
+    approval_denial: Option<&str>,
 ) -> nono::Result<()> {
     let target = network_audit_target(sockaddr);
-    let reason = network_audit_denial_reason(sockaddr, syscall);
-    let event = nono::undo::NetworkAuditEvent {
+    let reason = approval_denial.map_or_else(
+        || network_audit_denial_reason(sockaddr, syscall),
+        str::to_string,
+    );
+    let port = if sockaddr.port == 0 {
+        None
+    } else {
+        Some(sockaddr.port)
+    };
+    push_network_audit_event(config, network_denial_event(target, port, reason))
+}
+
+/// Emit one summary event for denials that were enforced but not recorded
+/// individually, then reset the counter. Failures are logged, never fatal.
+pub(super) fn flush_suppressed_network_denials(
+    config: &SupervisorConfig<'_>,
+    throttle: &mut NetworkDenialThrottle,
+) {
+    let count = throttle.take_suppressed();
+    if count == 0 {
+        return;
+    }
+    let event = network_denial_event(
+        "network syscalls (suppressed)".to_string(),
+        None,
+        format!(
+            "{count} network syscall denials were enforced but not individually recorded \
+             (audit rate limit exceeded)"
+        ),
+    );
+    if let Err(err) = push_network_audit_event(config, event) {
+        warn!(
+            "Failed to record suppressed network denial summary: {}",
+            err
+        );
+    }
+}
+
+fn network_denial_event(
+    target: String,
+    port: Option<u16>,
+    reason: String,
+) -> nono::undo::NetworkAuditEvent {
+    nono::undo::NetworkAuditEvent {
         timestamp_unix_ms: current_unix_millis(),
         mode: nono::undo::NetworkAuditMode::Connect,
         decision: nono::undo::NetworkAuditDecision::Deny,
@@ -1268,6 +1917,8 @@ fn record_network_audit_denial(
         denial_category: Some(nono::undo::NetworkAuditDenialCategory::HostDenied),
         endpoint_policy_action: None,
         endpoint_policy_rule: None,
+        endpoint_operation: None,
+        endpoint_protocol: None,
         approval_backend: None,
         credential_capture_action: None,
         credential_capture_name: None,
@@ -1285,32 +1936,39 @@ fn record_network_audit_denial(
         spiffe_context: None,
         target,
         upstream: None,
-        port: if sockaddr.port == 0 {
-            None
-        } else {
-            Some(sockaddr.port)
-        },
+        port,
         method: None,
         path: None,
         status: None,
         reason: Some(reason),
-    };
+    }
+}
+
+fn push_network_audit_event(
+    config: &SupervisorConfig<'_>,
+    event: nono::undo::NetworkAuditEvent,
+) -> nono::Result<()> {
+    // Record live first, then buffer with the outcome so finalization can
+    // retry a failed write. The buffer also feeds the session metadata.
+    let live_result = config.audit_recorder.as_ref().map(|recorder_mutex| {
+        recorder_mutex
+            .lock()
+            .map_err(|_| NonoError::Snapshot("Audit recorder lock poisoned".to_string()))
+            .and_then(|mut recorder| recorder.record_network_event(event.clone()))
+    });
+    let live_recorded = matches!(live_result, Some(Ok(())));
 
     if let Some(events_mutex) = config.network_audit_events {
         let mut events = events_mutex
             .lock()
             .map_err(|_| NonoError::Snapshot("Network audit event lock poisoned".to_string()))?;
-        events.push(event.clone());
+        events.push(nono_proxy::audit::BufferedAuditEvent {
+            event,
+            live_recorded,
+        });
     }
 
-    if let Some(recorder_mutex) = config.audit_recorder.as_ref() {
-        let mut recorder = recorder_mutex
-            .lock()
-            .map_err(|_| NonoError::Snapshot("Audit recorder lock poisoned".to_string()))?;
-        recorder.record_network_event(event)?;
-    }
-
-    Ok(())
+    live_result.unwrap_or(Ok(()))
 }
 
 fn network_audit_target(sockaddr: &nono::sandbox::SockaddrInfo) -> String {
@@ -1379,6 +2037,18 @@ fn current_unix_millis() -> u64 {
     }
 }
 
+/// Whether the initial set grants exactly this file with the requested access.
+/// Directory grants never qualify.
+fn grants_exact_file(
+    path: &std::path::Path,
+    requested: AccessMode,
+    initial_caps: &[InitialCapability],
+) -> bool {
+    initial_caps
+        .iter()
+        .any(|cap| cap.is_file && cap.path == path && cap.access.contains(requested))
+}
+
 /// Check if a path matches any capability in the initial set.
 ///
 /// Prefers the most specific capability. If the path is covered but the
@@ -1432,6 +2102,36 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn only_an_exact_sufficient_file_grant_counts_as_exact() {
+        let bundle = PathBuf::from("/state/nono/sessions/s1/intercept-ca.pem");
+        let caps = vec![
+            InitialCapability {
+                path: bundle.clone(),
+                access: AccessMode::Read,
+                is_file: true,
+            },
+            InitialCapability {
+                path: PathBuf::from("/state/nono/sessions/s2"),
+                access: AccessMode::ReadWrite,
+                is_file: false,
+            },
+        ];
+
+        assert!(grants_exact_file(&bundle, AccessMode::Read, &caps));
+        assert!(!grants_exact_file(&bundle, AccessMode::Write, &caps));
+        assert!(!grants_exact_file(
+            &PathBuf::from("/state/nono/sessions/s1/other.pem"),
+            AccessMode::Read,
+            &caps
+        ));
+        assert!(!grants_exact_file(
+            &PathBuf::from("/state/nono/sessions/s2/audit.log"),
+            AccessMode::Read,
+            &caps
+        ));
+    }
+
+    #[test]
     fn test_rate_limiter_allows_burst() {
         let mut limiter = RateLimiter::new(10, 5);
         for _ in 0..5 {
@@ -1449,6 +2149,32 @@ mod tests {
         assert!(!limiter.try_acquire());
         limiter.last_refill -= std::time::Duration::from_millis(500);
         assert!(limiter.try_acquire());
+    }
+
+    #[test]
+    fn test_network_denial_throttle_records_burst_then_counts_suppressed() {
+        let mut throttle =
+            NetworkDenialThrottle::new(crate::profile::NetworkDenialAuditLimits::default());
+        for _ in 0..crate::profile::NETWORK_DENIAL_AUDIT_DEFAULT_BURST {
+            assert!(throttle.admit());
+        }
+        assert!(!throttle.admit());
+        assert!(!throttle.admit());
+        assert!(!throttle.admit());
+        assert_eq!(throttle.take_suppressed(), 3);
+        assert_eq!(throttle.take_suppressed(), 0, "counter resets after take");
+    }
+
+    #[test]
+    fn test_network_denial_throttle_admits_again_after_refill() {
+        let mut throttle =
+            NetworkDenialThrottle::new(crate::profile::NetworkDenialAuditLimits::default());
+        for _ in 0..crate::profile::NETWORK_DENIAL_AUDIT_DEFAULT_BURST {
+            assert!(throttle.admit());
+        }
+        assert!(!throttle.admit());
+        throttle.limiter.last_refill -= std::time::Duration::from_millis(200);
+        assert!(throttle.admit());
     }
 
     #[test]
@@ -1605,15 +2331,21 @@ mod tests {
         ));
     }
 
-    // --- decide_network_notification tests (issue #685) ---------------------
+    // --- decide_network_notification tests (issue #685, #1901) --------------
     //
-    // These exercise the proxy-only seccomp fallback path that runs on
-    // Landlock < V4 kernels. The key invariant: pathname `AF_UNIX` must be
-    // checked against the explicit Unix-socket allowlist instead of being
-    // decided by TCP proxy ports.
+    // These exercise the seccomp network supervisor. Key invariants:
+    // - With `linux.af_unix_mediation = "pathname"`, pathname `AF_UNIX` is
+    //   checked against the explicit Unix-socket allowlist instead of being
+    //   decided by TCP proxy ports (#685).
+    // - In proxy-only mode (`network.allow_domain`) without AF_UNIX mediation,
+    //   `AF_UNIX` is out of scope and passes through; only TCP is forced to
+    //   the proxy (#1901).
 
     mod network_decision {
-        use super::super::{NetworkDecision, SupervisorConfig, decide_network_notification};
+        use super::super::{
+            NetworkDecision, SupervisorConfig, decide_network_notification,
+            network_notification_out_of_scope,
+        };
         use nix::libc;
         use nono::sandbox::{
             SYS_BIND, SYS_CONNECT, SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO, SockaddrInfo,
@@ -1637,7 +2369,7 @@ mod tests {
         }
 
         fn make_config<'a>(
-            backend: &'a DenyAllBackend,
+            backend: &'a dyn ApprovalBackend,
             proxy_port: u16,
             proxy_bind_ports: Vec<u16>,
             unix_socket_allowlist: &'a [UnixSocketCapability],
@@ -1652,7 +2384,7 @@ mod tests {
         }
 
         fn make_config_with_ranges<'a>(
-            backend: &'a DenyAllBackend,
+            backend: &'a dyn ApprovalBackend,
             proxy_port: u16,
             proxy_bind_ports: Vec<u16>,
             proxy_bind_port_ranges: Vec<(u16, u16)>,
@@ -1660,30 +2392,131 @@ mod tests {
         ) -> SupervisorConfig<'a> {
             static REDACTION_POLICY: std::sync::LazyLock<nono::ScrubPolicy> =
                 std::sync::LazyLock::new(nono::ScrubPolicy::secure_default);
+            static EMPTY_CAPS: std::sync::LazyLock<nono::CapabilitySet> =
+                std::sync::LazyLock::new(nono::CapabilitySet::default);
             SupervisorConfig {
+                session_socket_auth: false,
                 protected_roots: &[],
+                deny_paths: &[],
                 approval_backend: backend,
+                concurrent_approval_backend: None,
                 session_id: "test-net-decision",
+                remote_control: None,
                 attach_initial_client: false,
                 detach_sequence: None,
+                caps: &EMPTY_CAPS,
                 open_url_origins: &[],
                 open_url_allow_localhost: false,
                 audit_recorder: None,
                 network_audit_events: None,
+                proxy_handle: None,
                 redaction_policy: &REDACTION_POLICY,
                 allow_launch_services_active: false,
                 proxy_port,
                 proxy_bind_ports,
                 proxy_bind_port_ranges,
+                network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
                 unix_socket_allowlist,
+                // Combined mode: proxy-only TCP enforcement plus pathname
+                // AF_UNIX mediation. AF_UNIX allowlist checks only apply
+                // when `af_unix_mediation` is on; see
+                // `make_proxy_only_config` for the mediation-off variant.
                 seccomp_policy: super::super::SeccompPolicy {
                     capability_elevation: false,
                     proxy_fallback: true,
-                    af_unix_mediation: false,
+                    af_unix_mediation: true,
                     proc_comm_notify: false,
                 },
                 tool_sandbox_runtime: None,
             }
+        }
+
+        /// Proxy-only mode as selected by `network.allow_domain` on a profile
+        /// that leaves `linux.af_unix_mediation` at its default (off).
+        fn make_proxy_only_config<'a>(
+            backend: &'a DenyAllBackend,
+            proxy_port: u16,
+            proxy_bind_ports: Vec<u16>,
+        ) -> SupervisorConfig<'a> {
+            let mut config = make_config(backend, proxy_port, proxy_bind_ports, &[]);
+            config.seccomp_policy = super::super::SeccompPolicy {
+                capability_elevation: false,
+                proxy_fallback: true,
+                af_unix_mediation: false,
+                proc_comm_notify: false,
+            };
+            config
+        }
+
+        #[test]
+        fn flush_suppressed_network_denials_emits_one_summary_event_and_resets() {
+            let backend = DenyAllBackend;
+            let events = std::sync::Mutex::new(Vec::new());
+            let mut config = make_proxy_only_config(&backend, 8080, vec![]);
+            config.network_audit_events = Some(&events);
+
+            let mut throttle = super::super::NetworkDenialThrottle::new(
+                crate::profile::NetworkDenialAuditLimits::default(),
+            );
+
+            // Nothing suppressed: no event.
+            super::super::flush_suppressed_network_denials(&config, &mut throttle);
+            assert!(events.lock().expect("lock").is_empty());
+
+            // Exhaust the budget, then suppress 4 more denials.
+            while throttle.admit() {}
+            for _ in 0..3 {
+                assert!(!throttle.admit());
+            }
+
+            super::super::flush_suppressed_network_denials(&config, &mut throttle);
+            {
+                let recorded = events.lock().expect("lock");
+                assert_eq!(recorded.len(), 1, "exactly one summary event");
+                assert!(matches!(
+                    recorded[0].event.decision,
+                    nono::undo::NetworkAuditDecision::Deny
+                ));
+                assert!(!recorded[0].live_recorded, "no recorder configured");
+                let reason = recorded[0].event.reason.as_deref().unwrap_or_default();
+                assert!(reason.starts_with("4 network syscall denials"), "{reason}");
+            }
+
+            // Counter was reset: a second flush adds nothing.
+            super::super::flush_suppressed_network_denials(&config, &mut throttle);
+            assert_eq!(events.lock().expect("lock").len(), 1);
+        }
+
+        #[test]
+        fn network_audit_event_buffers_live_write_outcome() {
+            let backend = DenyAllBackend;
+            let events = std::sync::Mutex::new(Vec::new());
+            let dir = tempfile::tempdir().expect("tempdir");
+            let recorder = std::sync::Arc::new(std::sync::Mutex::new(
+                crate::audit_integrity::AuditRecorder::new(dir.path().to_path_buf())
+                    .expect("recorder"),
+            ));
+            let mut config = make_proxy_only_config(&backend, 8080, vec![]);
+            config.network_audit_events = Some(&events);
+            config.audit_recorder = Some(std::sync::Arc::clone(&recorder));
+
+            let event =
+                || super::super::network_denial_event("a".to_string(), None, "r".to_string());
+            super::super::push_network_audit_event(&config, event()).expect("live write");
+
+            // A closed recorder rejects the live write; the event must stay
+            // buffered as unrecorded so finalization can retry it.
+            recorder
+                .lock()
+                .expect("lock")
+                .record_session_ended("2026-01-01T00:00:00Z".to_string(), 0)
+                .expect("end");
+            assert!(super::super::push_network_audit_event(&config, event()).is_err());
+
+            let buffered = events.lock().expect("lock");
+            assert_eq!(buffered.len(), 2);
+            assert!(buffered[0].live_recorded);
+            assert!(!buffered[1].live_recorded);
         }
 
         fn unix_pathname(path: &Path) -> SockaddrInfo {
@@ -1822,6 +2655,355 @@ mod tests {
             );
         }
 
+        fn make_elevated_config(backend: &dyn ApprovalBackend) -> SupervisorConfig<'_> {
+            let mut config = make_config(backend, 8080, Vec::new(), &[]);
+            config.seccomp_policy.capability_elevation = true;
+            config
+        }
+
+        struct TestApprovalBackend<F>(F);
+
+        impl<F> ApprovalBackend for TestApprovalBackend<F>
+        where
+            F: Fn(&ApprovalRequest) -> nono::Result<ApprovalDecision> + Send + Sync,
+        {
+            fn request_approval(
+                &self,
+                request: &ApprovalRequest,
+            ) -> nono::Result<ApprovalDecision> {
+                self.0(request)
+            }
+
+            fn backend_name(&self) -> &str {
+                "test-approval"
+            }
+        }
+
+        #[test]
+        fn unix_socket_session_cache_requires_successful_audit() {
+            use super::super::{RateLimiter, UnixSocketApproval, request_unix_socket_approval};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let calls = AtomicUsize::new(0);
+            let backend = TestApprovalBackend(|_: &ApprovalRequest| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ApprovalDecision::GrantedForSession)
+            });
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut recorder = crate::audit_integrity::AuditRecorder::new(dir.path().to_path_buf())
+                .expect("recorder");
+            recorder
+                .record_session_ended("ended".into(), 0)
+                .expect("close recorder");
+            let mut config = make_elevated_config(&backend);
+            config.audit_recorder = Some(std::sync::Arc::new(std::sync::Mutex::new(recorder)));
+            let mut limiter = RateLimiter::new(10, 10);
+            let mut decisions = Default::default();
+            let mut approval = UnixSocketApproval {
+                child: nix::unistd::Pid::this(),
+                rate_limiter: &mut limiter,
+                pty: None,
+                decisions: &mut decisions,
+            };
+            let path = dir.path().join("test.sock");
+            for _ in 0..2 {
+                assert!(
+                    request_unix_socket_approval(
+                        &config,
+                        Some(&mut approval),
+                        &path,
+                        nono::UnixSocketOp::Connect
+                    )
+                    .is_err()
+                );
+                assert!(approval.decisions.is_empty());
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            let recovered = tempfile::tempdir().expect("recovered audit dir");
+            config.audit_recorder = Some(std::sync::Arc::new(std::sync::Mutex::new(
+                crate::audit_integrity::AuditRecorder::new(recovered.path().to_path_buf())
+                    .expect("recorder"),
+            )));
+            for _ in 0..2 {
+                assert!(
+                    request_unix_socket_approval(
+                        &config,
+                        Some(&mut approval),
+                        &path,
+                        nono::UnixSocketOp::Connect
+                    )
+                    .expect("approval")
+                    .is_granted()
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(
+                config
+                    .audit_recorder
+                    .as_ref()
+                    .expect("recorder")
+                    .lock()
+                    .expect("lock")
+                    .event_count(),
+                1
+            );
+        }
+
+        #[test]
+        fn unix_socket_session_cache_is_scoped_by_path_and_operation() {
+            use super::super::{RateLimiter, UnixSocketApproval, request_unix_socket_approval};
+            use nono::UnixSocketOp::{Bind, Connect};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            for decision in [
+                ApprovalDecision::Granted,
+                ApprovalDecision::GrantedForSession,
+                ApprovalDecision::Denied {
+                    reason: "reviewer refused the operation".into(),
+                },
+                ApprovalDecision::DeniedForSession,
+                ApprovalDecision::Timeout,
+            ] {
+                let calls = AtomicUsize::new(0);
+                let backend = TestApprovalBackend(|_: &ApprovalRequest| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(decision.clone())
+                });
+                let config = make_elevated_config(&backend);
+                let mut limiter = RateLimiter::new(10, 10);
+                let mut decisions = Default::default();
+                let mut approval = UnixSocketApproval {
+                    child: nix::unistd::Pid::this(),
+                    rate_limiter: &mut limiter,
+                    pty: None,
+                    decisions: &mut decisions,
+                };
+                for (path, op) in [
+                    ("/a.sock", Connect),
+                    ("/a.sock", Connect),
+                    ("/a.sock", Bind),
+                    ("/b.sock", Connect),
+                ] {
+                    assert_eq!(
+                        request_unix_socket_approval(
+                            &config,
+                            Some(&mut approval),
+                            Path::new(path),
+                            op
+                        )
+                        .map(|answer| serde_json::to_value(answer).expect("serialize decision"))
+                        .expect("approval"),
+                        serde_json::to_value(&decision).expect("serialize expected decision")
+                    );
+                }
+                let session_scoped = matches!(
+                    decision,
+                    ApprovalDecision::GrantedForSession | ApprovalDecision::DeniedForSession
+                );
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    if session_scoped { 3 } else { 4 }
+                );
+                assert_eq!(approval.decisions.len(), if session_scoped { 3 } else { 0 });
+            }
+        }
+
+        #[test]
+        fn unix_socket_approval_failures_keep_their_cause() {
+            use super::super::{RateLimiter, UnixSocketApproval, request_unix_socket_approval};
+            let backend = TestApprovalBackend(|_: &ApprovalRequest| {
+                Err(nono::NonoError::SandboxInit("backend unavailable".into()))
+            });
+            let config = make_elevated_config(&backend);
+            let mut limiter = RateLimiter::new(0, 1);
+            let mut decisions = Default::default();
+            let mut approval = UnixSocketApproval {
+                child: nix::unistd::Pid::this(),
+                rate_limiter: &mut limiter,
+                pty: None,
+                decisions: &mut decisions,
+            };
+            let path = Path::new("/test.sock");
+            for (available, expected) in [
+                (true, "Approval backend error:"),
+                (true, "approval rate limit exceeded"),
+                (false, "approval unavailable"),
+            ] {
+                let context = if available { Some(&mut approval) } else { None };
+                let decision = request_unix_socket_approval(
+                    &config,
+                    context,
+                    path,
+                    nono::UnixSocketOp::Connect,
+                )
+                .expect("decision");
+                let ApprovalDecision::Denied { reason } = decision else {
+                    panic!("expected denial")
+                };
+                assert!(reason.contains(expected), "{reason}");
+            }
+            assert!(decisions.is_empty());
+        }
+
+        #[test]
+        fn unix_socket_denial_cause_reaches_diagnostics_and_audit() {
+            let backend = DenyAllBackend;
+            let events = std::sync::Mutex::new(Vec::new());
+            let mut config = make_elevated_config(&backend);
+            config.network_audit_events = Some(&events);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = socket_path(&dir, "test.sock");
+            let _listener = UnixListener::bind(&path).expect("bind socket");
+            let sockaddr = unix_pathname(&path);
+            for reason in [
+                None,
+                Some("approval timed out"),
+                Some("approval denied for this session"),
+                Some("approval denied: backend unavailable"),
+            ] {
+                let mut denials = Vec::new();
+                let mut ipc_denials = Vec::new();
+                super::super::record_af_unix_ipc_denial(
+                    &sockaddr,
+                    test_pid(),
+                    SYS_CONNECT,
+                    &mut denials,
+                    &mut ipc_denials,
+                    reason,
+                );
+                assert_eq!(ipc_denials.len(), 1);
+                assert_eq!(
+                    ipc_denials[0].reason,
+                    reason.unwrap_or("no matching unix_socket capability")
+                );
+                super::super::record_network_audit_denial(&config, &sockaddr, SYS_CONNECT, reason)
+                    .expect("audit");
+                let recorded = events.lock().expect("lock");
+                let event = &recorded.last().expect("audit event").event;
+                assert_eq!(
+                    event.reason.as_deref(),
+                    Some(reason.unwrap_or(
+                        "pathname AF_UNIX connect denied: no matching unix_socket capability"
+                    ))
+                );
+            }
+        }
+
+        #[test]
+        fn af_unix_bind_approval_requires_a_writable_parent_directory() {
+            let backend = DenyAllBackend;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = socket_path(&dir, "new.sock");
+            for access in [
+                None,
+                Some(nono::AccessMode::Read),
+                Some(nono::AccessMode::Write),
+                Some(nono::AccessMode::ReadWrite),
+            ] {
+                let mut caps = nono::CapabilitySet::new();
+                if let Some(access) = access {
+                    caps.add_fs(nono::FsCapability::new_dir(dir.path(), access).expect("fs grant"));
+                }
+                let mut config = make_elevated_config(&backend);
+                config.caps = &caps;
+                let decision = decide_network_notification(
+                    test_pid(),
+                    SYS_BIND,
+                    &unix_pathname(&path),
+                    &config,
+                );
+                if matches!(
+                    access,
+                    Some(nono::AccessMode::Write | nono::AccessMode::ReadWrite)
+                ) {
+                    assert_eq!(
+                        decision,
+                        NetworkDecision::Ask {
+                            path: dir
+                                .path()
+                                .canonicalize()
+                                .expect("canonical")
+                                .join("new.sock"),
+                            op: nono::UnixSocketOp::Bind
+                        }
+                    );
+                } else {
+                    assert_eq!(decision, NetworkDecision::Deny);
+                }
+            }
+        }
+
+        #[test]
+        fn af_unix_connect_without_grant_asks_when_elevation_is_on() {
+            let backend = DenyAllBackend;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = socket_path(&dir, "test.sock");
+            let _listener = UnixListener::bind(&path).expect("bind unix listener");
+            let config = make_elevated_config(&backend);
+            assert_eq!(
+                decide_network_notification(
+                    test_pid(),
+                    SYS_CONNECT,
+                    &unix_pathname(&path),
+                    &config,
+                ),
+                NetworkDecision::Ask {
+                    path: path.canonicalize().expect("canonical"),
+                    op: nono::UnixSocketOp::Connect,
+                }
+            );
+        }
+
+        #[test]
+        fn af_unix_datagram_send_is_never_asked() {
+            let backend = DenyAllBackend;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = socket_path(&dir, "test.sock");
+            let _listener = UnixListener::bind(&path).expect("bind unix listener");
+            let config = make_elevated_config(&backend);
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_SENDTO, &unix_pathname(&path), &config),
+                NetworkDecision::Deny
+            );
+        }
+
+        #[test]
+        fn af_unix_denied_or_protected_paths_are_never_asked() {
+            let backend = DenyAllBackend;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = socket_path(&dir, "test.sock");
+            let _listener = UnixListener::bind(&path).expect("bind unix listener");
+            let root = dir.path().canonicalize().expect("canonical");
+            let roots = vec![root];
+
+            let mut config = make_elevated_config(&backend);
+            config.deny_paths = &roots;
+            assert_eq!(
+                decide_network_notification(
+                    test_pid(),
+                    SYS_CONNECT,
+                    &unix_pathname(&path),
+                    &config,
+                ),
+                NetworkDecision::Deny,
+                "a path the policy denies must not reach a reviewer"
+            );
+
+            let mut config = make_elevated_config(&backend);
+            config.protected_roots = &roots;
+            assert_eq!(
+                decide_network_notification(
+                    test_pid(),
+                    SYS_CONNECT,
+                    &unix_pathname(&path),
+                    &config,
+                ),
+                NetworkDecision::Deny,
+                "nono's protected state must not reach a reviewer"
+            );
+        }
+
         #[test]
         fn af_unix_pathname_bind_requires_connect_bind_grant() {
             let backend = DenyAllBackend;
@@ -1895,9 +3077,9 @@ mod tests {
             );
         }
 
-        /// Scope-limit test: abstract-namespace AF_UNIX (`sun_path[0] == 0`)
-        /// is not covered by pathname socket capabilities, so it stays
-        /// denied.
+        /// Scope-limit test: with AF_UNIX mediation enabled, abstract-namespace
+        /// AF_UNIX (`sun_path[0] == 0`) is not covered by pathname socket
+        /// capabilities, so it stays denied.
         #[test]
         fn af_unix_abstract_is_denied() {
             let backend = DenyAllBackend;
@@ -1913,8 +3095,9 @@ mod tests {
             );
         }
 
-        /// Unnamed AF_UNIX (`addrlen == 2`) has no path to check, so fail
-        /// closed — consistent with abstract handling.
+        /// With AF_UNIX mediation enabled, unnamed AF_UNIX (`addrlen == 2`)
+        /// has no path to check, so fail closed — consistent with abstract
+        /// handling.
         #[test]
         fn af_unix_unnamed_is_denied() {
             let backend = DenyAllBackend;
@@ -1923,6 +3106,239 @@ mod tests {
                 decide_network_notification(test_pid(), SYS_BIND, &unix_unnamed(), &config),
                 NetworkDecision::Deny
             );
+        }
+
+        // --- issue #1901: proxy-only mode must not mediate AF_UNIX ----------
+
+        /// Regression for #1901: `network.allow_domain` alone (proxy-only,
+        /// `af_unix_mediation` off) must not deny pathname `bind(AF_UNIX)`,
+        /// even with no socket grant. This is what broke JVM attach / Mockito.
+        #[test]
+        fn proxy_only_without_af_unix_mediation_allows_pathname_bind_without_grant() {
+            let backend = DenyAllBackend;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = socket_path(&dir, "p.sock");
+            let config = make_proxy_only_config(&backend, 8080, Vec::new());
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_BIND, &unix_pathname(&path), &config),
+                NetworkDecision::Allow,
+                "AF_UNIX is out of scope for proxy-only enforcement (#1901)"
+            );
+        }
+
+        /// Same for connect/sendto/sendmsg/sendmmsg on an unlisted pathname socket.
+        #[test]
+        fn proxy_only_without_af_unix_mediation_allows_pathname_connect_and_send() {
+            let backend = DenyAllBackend;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = socket_path(&dir, "p.sock");
+            let _listener = UnixListener::bind(&path).expect("bind unix listener");
+            let config = make_proxy_only_config(&backend, 8080, Vec::new());
+            for syscall in [SYS_CONNECT, SYS_SENDTO, SYS_SENDMSG, SYS_SENDMMSG] {
+                assert_eq!(
+                    decide_network_notification(
+                        test_pid(),
+                        syscall,
+                        &unix_pathname(&path),
+                        &config
+                    ),
+                    NetworkDecision::Allow,
+                    "syscall {syscall} on an unlisted AF_UNIX path must pass through"
+                );
+            }
+        }
+
+        /// Abstract and unnamed AF_UNIX are only denied when mediation is on.
+        /// The #1901 reporter saw abstract binds fail too, which is what
+        /// proved the denial was not a filesystem grant issue.
+        #[test]
+        fn proxy_only_without_af_unix_mediation_allows_abstract_and_unnamed() {
+            let backend = DenyAllBackend;
+            let config = make_proxy_only_config(&backend, 8080, Vec::new());
+            for syscall in [SYS_BIND, SYS_CONNECT, SYS_SENDTO] {
+                assert_eq!(
+                    decide_network_notification(test_pid(), syscall, &unix_abstract(), &config),
+                    NetworkDecision::Allow,
+                    "abstract AF_UNIX syscall {syscall} must pass through"
+                );
+            }
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_BIND, &unix_unnamed(), &config),
+                NetworkDecision::Allow
+            );
+        }
+
+        /// Security-critical: the #1901 pass-through is family-scoped. In the
+        /// same proxy-only config, TCP must still be forced to the proxy.
+        #[test]
+        fn proxy_only_without_af_unix_mediation_still_enforces_tcp() {
+            let backend = DenyAllBackend;
+            let config = make_proxy_only_config(&backend, 8080, vec![3000]);
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_external(8080), &config),
+                NetworkDecision::Deny,
+                "external TCP connect must still be denied"
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_loopback(9999), &config),
+                NetworkDecision::Deny,
+                "loopback TCP connect to a non-proxy port must still be denied"
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_loopback(8080), &config),
+                NetworkDecision::Allow,
+                "loopback TCP connect to the proxy port is allowed"
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_BIND, &inet_loopback(3001), &config),
+                NetworkDecision::Deny,
+                "TCP bind outside proxy_bind_ports must still be denied"
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_BIND, &inet_loopback(3000), &config),
+                NetworkDecision::Allow
+            );
+        }
+
+        /// A supervised proxy session must also honor explicit outbound TCP port grants.
+        #[test]
+        fn proxy_only_allows_explicit_tcp_connect_ports() {
+            let backend = DenyAllBackend;
+            let mut caps = nono::CapabilitySet::default();
+            caps.add_tcp_connect_port(5432);
+            let mut config = make_proxy_only_config(&backend, 8080, Vec::new());
+            config.caps = &caps;
+
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_loopback(5432), &config),
+                NetworkDecision::Allow,
+                "an explicitly granted TCP connect port must be allowed in supervised proxy mode"
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_external(5432), &config),
+                NetworkDecision::Allow,
+                "an explicit connect-port grant authorizes direct outbound connections"
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_loopback(5433), &config),
+                NetworkDecision::Deny,
+                "an ungranted TCP connect port must remain denied"
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_external(5433), &config),
+                NetworkDecision::Deny,
+                "an ungranted external TCP port must remain denied"
+            );
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_SENDTO, &inet_external(5432), &config),
+                NetworkDecision::Deny,
+                "a TCP connect-port grant must not authorize datagram-style sendto"
+            );
+        }
+
+        /// Regression test for issue #2020: seccomp proxy fallback must preserve
+        /// bidirectional localhost grants that Landlock already honors.
+        #[test]
+        fn proxy_only_allows_explicit_localhost_ports_and_ranges() {
+            let backend = DenyAllBackend;
+            let mut caps = nono::CapabilitySet::default();
+            caps.add_localhost_port(3001);
+            caps.add_localhost_port_range(4000, 4002)
+                .expect("valid localhost port range");
+            let mut config = make_proxy_only_config(&backend, 8080, Vec::new());
+            config.caps = &caps;
+
+            for port in [3001, 4000, 4002] {
+                assert_eq!(
+                    decide_network_notification(
+                        test_pid(),
+                        SYS_CONNECT,
+                        &inet_loopback(port),
+                        &config
+                    ),
+                    NetworkDecision::Allow,
+                    "loopback connect to explicitly open port {port} must be allowed"
+                );
+                assert_eq!(
+                    decide_network_notification(
+                        test_pid(),
+                        SYS_BIND,
+                        &inet_loopback(port),
+                        &config
+                    ),
+                    NetworkDecision::Allow,
+                    "bind to explicitly open port {port} must be allowed"
+                );
+                assert_eq!(
+                    decide_network_notification(
+                        test_pid(),
+                        SYS_CONNECT,
+                        &inet_external(port),
+                        &config
+                    ),
+                    NetworkDecision::Deny,
+                    "open-port must not authorize an external destination on port {port}"
+                );
+            }
+
+            assert_eq!(
+                decide_network_notification(test_pid(), SYS_CONNECT, &inet_loopback(4003), &config),
+                NetworkDecision::Deny,
+                "a port outside the explicit range must remain denied"
+            );
+        }
+
+        /// Full truth table for the scope predicate shared by the policy
+        /// decision and the rate-limiter bypass.
+        #[test]
+        fn network_notification_out_of_scope_truth_table() {
+            use super::super::SeccompPolicy;
+            let policy = |proxy_fallback, af_unix_mediation| SeccompPolicy {
+                capability_elevation: false,
+                proxy_fallback,
+                af_unix_mediation,
+                proc_comm_notify: false,
+            };
+            let unix = libc::AF_UNIX as u16;
+            let inet = libc::AF_INET as u16;
+            let inet6 = libc::AF_INET6 as u16;
+
+            // Proxy-only, mediation off: AF_UNIX out of scope, TCP in scope.
+            assert!(network_notification_out_of_scope(policy(true, false), unix));
+            assert!(!network_notification_out_of_scope(
+                policy(true, false),
+                inet
+            ));
+            assert!(!network_notification_out_of_scope(
+                policy(true, false),
+                inet6
+            ));
+
+            // AF_UNIX-only: TCP out of scope, AF_UNIX in scope.
+            assert!(!network_notification_out_of_scope(
+                policy(false, true),
+                unix
+            ));
+            assert!(network_notification_out_of_scope(policy(false, true), inet));
+            assert!(network_notification_out_of_scope(
+                policy(false, true),
+                inet6
+            ));
+
+            // Combined: everything in scope.
+            assert!(!network_notification_out_of_scope(policy(true, true), unix));
+            assert!(!network_notification_out_of_scope(policy(true, true), inet));
+
+            // Neither: no network notify fd is installed, but fail closed
+            // (nothing is declared out of scope) if one somehow arrives.
+            assert!(!network_notification_out_of_scope(
+                policy(false, false),
+                unix
+            ));
+            assert!(!network_notification_out_of_scope(
+                policy(false, false),
+                inet
+            ));
         }
 
         /// Security-critical: the `AF_UNIX → Allow` short-circuit must not
@@ -2285,5 +3701,242 @@ mod proc_task_comm_tests {
         assert!(proc_comm_notify_allows_access(AccessMode::Write));
         assert!(proc_comm_notify_allows_access(AccessMode::ReadWrite));
         assert!(!proc_comm_notify_allows_access(AccessMode::Read));
+    }
+}
+
+#[cfg(test)]
+mod concurrent_approval_tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::Duration;
+
+    /// Answers once released, so tests control how many decisions are pending.
+    #[derive(Default)]
+    struct GatedBackend {
+        released: StdMutex<bool>,
+        gate: Condvar,
+    }
+
+    impl GatedBackend {
+        fn release(&self) {
+            *self.released.lock().expect("gate lock") = true;
+            self.gate.notify_all();
+        }
+    }
+
+    impl ApprovalBackend for GatedBackend {
+        fn request_approval(
+            &self,
+            _: &nono::supervisor::ApprovalRequest,
+        ) -> Result<ApprovalDecision> {
+            let mut released = self.released.lock().expect("gate lock");
+            while !*released {
+                released = self.gate.wait(released).expect("gate wait");
+            }
+            Ok(ApprovalDecision::Denied {
+                reason: "test".to_string(),
+            })
+        }
+        fn backend_name(&self) -> &str {
+            "test-gated"
+        }
+    }
+
+    struct PanickingBackend;
+
+    impl ApprovalBackend for PanickingBackend {
+        fn request_approval(
+            &self,
+            _: &nono::supervisor::ApprovalRequest,
+        ) -> Result<ApprovalDecision> {
+            panic!("backend failure under test");
+        }
+        fn backend_name(&self) -> &str {
+            "test-panic"
+        }
+    }
+
+    fn config(backend: &dyn ApprovalBackend) -> SupervisorConfig<'_> {
+        static REDACTION_POLICY: std::sync::LazyLock<nono::ScrubPolicy> =
+            std::sync::LazyLock::new(nono::ScrubPolicy::secure_default);
+        static EMPTY_CAPS: std::sync::LazyLock<nono::CapabilitySet> =
+            std::sync::LazyLock::new(nono::CapabilitySet::default);
+        SupervisorConfig {
+            session_socket_auth: false,
+            protected_roots: &[],
+            deny_paths: &[],
+            approval_backend: backend,
+            concurrent_approval_backend: None,
+            session_id: "test-concurrent-approvals",
+            remote_control: None,
+            attach_initial_client: false,
+            detach_sequence: None,
+            caps: &EMPTY_CAPS,
+            open_url_origins: &[],
+            open_url_allow_localhost: false,
+            audit_recorder: None,
+            network_audit_events: None,
+            proxy_handle: None,
+            redaction_policy: &REDACTION_POLICY,
+            allow_launch_services_active: false,
+            seccomp_policy: SeccompPolicy {
+                capability_elevation: true,
+                proxy_fallback: false,
+                af_unix_mediation: false,
+                proc_comm_notify: false,
+            },
+            proxy_port: 0,
+            proxy_bind_ports: vec![],
+            proxy_bind_port_ranges: vec![],
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
+            unix_socket_allowlist: &[],
+            tool_sandbox_runtime: None,
+        }
+    }
+
+    /// A pending approval for a notification that does not exist: acting on it
+    /// fails, which these tests ignore.
+    fn pending(n: u64) -> Box<PendingFsApproval> {
+        let path = std::path::PathBuf::from(format!("/nonexistent/approval-{n}"));
+        Box::new(PendingFsApproval {
+            notify_fd: -1,
+            notif_id: n,
+            path: path.clone(),
+            canonicalized: path.clone(),
+            access: AccessMode::Read,
+            procfs_context: ProcfsAccessContext::new(1, None),
+            verified_digest: None,
+            request: nono::supervisor::ApprovalRequest::Capability {
+                request_id: format!("test-{n}"),
+                path,
+                access: AccessMode::Read,
+                reason: None,
+                child_pid: 1,
+                session_id: "test-concurrent-approvals".to_string(),
+            },
+            decision_started: Instant::now(),
+        })
+    }
+
+    /// Apply results until none are pending, failing after a few seconds.
+    fn complete_all(
+        approvals: &mut ConcurrentApprovals,
+        config: &SupervisorConfig<'_>,
+        denials: &mut Vec<DenialRecord>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !approvals.pending.is_empty() {
+            assert!(Instant::now() < deadline, "decisions never arrived");
+            let mut pfd = libc::pollfd {
+                fd: approvals.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized pollfd, valid for this call.
+            unsafe { libc::poll(&mut pfd, 1, 100) };
+            approvals.complete_ready(config, denials);
+        }
+    }
+
+    #[test]
+    fn requests_past_the_in_flight_cap_are_refused() {
+        let backend = Arc::new(GatedBackend::default());
+        let config = config(backend.as_ref());
+        let mut approvals =
+            ConcurrentApprovals::new(backend.clone()).expect("concurrent approvals");
+        for n in 0..MAX_CONCURRENT_APPROVALS as u64 {
+            assert!(approvals.submit(pending(n)).is_ok(), "request {n} refused");
+        }
+        let refused = approvals
+            .submit(pending(u64::MAX))
+            .expect_err("request past the cap must be refused");
+        assert_eq!(refused.notif_id, u64::MAX);
+
+        backend.release();
+        let mut denials = Vec::new();
+        complete_all(&mut approvals, &config, &mut denials);
+        assert_eq!(denials.len(), MAX_CONCURRENT_APPROVALS);
+        assert!(
+            denials
+                .iter()
+                .all(|d| matches!(d.reason, DenialReason::UserDenied))
+        );
+        assert!(approvals.submit(pending(0)).is_ok(), "cap frees up");
+        complete_all(&mut approvals, &config, &mut denials);
+    }
+
+    #[test]
+    fn a_panicking_backend_is_a_backend_error() {
+        let backend = Arc::new(PanickingBackend);
+        let config = config(backend.as_ref());
+        let mut approvals =
+            ConcurrentApprovals::new(backend.clone()).expect("concurrent approvals");
+        assert!(approvals.submit(pending(1)).is_ok());
+        let mut denials = Vec::new();
+        complete_all(&mut approvals, &config, &mut denials);
+        assert_eq!(denials.len(), 1);
+        assert!(matches!(denials[0].reason, DenialReason::BackendError));
+    }
+
+    /// Reports, once released, whether its caller had cancelled it.
+    #[derive(Default)]
+    struct CancellationProbe {
+        gate: GatedBackend,
+        saw_cancelled: StdMutex<Option<std::sync::mpsc::Sender<bool>>>,
+    }
+
+    impl ApprovalBackend for CancellationProbe {
+        fn request_approval(
+            &self,
+            request: &nono::supervisor::ApprovalRequest,
+        ) -> Result<ApprovalDecision> {
+            let decision = self.gate.request_approval(request);
+            if let Some(tx) = self.saw_cancelled.lock().expect("probe lock").as_ref() {
+                let _ = tx.send(crate::approval_runtime::approval_cancelled());
+            }
+            decision
+        }
+        fn backend_name(&self) -> &str {
+            "test-cancellation"
+        }
+    }
+
+    #[test]
+    fn abandoning_cancels_workers_still_deciding() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(CancellationProbe {
+            saw_cancelled: StdMutex::new(Some(tx)),
+            ..CancellationProbe::default()
+        });
+        let config = config(backend.as_ref());
+        let mut approvals =
+            ConcurrentApprovals::new(backend.clone()).expect("concurrent approvals");
+        assert!(approvals.submit(pending(1)).is_ok());
+        approvals.abandon_pending(&config);
+        backend.gate.release();
+        let saw_cancelled = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker finished");
+        assert!(saw_cancelled, "the worker was not told to stop");
+    }
+
+    #[test]
+    fn abandoning_clears_every_pending_decision() {
+        let backend = Arc::new(GatedBackend::default());
+        let config = config(backend.as_ref());
+        let mut approvals =
+            ConcurrentApprovals::new(backend.clone()).expect("concurrent approvals");
+        for n in 0..3 {
+            assert!(approvals.submit(pending(n)).is_ok());
+        }
+        approvals.abandon_pending(&config);
+        assert!(approvals.pending.is_empty());
+
+        // Late answers for abandoned requests are dropped, not applied.
+        backend.release();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut denials = Vec::new();
+        approvals.complete_ready(&config, &mut denials);
+        assert!(denials.is_empty());
     }
 }

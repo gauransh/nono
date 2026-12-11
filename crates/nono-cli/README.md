@@ -39,11 +39,11 @@ nono run --allow ./project-a --allow ./project-b -- command
 # Block network access
 nono run --allow-cwd --block-net -- command
 
-# Use a pack profile (requires: nono pull nolabs-ai/claude)
-nono run --profile nolabs-ai/claude -- claude
+# Use a pack profile (requires: nono pull nolabs-ai/pi)
+nono run --profile nolabs-ai/pi -- pi
 
-# Use a built-in profile
-nono run --profile nolabs-ai/opencode -- opencode
+# Run OpenCode 2 with its server in the sandbox
+nono run --profile nolabs-ai/opencode -- opencode --standalone
 
 # Keep a profile but temporarily allow unrestricted network
 nono run --profile nolabs-ai/claude --allow-net -- claude
@@ -85,14 +85,16 @@ Precedence is: CLI flag, then `NONO_THEME`, then config file, then the default `
 
 | Profile | Install | Command |
 |---------|---------|---------|
+| Pi | `nono pull nolabs-ai/pi` | `nono run --profile nolabs-ai/pi -- pi` |
 | Claude Code | `nono pull nolabs-ai/claude` | `nono run --profile nolabs-ai/claude -- claude` |
-| Codex | `nono pull nolabs-ai/codex` | `nono run --profile nolabs-ai/codex -- codex` |
+| Codex | `nono pull nolabs-ai/codex` | `nono run --profile nolabs-ai/codex -- codex --no-daemon --sandbox danger-full-access --ask-for-approval on-request` |
+| OpenCode 2 | `nono pull nolabs-ai/opencode` | `nono run --profile nolabs-ai/opencode -- opencode --standalone` |
+| OpenCode 1 | `nono pull nolabs-ai/opencode-v1` | `nono run --profile nolabs-ai/opencode-v1 -- opencode` |
 
 ### Pack profiles (continued)
 
 | Profile | Command |
 |---------|---------|
-| OpenCode | `nono run --profile nolabs-ai/opencode -- opencode` |
 | OpenClaw | `nono run --profile nolabs-ai/openclaw -- openclaw gateway` |
 | Swival | `nono run --profile jedisct1/swival -- swival` (officially maintained by Swival's creator) |
 
@@ -102,7 +104,7 @@ User profiles can extend built-in, pack, or other user profiles with the `extend
 
 ```json
 {
-  "extends": "claude-code",
+  "extends": "nolabs-ai/claude",
   "meta": { "name": "my-claude" },
   "filesystem": {
     "allow": ["/opt/my-tools"],
@@ -115,7 +117,7 @@ You can also extend multiple profiles at once. Bases are merged left-to-right, t
 
 ```json
 {
-  "extends": ["claude-code", "node-dev"],
+  "extends": ["nolabs-ai/claude", "node-dev"],
   "meta": { "name": "my-fullstack" },
   "filesystem": { "allow": ["/opt/extra"] }
 }
@@ -131,7 +133,7 @@ nono run --profile my-claude -- claude
 
 - **Lists** (filesystem paths, security groups, rollback patterns): appended and deduplicated
 - **HashMaps** (credentials, hooks): merged, child wins on same key
-- **Booleans** (`network.block`, `interactive`): OR — either activates
+- **Booleans** (`network.block`): OR — either activates
 - **Scalars** (`meta`): child overrides
 - **Nullable scalars** (`network_profile`): absent inherits, `null` clears, string overrides
 
@@ -142,7 +144,7 @@ When extending multiple bases, they are merged left-to-right using the same rule
 Profiles can form chains (up to 10 levels deep). Circular dependencies are detected and rejected. Shared transitive bases are deduplicated.
 
 ```
-my-dev.json → team-base.json → claude-code (pack)
+my-dev.json → team-base.json → nolabs-ai/claude (package)
 ```
 
 ## Deprecated Command Blocking
@@ -177,8 +179,8 @@ EOF
 nono run --profile my-profile -- rm /tmp/old-file.txt
 ```
 
-Prefer resource-based controls instead: narrower filesystem grants,
-`filesystem.deny`, `unlink_protection`, and network policy.
+Prefer filesystem, network, and command policies instead: narrower filesystem
+grants, `filesystem.deny`, `unlink_protection`, and network policy.
 
 ## Documentation
 

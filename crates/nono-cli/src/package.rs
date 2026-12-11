@@ -71,6 +71,16 @@ impl PackageManifest {
             .iter()
             .any(|a| a.artifact_type == ArtifactType::Profile)
     }
+
+    /// The profile exposed by the package's fully-qualified name.
+    /// Other profile artifacts are package-local inheritance helpers.
+    #[must_use]
+    pub fn public_profile_artifact(&self) -> Option<&ArtifactEntry> {
+        self.artifacts.iter().find(|artifact| {
+            artifact.artifact_type == ArtifactType::Profile
+                && artifact.install_as.as_deref() == Some(self.name.as_str())
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,15 +94,6 @@ pub struct ArtifactEntry {
     pub placement: Option<String>,
     #[serde(default)]
     pub prefix: Option<String>,
-    /// Additional names that resolve to this same artifact. Currently
-    /// only meaningful for `Profile` artifacts: each alias is accepted
-    /// by `--profile` and routes to the file installed under
-    /// `install_as`. Lets a pack rename its canonical profile name
-    /// (e.g. `claude-code` → `claude`) without breaking commands users
-    /// already have in their shell history. The pack only stores the
-    /// content once — aliases never produce extra files on disk.
-    #[serde(default)]
-    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +119,8 @@ pub struct Lockfile {
 pub struct LockedPackage {
     pub version: String,
     pub installed_at: String,
+    #[serde(default)]
+    pub fetch_only: bool,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -156,6 +159,7 @@ impl Default for LockedPackage {
         Self {
             version: String::new(),
             installed_at: Utc::now().to_rfc3339(),
+            fetch_only: false,
             pinned: false,
             provenance: None,
             artifacts: BTreeMap::new(),
@@ -210,35 +214,6 @@ pub struct PackageAdvisory {
     pub severity: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
-}
-
-/// One pack that ships a given profile name (the `install_as` of a
-/// profile artifact in its manifest). Returned by
-/// `GET /api/v1/profiles/<name>/providers`. Used by the migration
-/// prompt to discover which pack to offer when a user runs
-/// `--profile <formerly-builtin-name>`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileProvider {
-    pub namespace: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    /// Short user-visible summary of what the pack installs. Renders
-    /// in the migration prompt's "Installs" row.
-    #[serde(default)]
-    pub installs_summary: Option<String>,
-}
-
-impl ProfileProvider {
-    #[must_use]
-    pub fn pack_ref(&self) -> String {
-        format!("{}/{}", self.namespace, self.name)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProfileProvidersResponse {
-    pub providers: Vec<ProfileProvider>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +279,16 @@ pub fn parse_package_ref(input: &str) -> Result<PackageRef> {
 }
 
 fn validate_package_component(label: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(NonoError::PackageInstall(format!(
+            "invalid package {label}: must not be empty"
+        )));
+    }
+    if value == "." || value == ".." {
+        return Err(NonoError::PackageInstall(format!(
+            "invalid package {label} '{value}': '.' and '..' are not allowed"
+        )));
+    }
     if value
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -325,7 +310,17 @@ pub fn package_store_dir() -> Result<PathBuf> {
 }
 
 pub fn package_install_dir(namespace: &str, name: &str) -> Result<PathBuf> {
-    Ok(package_store_dir()?.join(namespace).join(name))
+    validate_package_component("namespace", namespace)?;
+    validate_package_component("name", name)?;
+    let store = package_store_dir()?;
+    let dir = store.join(namespace).join(name);
+    if !dir.starts_with(&store) {
+        return Err(NonoError::PackageInstall(format!(
+            "package install path {} escapes the package store",
+            dir.display()
+        )));
+    }
+    Ok(dir)
 }
 
 pub fn package_groups_path(namespace: &str, name: &str) -> Result<PathBuf> {
@@ -393,5 +388,49 @@ mod tests {
     fn rejects_invalid_package_ref() {
         let err = parse_package_ref("broken").expect_err("must fail");
         assert!(err.to_string().contains("expected <namespace>/<name>"));
+    }
+
+    #[test]
+    fn rejects_dotdot_package_ref() {
+        let err = parse_package_ref("../..").expect_err("parent refs must fail");
+        assert!(
+            err.to_string().contains("'.' and '..' are not allowed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_dot_package_component() {
+        let err = parse_package_ref("./.").expect_err("dot refs must fail");
+        assert!(
+            err.to_string().contains("'.' and '..' are not allowed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_package_install_dir_components() {
+        assert!(package_install_dir("", "name").is_err());
+        assert!(package_install_dir("namespace", "").is_err());
+    }
+
+    #[test]
+    fn public_profile_must_match_package_name() {
+        let manifest: PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "name": "copilot-cli",
+            "artifacts": [
+                {"type": "profile", "path": "base.json", "install_as": "copilot-base"},
+                {"type": "profile", "path": "cli.json", "install_as": "copilot-cli"}
+            ]
+        }))
+        .expect("manifest");
+
+        assert_eq!(
+            manifest
+                .public_profile_artifact()
+                .and_then(|artifact| artifact.install_as.as_deref()),
+            Some("copilot-cli")
+        );
     }
 }

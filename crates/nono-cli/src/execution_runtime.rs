@@ -1,7 +1,7 @@
 use crate::audit_attestation::prepare_audit_signer;
 #[cfg(unix)]
 use crate::hook_runtime;
-use crate::launch_runtime::{LaunchPlan, select_threading_context};
+use crate::launch_runtime::{ExecutionFlags, LaunchPlan, select_threading_context};
 use crate::proxy_runtime::start_proxy_runtime;
 use crate::supervised_runtime::{SupervisedRuntimeContext, execute_supervised_runtime};
 use crate::{
@@ -187,15 +187,15 @@ fn logical_workdir(
     Some(absolute.components().collect())
 }
 
-fn recommended_pack_profile(program: &Path) -> Option<&'static str> {
+fn recommended_pack_profile(program: &Path) -> Option<(&'static str, &'static [&'static str])> {
     let name = program.file_name()?.to_str()?;
     match name {
-        "claude" => Some("nolabs-ai/claude"),
-        "codex" => Some("nolabs-ai/codex"),
-        "opencode" => Some("nolabs-ai/opencode"),
-        "openclaw" => Some("nolabs-ai/openclaw"),
+        "claude" => Some(("nolabs-ai/claude", &[])),
+        "codex" => Some(("nolabs-ai/codex", &[])),
+        "opencode" => Some(("nolabs-ai/opencode", &["--standalone"])),
+        "openclaw" => Some(("nolabs-ai/openclaw", &[])),
         // swival ships under the creator's own namespace, not nolabs-ai.
-        "swival" => Some("jedisct1/swival"),
+        "swival" => Some(("jedisct1/swival", &[])),
         _ => None,
     }
 }
@@ -249,20 +249,26 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     // against comes from JSON, so it is valid UTF-8.
     let program_display = command[0].to_string_lossy().into_owned();
 
-    let known_builtin_profile = recommended_pack_profile(&resolved_program);
+    let known_pack_profile = recommended_pack_profile(&resolved_program);
     let recommended_profile = if flags.session.profile_name.is_none() {
-        known_builtin_profile
+        known_pack_profile
     } else {
         None
     };
+    let recommended_profile_ref = recommended_profile.map(|(pack_ref, _)| pack_ref);
 
     let recommended_program_name = resolved_program
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(&program_display);
 
-    if let Some(pack_ref) = recommended_profile {
-        output::print_profile_hint(recommended_program_name, pack_ref, flags.silent);
+    if let Some((pack_ref, command_args)) = recommended_profile {
+        output::print_profile_hint(
+            recommended_program_name,
+            pack_ref,
+            command_args,
+            flags.silent,
+        );
     }
     let plain_domain_entries = proxy
         .and_then(|p| p.domain_filter.as_ref())
@@ -318,35 +324,38 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     } else {
         plain_domain_strs
     };
+    // Expand `deny_domain` the same way for `nono why --self`.
+    let denied_domain_strs: Vec<String> = domain_filter
+        .map(|d| d.deny_domain.as_slice())
+        .map(|deny_domain| {
+            let policy_json = config::embedded::embedded_network_policy_json();
+            match network_policy::load_network_policy(policy_json) {
+                Ok(net_policy) => network_policy::expand_proxy_deny(&net_policy, deny_domain),
+                Err(e) => {
+                    warn!("failed to load network policy for sandbox state: {e}");
+                    deny_domain.to_vec()
+                }
+            }
+        })
+        .unwrap_or_default();
     let domain_endpoints: Vec<sandbox_state::DomainEndpointState> = all_domain_entries
         .iter()
-        .filter_map(|e| match e {
-            crate::profile::AllowDomainEntry::WithEndpoints { domain, endpoints }
-                if !endpoints.is_empty() =>
-            {
-                Some(sandbox_state::DomainEndpointState {
-                    domain: domain.clone(),
-                    endpoints: endpoints
-                        .iter()
-                        .map(|r| sandbox_state::EndpointRuleState {
-                            method: r.method.clone(),
-                            path: r.path.clone(),
-                        })
-                        .collect(),
-                })
-            }
-            _ => None,
-        })
+        .filter_map(|e| sandbox_state::DomainEndpointState::from_allow_domain(e))
         .collect();
     let cap_file = write_capability_state_file(
         &caps,
         &flags.bypass_protection_paths,
         &deny_paths,
         &allowed_domain_strs,
+        &denied_domain_strs,
         &domain_endpoints,
-        flags.silent,
+        &flags,
     );
-    let cap_file_path = cap_file.unwrap_or_else(|| std::path::PathBuf::from("/dev/null"));
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut cap_file = cap_file;
+    let cap_file_path = cap_file
+        .as_ref()
+        .map_or_else(|| std::path::PathBuf::from("/dev/null"), |f| f.path.clone());
     if cap_file_path != Path::new("/dev/null") {
         caps.add_fs(FsCapability::new_file(&cap_file_path, AccessMode::Read)?);
     }
@@ -363,7 +372,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
     let strategy = flags.strategy;
     if tool_sandbox_active && !matches!(strategy, exec_strategy::ExecStrategy::Supervised) {
         return Err(NonoError::ConfigParse(
-            "tool-sandbox command_policies require supervised execution".to_string(),
+            "command policies require supervised execution".to_string(),
         ));
     }
 
@@ -371,20 +380,57 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         output::print_supervised_info(flags.silent, rollback.requested, network.is_proxy_active());
     }
 
+    // `unix://` approval helpers on every surface. Neither the agent nor a
+    // mediated command may be able to replace one of these sockets.
+    let approval_sockets = crate::approval_runtime::approval_socket_paths(
+        [&flags.approval_backends]
+            .into_iter()
+            .chain(
+                flags
+                    .command_policies
+                    .as_ref()
+                    .map(|config| &config.approval_backends),
+            )
+            .chain(
+                network
+                    .proxy_options()
+                    .map(|proxy| &proxy.network_approval_backends),
+            ),
+    );
+
+    // One registry per session collects every credential value nono resolves
+    // so the supervisor can redact it from terminal recordings (NEP-0010
+    // §3.1). Environment credentials are registered before any proxy starts;
+    // the proxies register route, refreshed, and captured values as they
+    // obtain them.
+    let secret_registry = nono_proxy::SecretRegistry::new();
+    for secret in &loaded_secrets {
+        secret_registry.register(&secret.env_var, secret.value.as_str());
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let shared_broker = crate::tool_sandbox::token_broker::new_shared_broker();
     let active_proxy = start_proxy_runtime(
         network,
         &mut caps,
+        &secret_registry,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(shared_broker.clone()),
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None,
     )?;
     let proxy_env_vars = active_proxy.env_vars;
-    let tool_sandbox_proxy_credential_env_vars = active_proxy.tool_sandbox_credential_env_vars;
+    let tool_sandbox_proxy_credentials = active_proxy.tool_sandbox_proxy_credentials;
+    let scoped_proxy_env_vars = active_proxy.scoped_proxy_env_vars;
     let tool_sandbox_trust_bundle_paths = active_proxy.tool_sandbox_trust_bundle_paths;
+    let reserved_proxy_ports: std::collections::BTreeSet<u16> = active_proxy
+        .handle
+        .iter()
+        .chain(active_proxy.scoped_handles.iter())
+        .map(|handle| handle.port)
+        .collect();
     let proxy_handle = active_proxy.handle;
+    let scoped_proxy_handles = active_proxy.scoped_handles;
 
     let requested_workdir =
         flags
@@ -416,6 +462,8 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         let runtime = crate::tool_sandbox::PreparedToolSandboxRuntime::prepare(
             crate::tool_sandbox::ToolSandboxPrepare {
                 config: command_policies,
+                session_socket_auth: flags.session_socket_auth,
+                initial_program: &resolved_program,
                 resolved_command_binaries: flags.resolved_command_binaries.as_ref(),
                 audit_context: crate::tool_sandbox::ToolSandboxAuditContext::new(
                     flags.profile_display_name.clone(),
@@ -425,8 +473,11 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 blocked_commands: caps.blocked_commands(),
                 outer_caps: &caps,
                 deny_paths: &deny_paths,
+                approval_sockets: &approval_sockets,
                 policy_root: &requested_workdir,
-                proxy_credential_env_vars: &tool_sandbox_proxy_credential_env_vars,
+                proxy_credentials: &tool_sandbox_proxy_credentials,
+                reserved_proxy_ports: &reserved_proxy_ports,
+                scoped_proxy_env_vars: &scoped_proxy_env_vars,
                 proxy_trust_bundle_paths: &tool_sandbox_trust_bundle_paths,
                 shared_broker: Some(shared_broker.clone()),
             },
@@ -445,6 +496,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         let runtime = crate::tool_sandbox::PreparedToolSandboxRuntime::prepare(
             crate::tool_sandbox::ToolSandboxPrepare {
                 config: command_policies,
+                session_socket_auth: flags.session_socket_auth,
                 resolved_command_binaries: flags.resolved_command_binaries.as_ref(),
                 audit_context: crate::tool_sandbox::ToolSandboxAuditContext::new(
                     flags.profile_display_name.clone(),
@@ -454,8 +506,12 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 blocked_commands: caps.blocked_commands(),
                 outer_caps: &caps,
                 deny_paths: &deny_paths,
+                approval_sockets: &approval_sockets,
+                bypass_protection_paths: &flags.bypass_protection_paths,
                 policy_root: &requested_workdir,
-                proxy_credential_env_vars: &tool_sandbox_proxy_credential_env_vars,
+                proxy_credentials: &tool_sandbox_proxy_credentials,
+                reserved_proxy_ports: &reserved_proxy_ports,
+                scoped_proxy_env_vars: &scoped_proxy_env_vars,
                 proxy_trust_bundle_paths: &tool_sandbox_trust_bundle_paths,
                 shared_broker: Some(shared_broker),
             },
@@ -498,6 +554,10 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             "--audit-sign-key requires supervised execution".to_string(),
         ));
     }
+
+    // `caps` is final here: the proxy and tool-sandbox grants are in. Check
+    // before the sandbox applies and before any approval can be requested.
+    crate::approval_runtime::reject_child_replaceable_approval_sockets(&caps, &approval_sockets)?;
 
     apply_pre_fork_sandbox(
         strategy,
@@ -651,6 +711,49 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         }
     };
 
+    // Opt-in namespace isolation: validated against the final network mode
+    // and probed on this host before anything is forked. Never downgraded.
+    #[cfg(target_os = "linux")]
+    let namespaces = if flags.isolate.is_empty() {
+        None
+    } else {
+        Some(crate::isolation::prepare_namespaces(&flags.isolate, &caps)?)
+    };
+    // The mount mask is built from the final capability set, so every grant
+    // (including the sandbox state file) is re-bound through the masks.
+    #[cfg(target_os = "linux")]
+    let mount_mask = if namespaces
+        .as_ref()
+        .is_some_and(nono::NamespaceSpec::has_mounts)
+    {
+        let plan = crate::isolation::prepare_mount_mask(&flags.isolate, &caps, &requested_workdir)?;
+        crate::output::print_mount_mask(&plan, flags.silent);
+        crate::isolation::reject_hidden_workdir(&plan, &current_dir)?;
+        // Record exactly what this plan masks and re-binds, so `nono why
+        // --self` answers from the applied plan rather than recomputing it.
+        if let Some(CapabilityStateFile { path, file, state }) = cap_file.as_mut()
+            && let Some(isolation) = state.isolation.as_mut()
+        {
+            (isolation.masked_paths, isolation.rebound_paths) = crate::isolation::mount_view(&plan);
+            if let Err(error) = state.rewrite(file, path) {
+                warn!("cannot record the mount mask in the sandbox state file: {error}");
+            }
+        }
+        Some(plan)
+    } else {
+        None
+    };
+
+    // With `linux.isolate.loopback` the validated network namespace confines
+    // TCP to its own loopback, so the supervisor's connect destination check
+    // (which allows only localhost:<proxy port>) is lifted with the Landlock
+    // TCP rules. Derived from the probed spec, never from the request alone.
+    #[cfg(target_os = "linux")]
+    let seccomp_proxy_fallback = seccomp_proxy_fallback
+        && !namespaces
+            .as_ref()
+            .is_some_and(|spec| spec.has_network() && spec.loopback_tcp_enabled());
+
     #[cfg(target_os = "linux")]
     if flags.af_unix_mediation.is_pathname() && nono::sandbox::is_wsl2() {
         return Err(NonoError::SandboxInit(
@@ -697,16 +800,17 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             .session
             .profile_name
             .as_deref()
-            .or(recommended_profile),
+            .or(recommended_profile_ref),
         ignored_denial_paths: &flags.ignored_denial_paths,
         suppressed_system_service_operations: &flags.suppressed_system_service_operations,
+        show_approval_view: flags.show_approval_view,
         startup_timeout: flags
             .startup_timeout_secs
             .filter(|&secs| secs > 0)
             .map(|secs| exec_strategy::StartupTimeoutConfig {
                 timeout: Duration::from_secs(secs),
                 program: recommended_program_name,
-                recommended_profile: known_builtin_profile,
+                recommended_profile: known_pack_profile.map(|(pack_ref, _)| pack_ref),
             }),
         #[cfg(target_os = "linux")]
         seccomp_policy: exec_strategy::SeccompPolicy {
@@ -717,8 +821,15 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
         },
         #[cfg(target_os = "linux")]
         sandbox_policy: flags.sandbox_policy,
+        #[cfg(target_os = "linux")]
+        namespaces,
+        #[cfg(target_os = "linux")]
+        mount_mask: mount_mask.as_ref(),
+        #[cfg(target_os = "linux")]
+        scoped_proxy_handles: &scoped_proxy_handles,
         allowed_env_vars: flags.allowed_env_vars,
         denied_env_vars: flags.denied_env_vars,
+        case_insensitive_env_vars: flags.case_insensitive_env_vars,
         set_vars: flags.set_vars.unwrap_or_default(),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         tool_sandbox_runtime: tool_sandbox_runtime.as_ref(),
@@ -726,6 +837,8 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
 
     match strategy {
         exec_strategy::ExecStrategy::Direct => {
+            // Direct execution has no supervisor to record the terminal.
+            crate::terminal_capture::check_unsupervised(flags.session_recording.as_ref())?;
             exec_strategy::execute_direct(&config)?;
             unreachable!("execute_direct only returns on error");
         }
@@ -734,9 +847,30 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
+            // Look up the approval backend for supervised file/capability
+            // prompts. It lives under the profile `security` section, kept
+            // separate from `command_policies` so it does not switch on
+            // command mediation. Fail closed: if a backend is configured but cannot
+            // be built or picked, error out — never quietly drop back to the
+            // terminal prompt. Nothing configured returns `None`, keeping the
+            // prompt.
+            let default_approval_backend = flags
+                .approval_defaults
+                .as_ref()
+                .and_then(|d| d.backend.clone());
+            let concurrent_approvals = crate::approval_runtime::supervised_backend_is_concurrent(
+                &flags.approval_backends,
+                default_approval_backend.as_deref(),
+            );
+            let approval_backend = crate::approval_runtime::resolve_supervised_approval_backend(
+                &flags.approval_backends,
+                default_approval_backend,
+            )?;
             let exit_result = execute_supervised_runtime(SupervisedRuntimeContext {
+                session_socket_auth: flags.session_socket_auth,
                 config: &config,
                 caps: &caps,
+                deny_paths: &deny_paths,
                 command: &command_display,
                 session,
                 rollback,
@@ -746,7 +880,13 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
                 executable_identity: executable_identity.as_ref(),
                 audit_signer: audit_signer.as_ref(),
                 redaction_policy: &flags.redaction_policy,
+                approval_backend,
+                concurrent_approvals,
+                #[cfg(target_os = "linux")]
+                network_denial_audit: flags.network_denial_audit,
                 silent: flags.silent,
+                secret_registry,
+                session_recording: flags.session_recording.clone(),
             });
 
             // Runtime dir cleanup must run on both Ok and Err paths because
@@ -779,6 +919,7 @@ pub(crate) fn execute_sandboxed(plan: LaunchPlan) -> Result<()> {
             // session directory under `~/.nono/sessions/`. Without this
             // every supervised-mode session leaks a file + directory.
             drop(proxy_handle);
+            drop(scoped_proxy_handles);
             crate::tool_sandbox::log_main_total();
             std::process::exit(exit_code);
         }
@@ -794,31 +935,74 @@ fn validate_command_policy_execution_support() -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Err(NonoError::UnsupportedPlatform(
-            "tool-sandbox command_policies are only supported on Linux and macOS".to_string(),
+            "command policies are only supported on Linux and macOS".to_string(),
         ))
     }
 }
 
+/// A written sandbox state file, kept open so launch-time facts decided after
+/// it was granted (the applied mount mask) can still be recorded in it.
+struct CapabilityStateFile {
+    path: std::path::PathBuf,
+    // Only the Linux mount mask is recorded after the file is written.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    file: std::fs::File,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    state: sandbox_state::SandboxState,
+}
+
 fn write_capability_state_file(
     caps: &CapabilitySet,
-    bypass_protection_paths: &[std::path::PathBuf],
+    bypass_protection_paths: &[crate::policy::AppliedBypass],
     deny_paths: &[std::path::PathBuf],
     allowed_domains: &[String],
+    denied_domains: &[String],
     domain_endpoints: &[sandbox_state::DomainEndpointState],
-    silent: bool,
-) -> Option<std::path::PathBuf> {
-    let state = sandbox_state::SandboxState::from_caps_with_denies(
+    flags: &ExecutionFlags,
+) -> Option<CapabilityStateFile> {
+    let mut state = sandbox_state::SandboxState::from_caps_with_denies(
         caps,
         bypass_protection_paths,
         deny_paths,
         allowed_domains,
+        denied_domains,
         domain_endpoints,
     );
+    state.network_approvals = flags
+        .network
+        .proxy_options()
+        .is_some_and(|proxy| !proxy.network_approval_backends.is_empty());
+    #[cfg(target_os = "linux")]
+    let linux_af_unix_mediation = flags.af_unix_mediation.is_pathname();
+    #[cfg(not(target_os = "linux"))]
+    let linux_af_unix_mediation = false;
+    state.pathname_socket_enforcement =
+        sandbox_state::pathname_socket_enforcement(linux_af_unix_mediation);
+    #[cfg(target_os = "linux")]
+    if !flags.isolate.is_empty() {
+        state.isolation = Some(sandbox_state::IsolationState {
+            namespaces: flags
+                .isolate
+                .labels()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            // Filled in from the applied plan once it is built.
+            masked_paths: Vec::new(),
+            rebound_paths: Vec::new(),
+        });
+    }
 
     for _ in 0..8 {
         let cap_file = next_capability_state_file_path();
-        match state.write_to_file(&cap_file) {
-            Ok(()) => return Some(cap_file),
+        match state.create_file(&cap_file) {
+            Ok(file) => {
+                return Some(CapabilityStateFile {
+                    path: cap_file,
+                    file,
+                    state,
+                });
+            }
             Err(NonoError::ConfigWrite { source, .. })
                 if source.kind() == std::io::ErrorKind::AlreadyExists =>
             {
@@ -830,7 +1014,7 @@ fn write_capability_state_file(
                      Sandboxed processes will not be able to query their own capabilities using 'nono why --self'.",
                     e
                 );
-                if !silent {
+                if !flags.silent {
                     eprintln!(
                         "  WARNING: Capability state file could not be written.\n  \
                          The sandbox is active, but 'nono why --self' will not work inside this sandbox."
@@ -845,7 +1029,7 @@ fn write_capability_state_file(
         "Failed to allocate a unique capability state file after repeated collisions. \
          Sandboxed processes will not be able to query their own capabilities using 'nono why --self'."
     );
-    if !silent {
+    if !flags.silent {
         eprintln!(
             "  WARNING: Capability state file could not be written.\n  \
              The sandbox is active, but 'nono why --self' will not work inside this sandbox."
@@ -1009,11 +1193,15 @@ mod tests {
     fn recommended_pack_profile_matches_known_agent_commands() {
         assert_eq!(
             recommended_pack_profile(Path::new("/usr/local/bin/claude")),
-            Some("nolabs-ai/claude")
+            Some(("nolabs-ai/claude", &[] as &[&str]))
         );
         assert_eq!(
             recommended_pack_profile(Path::new("/usr/local/bin/codex")),
-            Some("nolabs-ai/codex")
+            Some(("nolabs-ai/codex", &[] as &[&str]))
+        );
+        assert_eq!(
+            recommended_pack_profile(Path::new("/usr/local/bin/opencode")),
+            Some(("nolabs-ai/opencode", &["--standalone"] as &[&str]))
         );
     }
 

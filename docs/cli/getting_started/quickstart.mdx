@@ -24,16 +24,21 @@ To get you going quickly, we provide pre-built profiles for popular AI agents an
 Just search for your favorite coding agent from the registry
 
 ```bash
-nono search opencode
-nolabs-ai/opencode	-	Official nolabs-ai OpenCode Plugin
+nono search pi
+nono pull nolabs-ai/pi
 ```
 
 And then run..
 
 ```bash
-nono run --profile nolabs-ai/claude -- claude
-nono run --profile nolabs-ai/codex -- codex
+# Pi
 nono run --profile nolabs-ai/pi -- pi
+
+# Claude Code
+nono run --profile nolabs-ai/claude -- claude
+
+# Codex
+nono run --profile nolabs-ai/codex -- codex --no-daemon --sandbox danger-full-access --ask-for-approval on-request
 ```
 
 ## Network Access
@@ -68,7 +73,7 @@ Start a shell with the same sandbox permissions as `nono run`:
 nono shell --allow .
 
 # Shell with a named profile
-nono shell --profile claude-code
+nono shell --profile nolabs-ai/claude
 
 # Override the shell binary
 nono shell --allow-cwd --shell /bin/zsh
@@ -78,7 +83,10 @@ Exit the shell with `Ctrl-D` or `exit`.
 
 ## Checking Policy Access (`nono why`)
 
-The `why` command checks if a filesystem path, network operation, kernel scope, or Tool Sandbox  command invocation would be allowed or denied. It's designed for both human debugging and programmatic use by AI agents.
+The `why` command checks whether a filesystem path, pathname Unix socket,
+network operation, kernel scope, or command-policy invocation would be allowed
+or denied. It's designed for both human debugging and programmatic use by AI
+agents.
 
 ```bash
 # Check if a sensitive path would be blocked
@@ -93,7 +101,10 @@ nono why --path ./src --op write --allow .
 nono why --json --path ~/.aws --op read
 # {"status":"denied","reason":"sensitive_path","category":"AWS credentials",...}
 
-# Check an Tool Sandbox  command/argv policy denial
+# Check whether the profile permits connecting to a pathname Unix socket
+nono why --profile nolabs-ai/claude --unix-socket /run/docker.sock
+
+# Check a command-policy denial
 nono why --profile gh --command gh -- issue comment 1052
 # Output: DENIED - agents may read issues but not comment on them
 
@@ -103,10 +114,12 @@ nono run --allow-cwd -- nono why --self --path /var --op write --json
 
 | Flag | Description |
 |------|-------------|
-| `--command` | Tool-sandbox command name to check |
+| `--command` | Command-policy command name to check |
 | `--caller` | Command-policy caller edge (default: `session`) |
 | `--path` | Filesystem path to check |
 | `--op` | Operation: `read`, `write`, or `readwrite` (default: `read`) |
+| `--unix-socket` | Pathname Unix socket to check |
+| `--socket-op` | Socket operation: `connect` or `bind` (default: `connect`) |
 | `--host` | Network host to check (instead of `--path`) |
 | `--port` | Network port (default: 443) |
 | `--json` | Output JSON for programmatic use |
@@ -145,7 +158,7 @@ For setting up nono with a specific AI agent:
 - [OpenClaw](/cli/clients/openclaw)
 
 <Note>
-  If the agent you want to use cannot be found, create an [issue](https://github.com/always-further/nono/issues) to request consideration for adding it to the registry, or fork an existing profile and submit a PR with the new agent profile. See [Package Publishing](/cli/features/package-publishing) for details on publishing profiles.
+  If the agent you want to use cannot be found, create an [issue](https://github.com/nolabs-ai/nono/issues) to request consideration for adding it to the registry, or fork an existing profile and submit a PR with the new agent profile. See [Package Publishing](/cli/features/package-publishing) for details on publishing profiles.
 </Note>
 
 ### Build your own profile
@@ -153,14 +166,14 @@ For setting up nono with a specific AI agent:
 It's likely that you are going to want to customize the pre-built profiles or create your own for different tools and needs. You can do this easily with `nono profile init` which will create a new profile based on an existing one, with the option to customize it interactively.
 
 ```bash
-nono profile init claude --extends nolabs-ai/claude --full
+nono profile init pi-local --extends nolabs-ai/pi --full
 
-nono profile Created profile at /Users/jdoe/.config/nono/profiles/claude.json
-nono profile Validate with: nono profile validate claude
+nono profile Created profile at /Users/jdoe/.config/nono/profiles/pi-local.json
+nono profile Validate with: nono profile validate pi-local
 nono profile For editor autocomplete: nono profile schema -o nono-profile.schema.json
 ```
 
-You can now call your own profile with `--profile claude` just like the pre-built ones.
+You can now call your own profile with `--profile pi-local` just like the pre-built ones.
 
 From here, move to [Profiles & Groups](/cli/features/profiles-groups) for more indepth details on how to create and manage profiles, groups, and the policy engine.
 

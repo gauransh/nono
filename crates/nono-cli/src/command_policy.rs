@@ -1,4 +1,4 @@
-//! Ephemeral Tool Isolation profile model and validation.
+//! Command policy profile model and validation.
 //!
 //! This module deliberately stops at profile semantics. Runtime resolution
 //! (PATH lookup, inode capture, Landlock probing, and child launch) builds on
@@ -270,7 +270,7 @@ impl CommandPoliciesConfig {
     }
 
     /// True if any command's sandbox (session-level or any `from` edge) declares
-    /// an `open_urls` policy. Used to decide whether the tool-sandbox runtime
+    /// an `open_urls` policy. Used to decide whether the command-mediation runtime
     /// needs to bind a URL-open listener socket at all.
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     pub(crate) fn any_command_allows_url_open(&self) -> bool {
@@ -287,7 +287,7 @@ impl CommandPoliciesConfig {
         })
     }
 
-    fn has_non_command_fields(&self) -> bool {
+    pub(crate) fn has_non_command_fields(&self) -> bool {
         !self.executable_dirs.is_empty()
             || self.allow_writable_executables
             || self.entrypoint.is_some()
@@ -366,12 +366,24 @@ pub struct ApprovalBackendConfig {
     pub backend_type: ApprovalBackendType,
     #[serde(default)]
     pub url: Option<String>,
+    /// How a webhook backend authenticates to its endpoint. `platform` signs
+    /// every request with this client's platform enrollment key
+    /// (`nono-request-v1`), lets `url` default to the enrolled platform's
+    /// approval route, and switches to submit-and-poll.
+    #[serde(default)]
+    pub auth: Option<ApprovalBackendAuth>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub mode: Option<ApprovalChainMode>,
     #[serde(default)]
     pub backends: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalBackendAuth {
+    Platform,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -418,6 +430,23 @@ pub struct CommandCredentialConfig {
     pub tls_client_key: Option<String>,
     #[serde(default)]
     pub source: Option<AmbientCredentialSourceConfig>,
+    /// Literal template for the visible phantom, `{}` standing in for the random
+    /// body (e.g. `"sk-ant-oat01-{}"`), so a client that classifies a credential by
+    /// sniffing a token prefix still recognises it. `ambient` credentials only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Optional AWS SigV4 signing configuration for this per-command credential.
+    ///
+    /// When present, the scoped proxy signs outbound requests with AWS SigV4
+    /// credentials resolved host-side. The child sees only dummy keys; the real
+    /// credential never enters the sandbox. Mutually exclusive with `credential_key`
+    /// and `source` — use one credential mechanism, not multiple.
+    ///
+    /// Previously only available at session level (`network.custom_credentials.<r>.aws_auth`);
+    /// this extends it to per-command tool-sandbox routes, building on the scoped-proxy
+    /// infrastructure from #1981.
+    #[serde(default)]
+    pub aws_auth: Option<nono_proxy::config::AwsAuthConfig>,
 }
 
 impl Default for CommandCredentialConfig {
@@ -436,6 +465,8 @@ impl Default for CommandCredentialConfig {
             tls_client_cert: None,
             tls_client_key: None,
             source: None,
+            format: None,
+            aws_auth: None,
         }
     }
 }
@@ -517,7 +548,7 @@ pub enum InterceptActionConfig {
     /// in the shim response. Primary use: credential-bearing output scanned by
     /// the token broker before reaching the agent.
     Capture,
-    /// Capture stdout, store it as a named tool-sandbox ambient credential, and return
+    /// Capture stdout, store it as a named command-sandbox ambient credential, and return
     /// a broker nonce instead of the real value.
     CaptureCredential {
         /// Command credential handle receiving the captured value.
@@ -579,7 +610,7 @@ pub struct InterceptRuleConfig {
     /// Action to take when this rule matches.
     #[serde(default)]
     pub action: InterceptActionConfig,
-    /// Optional sandbox that replaces the command's selected sandbox for the
+    /// Optional sandbox that replaces the selected command sandbox for the
     /// process this matched rule launches — any launching action (not
     /// `respond`, which launches nothing). Credentials resolve lazily, so
     /// omitting `credentials`/`use_credentials` injects none here.
@@ -601,6 +632,9 @@ pub struct InterceptRuleMatchConfig {
 pub struct CommandPolicyConfig {
     #[serde(default)]
     pub executable: Option<String>,
+    /// Expected SHA-256 digest of the resolved executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     #[serde(default)]
     pub allow_writable_executable: bool,
     #[serde(default)]
@@ -654,6 +688,7 @@ impl CommandPolicyConfig {
 
         Self {
             executable: self.executable.clone().or_else(|| child.executable.clone()),
+            sha256: self.sha256.clone().or_else(|| child.sha256.clone()),
             allow_writable_executable: self.allow_writable_executable
                 || child.allow_writable_executable,
             can_use: dedup_append(&self.can_use, &child.can_use),
@@ -791,7 +826,7 @@ pub struct CommandSandboxConfig {
     pub stdio: Option<CommandStdioConfig>,
     /// Supervisor-delegated URL opening for this command (e.g. OAuth2 login).
     ///
-    /// When set, the brokered child may ask the unsandboxed tool-sandbox runtime
+    /// When set, the command sandbox may ask the unsandboxed command-mediation runtime
     /// to open URLs whose origin matches `allow_origins`. When `None`, inherits
     /// from the base profile; when `Some`, replaces the base entirely so derived
     /// profiles can narrow it. An empty `allow_origins` means no URLs are allowed.
@@ -803,7 +838,7 @@ pub struct CommandSandboxConfig {
     #[serde(default)]
     pub allow_launch_services: bool,
     /// macOS-only expert escape hatch: raw Seatbelt S-expression rules appended
-    /// to this command's child sandbox profile. Rules are emitted after the
+    /// to this command sandbox's Seatbelt profile. Rules are emitted after the
     /// generated denies (including the exec gate's `(deny process-exec*)`), so a
     /// later `(allow ...)` wins under Seatbelt's last-matching-rule semantics.
     /// Mirrors the top-level `unsafe_macos_seatbelt_rules` but scoped to a single
@@ -814,6 +849,36 @@ pub struct CommandSandboxConfig {
     /// tools like `git` that re-exec their own helpers by absolute path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec_paths: Vec<String>,
+    /// Exact-file Unix domain socket grants this command may `connect` or
+    /// `bind` to (e.g. a daemon's IPC socket it starts on demand). Mirrors
+    /// the agent-level `filesystem.unix_socket_bind` field but scoped to a
+    /// single command. Supports dynamic-provider tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unix_socket_bind: Vec<String>,
+    /// macOS-only: grant this command's child the user's login keychain
+    /// (`login.keychain-db` and `metadata.keychain-db` under
+    /// `~/Library/Keychains`) in the given mode, plus the keychain Mach
+    /// services, despite the agent's keychain deny. Scoped to this command;
+    /// the agent's own deny is unchanged. Ignored on Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_access: Option<CommandKeychainAccess>,
+}
+
+/// Keychain access mode for a command sandbox's `keychain_access`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandKeychainAccess {
+    Read,
+    ReadWrite,
+}
+
+impl CommandKeychainAccess {
+    fn merge(base: Option<Self>, child: Option<Self>) -> Option<Self> {
+        match (base, child) {
+            (Some(Self::ReadWrite), _) | (_, Some(Self::ReadWrite)) => Some(Self::ReadWrite),
+            (base, child) => base.or(child),
+        }
+    }
 }
 
 impl CommandSandboxConfig {
@@ -842,6 +907,11 @@ impl CommandSandboxConfig {
                 &child.unsafe_macos_seatbelt_rules,
             ),
             exec_paths: dedup_append(&self.exec_paths, &child.exec_paths),
+            unix_socket_bind: dedup_append(&self.unix_socket_bind, &child.unix_socket_bind),
+            keychain_access: CommandKeychainAccess::merge(
+                self.keychain_access,
+                child.keychain_access,
+            ),
         }
     }
 }
@@ -922,6 +992,9 @@ pub struct EndpointRuleConfig {
     pub reason: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// AWS operation-name globs; valid only on `aws_auth` credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operations: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1066,7 +1139,7 @@ pub struct CommandNetworkConfig {
     #[serde(default)]
     pub tcp_bind_ports: Vec<u16>,
     /// Localhost ports this command may bind (e.g. an OAuth callback listener).
-    /// Unlike `tcp_bind_ports` these are enforceable for tool-sandbox children
+    /// Unlike `tcp_bind_ports` these are enforceable for command sandboxes
     /// on macOS — they mirror the top-level `network.open_port`.
     #[serde(default)]
     pub open_port: Vec<u16>,
@@ -1130,7 +1203,7 @@ pub(crate) fn validate_command_policies(
         if config.has_non_command_fields() {
             report.error(
                 "inactive_non_empty",
-                "command_policies has no policy commands but contains other tool-sandbox fields",
+                "command_policies has no policy-controlled commands but contains other command-policy fields",
             );
         }
         return report;
@@ -1140,7 +1213,7 @@ pub(crate) fn validate_command_policies(
     report.info(
         "active",
         format!(
-            "tool-sandbox active with {} policy-controlled command(s)",
+            "command mediation active with {} policy-controlled command(s)",
             config.commands.len()
         ),
     );
@@ -1155,7 +1228,12 @@ pub(crate) fn validate_command_policies(
     if let Some(entrypoint) = &config.entrypoint {
         validate_identifier("entrypoint", entrypoint, &mut report);
     }
-    validate_approval_defaults(config, &mut report);
+    validate_approval_defaults(
+        "approval_defaults",
+        &config.approval_backends,
+        Some(&config.approval_defaults),
+        &mut report,
+    );
     validate_absolute_file_path_list(
         "command_policies.deny_direct_exec_bypass",
         &config.deny_direct_exec_bypass,
@@ -1169,7 +1247,7 @@ pub(crate) fn validate_command_policies(
     if config.allow_writable_executables {
         report.warning(
             "writable_executables_trust_downgrade",
-            "command_policies.allow_writable_executables disables tool-sandbox writable executable and parent-directory trust checks, including outer capability-set writability",
+            "command_policies.allow_writable_executables disables command-mediation writable-executable and parent-directory trust checks, including session-sandbox capability-set writability",
         );
     }
 
@@ -1177,7 +1255,7 @@ pub(crate) fn validate_command_policies(
         validate_credential(name, credential, &mut report);
     }
     for (name, backend) in &config.approval_backends {
-        validate_approval_backend(name, backend, config, &mut report);
+        validate_approval_backend(name, backend, &config.approval_backends, &mut report);
     }
 
     for (command_name, command) in &config.commands {
@@ -1218,7 +1296,7 @@ pub(crate) fn validate_legacy_blocked_command_interactions(
             report.error(
                 "policy_blocked_command_conflict",
                 format!(
-                    "command '{command_name}' is both policy-controlled and legacy blocked; use commands.allow to override the legacy blocked entry before tool-sandbox command-control resolution"
+                    "command '{command_name}' is both policy-controlled and legacy blocked; use commands.allow to override the legacy blocked entry before command-policy resolution"
                 ),
             );
             continue;
@@ -1230,7 +1308,7 @@ pub(crate) fn validate_legacy_blocked_command_interactions(
         report.info(
             "legacy_blocked_folded",
             format!(
-                "folded {} legacy blocked command(s) into active tool-sandbox as deny-only entries",
+                "folded {} legacy blocked command(s) into active command policy as deny-only entries",
                 deny_only_commands.len()
             ),
         );
@@ -1320,7 +1398,7 @@ pub(crate) fn resolve_policy_command_binaries(
                 warnings.push(CommandPolicyFinding::new(
                     "script_entrypoint",
                     format!(
-                        "command policy '{command_name}' resolved to script {}; child policy must grant interpreter/runtime {} explicitly",
+                        "command policy '{command_name}' resolved to script {}; its command sandbox policy must grant interpreter/runtime {} explicitly",
                         selected.canonical_path.display(),
                         interpreter
                     ),
@@ -1418,6 +1496,17 @@ fn resolve_command_chunk(
                 }
             }
         };
+
+        if let Some((selected, _)) = &resolution
+            && let Some(expected) = &command.sha256
+            && !expected.eq_ignore_ascii_case(&selected.sha256)
+        {
+            return Err(nono::NonoError::ProfileParse(format!(
+                "command policy '{command_name}' SHA-256 mismatch for '{}': expected {expected}, got {}",
+                selected.canonical_path.display(),
+                selected.sha256
+            )));
+        }
 
         results.push(((*command_name).clone(), resolution, warnings));
     }
@@ -1571,6 +1660,17 @@ fn validate_command(
     scope: CommandPolicyValidationScope,
     report: &mut CommandPolicyValidationReport,
 ) {
+    if let Some(sha256) = &command.sha256
+        && (sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        report.error(
+            "invalid_command_sha256",
+            format!(
+                "command '{command_name}' sha256 must contain exactly 64 hexadecimal characters"
+            ),
+        );
+    }
+
     validate_identifier_list(
         &format!("commands.{command_name}.can_use"),
         &command.can_use,
@@ -1645,7 +1745,7 @@ fn validate_command(
         report.warning(
             "direct_exec_bypass",
             format!(
-                "command '{command_name}' allows direct canonical exec bypass outside child tool-sandbox"
+                "command '{command_name}' allows direct canonical exec bypass outside its command sandbox"
             ),
         );
         if command_uses_credentials(command) && !command.allow_direct_exec_bypass_with_credentials {
@@ -1766,14 +1866,28 @@ fn validate_intercept_rules(
                 format!("command '{command_name}' intercept rule {i} respond stdout exceeds 1 MiB"),
             );
         }
-        if let InterceptActionConfig::CaptureCredential { credential, .. } = &rule.action {
+        if let InterceptActionConfig::CaptureCredential {
+            credential, shape, ..
+        } = &rule.action
+        {
             validate_identifier(
                 &format!("commands.{command_name}.intercept[{i}].action.credential"),
                 credential,
                 report,
             );
             match config.credentials.get(credential) {
-                Some(config) if config.credential_type == CommandCredentialType::Ambient => {}
+                Some(cred) if cred.credential_type == CommandCredentialType::Ambient => {
+                    // A `format` here would land inside the JWT signature
+                    // segment rather than shaping the visible token.
+                    if *shape == CapturedNonceShape::Jwt && cred.format.is_some() {
+                        report.error(
+                            "invalid_credential_capture",
+                            format!(
+                                "command '{command_name}' intercept rule {i} capture_credential shape 'jwt' cannot be combined with credential '{credential}' format"
+                            ),
+                        );
+                    }
+                }
                 Some(_) => {
                     report.error(
                         "invalid_credential_capture",
@@ -1917,11 +2031,16 @@ fn validate_sandbox(
         if let CommandCredentialGrantConfig::Policy(grant) = credential
             && let Some(endpoint_policy) = &grant.endpoint_policy
         {
+            let aws_auth = config
+                .credentials
+                .get(grant.name.as_str())
+                .is_some_and(|c| c.aws_auth.is_some());
             validate_endpoint_policy(
                 command_name,
                 caller,
                 grant.name.as_str(),
                 endpoint_policy,
+                aws_auth,
                 config,
                 report,
             );
@@ -1940,6 +2059,26 @@ fn validate_sandbox(
         &sandbox.unsafe_macos_seatbelt_rules,
         report,
     );
+
+    if sandbox.keychain_access.is_some() {
+        if cfg!(target_os = "macos") {
+            report.warning(
+                "keychain_access",
+                format!(
+                    "command '{command_name}' from.{caller} is granted the login keychain via \
+                     keychain_access — review carefully"
+                ),
+            );
+        } else {
+            report.info(
+                "keychain_access_macos_only",
+                format!(
+                    "command '{command_name}' from.{caller} sets keychain_access, which only \
+                     has an effect on macOS and is ignored on this platform"
+                ),
+            );
+        }
+    }
 
     if let Some(network) = &sandbox.network {
         validate_network(command_name, caller, network, report);
@@ -2091,21 +2230,26 @@ fn validate_invocation_policy(
 }
 
 fn validate_approval_defaults(
-    config: &CommandPoliciesConfig,
+    defaults_label: &str,
+    backends: &BTreeMap<String, ApprovalBackendConfig>,
+    defaults: Option<&ApprovalDefaultsConfig>,
     report: &mut CommandPolicyValidationReport,
 ) {
-    if let Some(backend) = &config.approval_defaults.backend {
-        validate_identifier("approval_defaults.backend", backend, report);
-        if !config.approval_backends.contains_key(backend) {
+    let Some(defaults) = defaults else {
+        return;
+    };
+    if let Some(backend) = &defaults.backend {
+        validate_identifier(&format!("{defaults_label}.backend"), backend, report);
+        if !backends.contains_key(backend) {
             report.error(
                 "unknown_approval_backend",
-                format!("approval_defaults references unknown backend '{backend}'"),
+                format!("{defaults_label} references unknown backend '{backend}'"),
             );
         }
     }
     validate_positive_timeout(
-        "approval_defaults.timeout_secs",
-        config.approval_defaults.timeout_secs,
+        &format!("{defaults_label}.timeout_secs"),
+        defaults.timeout_secs,
         report,
     );
 }
@@ -2113,7 +2257,7 @@ fn validate_approval_defaults(
 fn validate_approval_backend(
     name: &str,
     backend: &ApprovalBackendConfig,
-    config: &CommandPoliciesConfig,
+    backends: &BTreeMap<String, ApprovalBackendConfig>,
     report: &mut CommandPolicyValidationReport,
 ) {
     match backend.backend_type {
@@ -2124,12 +2268,41 @@ fn validate_approval_backend(
                     format!("approval backend '{name}' type terminal cannot define url, mode, or backends"),
                 );
             }
+            if backend.auth.is_some() {
+                report.error(
+                    "invalid_approval_backend",
+                    format!("approval backend '{name}' type terminal cannot define auth"),
+                );
+            }
         }
         ApprovalBackendType::Webhook => {
-            if backend.url.as_deref().unwrap_or_default().is_empty() {
+            let platform_auth = backend.auth == Some(ApprovalBackendAuth::Platform);
+            let url = backend.url.as_deref().unwrap_or_default();
+            if url.is_empty() && !platform_auth {
                 report.error(
                     "invalid_approval_backend",
                     format!("approval backend '{name}' type webhook must define url"),
+                );
+            }
+            let target = parse_webhook_target(url);
+            if let Err(reason) = &target {
+                report.error(
+                    "invalid_approval_backend",
+                    format!("approval backend '{name}' {reason}"),
+                );
+            } else if platform_auth && matches!(target, Ok(WebhookTarget::Unix { .. })) {
+                report.error(
+                    "invalid_approval_backend",
+                    format!(
+                        "approval backend '{name}' with auth platform cannot use a unix socket url"
+                    ),
+                );
+            } else if platform_auth && !url.is_empty() && !is_platform_grade_url(url) {
+                report.error(
+                    "invalid_approval_backend",
+                    format!(
+                        "approval backend '{name}' with auth platform must use an https URL (plain http is allowed only for loopback)"
+                    ),
                 );
             }
             if backend.mode.is_some() || !backend.backends.is_empty() {
@@ -2160,6 +2333,12 @@ fn validate_approval_backend(
                     format!("approval backend '{name}' type chain cannot define url"),
                 );
             }
+            if backend.auth.is_some() {
+                report.error(
+                    "invalid_approval_backend",
+                    format!("approval backend '{name}' type chain cannot define auth"),
+                );
+            }
             for child_backend in &backend.backends {
                 validate_identifier(
                     &format!("approval backend '{name}' chained backend"),
@@ -2171,7 +2350,7 @@ fn validate_approval_backend(
                         "invalid_approval_backend",
                         format!("approval backend '{name}' cannot chain to itself"),
                     );
-                } else if !config.approval_backends.contains_key(child_backend) {
+                } else if !backends.contains_key(child_backend) {
                     report.error(
                         "unknown_approval_backend",
                         format!(
@@ -2196,6 +2375,31 @@ fn validate_approval_backend(
         backend.timeout_secs,
         report,
     );
+}
+
+/// Validate the profile `security.approval_backends` surface at profile-load
+/// time, so a malformed backend is rejected with a clean error instead of
+/// deferring to a supervised-launch build failure. This reuses the exact
+/// per-backend checks the `command_policies` surface gets — identifier syntax
+/// and collisions, per-type field consistency (webhook needs a url; chain needs
+/// a mode and child list; terminal takes none of those), self-chaining,
+/// references to unknown backends, NUL-in-url, and positive timeouts.
+pub(crate) fn validate_security_approval_backends(
+    backends: &BTreeMap<String, ApprovalBackendConfig>,
+    defaults: Option<&ApprovalDefaultsConfig>,
+) -> nono::Result<()> {
+    let mut report = CommandPolicyValidationReport::default();
+    validate_identifier_set("approval backend", backends.keys(), &mut report);
+    validate_approval_defaults(
+        "security.approval_defaults",
+        backends,
+        defaults,
+        &mut report,
+    );
+    for (name, backend) in backends {
+        validate_approval_backend(name, backend, backends, &mut report);
+    }
+    report.into_result()
 }
 
 fn validate_policy_default(
@@ -2373,6 +2577,7 @@ fn validate_endpoint_policy(
     caller: &str,
     credential_name: &str,
     policy: &EndpointPolicyConfig,
+    aws_auth: bool,
     config: &CommandPoliciesConfig,
     report: &mut CommandPolicyValidationReport,
 ) {
@@ -2384,6 +2589,33 @@ fn validate_endpoint_policy(
         config,
         report,
     );
+    let has_operations = [&policy.deny, &policy.approve, &policy.allow]
+        .iter()
+        .any(|rules| rules.iter().any(|r| r.operations.is_some()));
+    let unknown_restricted = [&policy.deny, &policy.approve].iter().any(|rules| {
+        rules
+            .iter()
+            .filter_map(|r| r.operations.as_ref())
+            .any(|ops| nono_proxy::config::operations_match_unknown(ops))
+    });
+    if aws_auth
+        && has_operations
+        && !unknown_restricted
+        && matches!(
+            policy.default,
+            PolicyDecisionConfig::Decision(PolicyDecision::Allow)
+        )
+    {
+        report.warning(
+            "endpoint_policy_unknown_operation_allowed",
+            format!(
+                "command '{command_name}' from.{caller} credential '{credential_name}' uses \
+                 default: allow with operations rules but nothing denies or approves the \
+                 'Unknown' operation; requests whose operation cannot be determined will be \
+                 allowed. Prefer default: deny with allow rules."
+            ),
+        );
+    }
     for (bucket, rules) in [
         ("deny", policy.deny.as_slice()),
         ("approve", policy.approve.as_slice()),
@@ -2404,7 +2636,96 @@ fn validate_endpoint_policy(
             if rule.method.contains('\0') || rule.path.contains('\0') {
                 report.error("invalid_endpoint_policy", format!("{label} contains NUL"));
             }
+            if let Some(operations) = &rule.operations {
+                if !aws_auth {
+                    report.error(
+                        "invalid_endpoint_policy",
+                        format!("{label} sets operations, which requires an aws_auth credential"),
+                    );
+                }
+                if let Err(err) = nono_proxy::config::compile_operation_globs(operations) {
+                    report.error("invalid_endpoint_policy", format!("{label}: {err}"));
+                }
+            }
         }
+    }
+}
+
+/// Where an approval webhook is delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WebhookTarget {
+    /// An `http(s)://` URL, passed to the HTTP client as is.
+    Http(String),
+    /// `unix:///abs/path.sock`: HTTP/1.1 `POST /` over a Unix stream socket.
+    Unix { socket: std::path::PathBuf },
+}
+
+const UNIX_WEBHOOK_PREFIX: &str = "unix://";
+/// Longest socket path `sockaddr_un.sun_path` holds, leaving room for the NUL.
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
+/// Classify a webhook `url`. Anything that names the `unix:` scheme (in any
+/// case) must be exactly `unix://` followed by an absolute socket path, so a
+/// typo can never fall through to the HTTP client as a different endpoint.
+/// The path takes no host, query, or fragment; `.` and repeated `/` are
+/// normalized away and `..` is rejected.
+pub(crate) fn parse_webhook_target(value: &str) -> std::result::Result<WebhookTarget, String> {
+    if !value
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"unix:"))
+    {
+        return Ok(WebhookTarget::Http(value.to_string()));
+    }
+    let Some(raw_path) = value.strip_prefix(UNIX_WEBHOOK_PREFIX) else {
+        return Err("unix socket url must start with 'unix://'".to_string());
+    };
+    if raw_path.is_empty() {
+        return Err("unix socket url must name a socket path".to_string());
+    }
+    if !raw_path.starts_with('/') {
+        return Err(
+            "unix socket url must use an absolute path with no host (unix:///path/to.sock)"
+                .to_string(),
+        );
+    }
+    if raw_path.contains(['\0', '?', '#']) {
+        return Err("unix socket url path cannot contain NUL, '?', or '#'".to_string());
+    }
+    let mut socket = std::path::PathBuf::from("/");
+    for component in Path::new(raw_path).components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => socket.push(part),
+            std::path::Component::ParentDir => {
+                return Err("unix socket url path cannot contain '..'".to_string());
+            }
+            std::path::Component::Prefix(_) => {
+                return Err("unix socket url path is not a Unix path".to_string());
+            }
+        }
+    }
+    if socket.parent().is_none() {
+        return Err("unix socket url must name a socket path".to_string());
+    }
+    if socket.as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "unix socket url path is longer than {MAX_UNIX_SOCKET_PATH_BYTES} bytes"
+        ));
+    }
+    Ok(WebhookTarget::Unix { socket })
+}
+
+/// Signed platform requests carry an enrolled identity; they never travel over
+/// plain HTTP except to a loopback development platform.
+pub(crate) fn is_platform_grade_url(value: &str) -> bool {
+    match url::Url::parse(value) {
+        Ok(url) => {
+            url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+        }
+        Err(_) => false,
     }
 }
 
@@ -2444,6 +2765,19 @@ fn validate_credential(
     credential: &CommandCredentialConfig,
     report: &mut CommandPolicyValidationReport,
 ) {
+    if let Some(template) = &credential.format {
+        if credential.credential_type != CommandCredentialType::Ambient {
+            report.error(
+                "invalid_credential",
+                format!("credential '{name}' format is only valid for ambient credentials"),
+            );
+        } else if let Err(err) = nono_proxy::token::PhantomTemplate::parse(template) {
+            report.error(
+                "invalid_credential",
+                format!("ambient credential '{name}' {err}"),
+            );
+        }
+    }
     match credential.credential_type {
         CommandCredentialType::LocalSocket => {
             if credential.path.as_deref().unwrap_or_default().is_empty() {
@@ -2470,6 +2804,12 @@ fn validate_credential(
                 report.error(
                     "invalid_credential",
                     format!("local-socket credential '{name}' cannot define HTTP proxy fields"),
+                );
+            }
+            if credential.aws_auth.is_some() {
+                report.error(
+                    "invalid_credential",
+                    format!("local-socket credential '{name}' cannot define aws_auth (only proxy credentials support it)"),
                 );
             }
         }
@@ -2506,6 +2846,12 @@ fn validate_credential(
                     format!("raw-file credential '{name}' cannot define HTTP proxy fields"),
                 );
             }
+            if credential.aws_auth.is_some() {
+                report.error(
+                    "invalid_credential",
+                    format!("raw-file credential '{name}' cannot define aws_auth (only proxy credentials support it)"),
+                );
+            }
         }
         CommandCredentialType::Proxy => {
             if credential
@@ -2519,10 +2865,14 @@ fn validate_credential(
                     format!("proxy credential '{name}' must define upstream"),
                 );
             }
-            if credential.env_var.as_deref().unwrap_or_default().is_empty() {
+            if credential.env_var.as_deref().is_some_and(str::is_empty)
+                || (credential.env_var.is_none() && credential.aws_auth.is_none())
+            {
                 report.error(
                     "invalid_credential",
-                    format!("proxy credential '{name}' must define env_var"),
+                    format!(
+                        "proxy credential '{name}' must define a non-empty env_var unless using aws_auth"
+                    ),
                 );
             }
             if credential.path.is_some() || credential.mode.is_some() {
@@ -2539,10 +2889,27 @@ fn validate_credential(
                     ),
                 );
             }
-            if credential.source.is_none() && credential.credential_key.is_none() {
+            if credential.source.is_none()
+                && credential.credential_key.is_none()
+                && credential.aws_auth.is_none()
+            {
                 report.error(
                     "invalid_credential",
-                    format!("proxy credential '{name}' must define source or credential_key"),
+                    format!(
+                        "proxy credential '{name}' must define source, credential_key, or aws_auth"
+                    ),
+                );
+            }
+            // aws_auth is mutually exclusive with source and credential_key —
+            // same constraint as the session-level config.
+            if credential.aws_auth.is_some()
+                && (credential.source.is_some() || credential.credential_key.is_some())
+            {
+                report.error(
+                    "invalid_credential",
+                    format!(
+                        "proxy credential '{name}' cannot combine aws_auth with source or credential_key"
+                    ),
                 );
             }
             if credential.tls_client_cert.is_some() ^ credential.tls_client_key.is_some() {
@@ -2552,6 +2919,72 @@ fn validate_credential(
                         "proxy credential '{name}' must define tls_client_cert and tls_client_key together"
                     ),
                 );
+            }
+            // Replicate the session-level validate_aws_auth checks so malformed
+            // profile/region/service values don't propagate to the signing path.
+            if let Some(ref aws) = credential.aws_auth {
+                if let Some(ref upstream) = credential.upstream
+                    && let Err(e) = nono_proxy::aws::endpoints::validate_aws_upstream(upstream, aws)
+                {
+                    report.error(
+                        "invalid_credential",
+                        format!("proxy credential '{name}': {e}"),
+                    );
+                }
+                if let Some(ref profile) = aws.profile
+                    && (profile.is_empty() || profile.contains(char::is_whitespace))
+                {
+                    report.error(
+                        "invalid_credential",
+                        format!(
+                            "proxy credential '{name}' aws_auth.profile must be non-empty \
+                             with no whitespace; omit the field to use the default chain"
+                        ),
+                    );
+                }
+                if let Some(ref profiles) = aws.profiles {
+                    if aws.profile.is_some() {
+                        report.error(
+                            "invalid_credential",
+                            format!(
+                                "proxy credential '{name}' cannot set both aws_auth.profile \
+                                 and aws_auth.profiles; list every allowed profile in profiles"
+                            ),
+                        );
+                    }
+                    if let Err(e) = nono_proxy::config::validate_aws_auth_profiles(profiles) {
+                        report.error(
+                            "invalid_credential",
+                            format!("proxy credential '{name}': {e}"),
+                        );
+                    }
+                }
+                if let Some(ref region) = aws.region
+                    && (region.is_empty()
+                        || region.contains(char::is_whitespace)
+                        || region.chars().any(|c| c.is_uppercase()))
+                {
+                    report.error(
+                        "invalid_credential",
+                        format!(
+                            "proxy credential '{name}' aws_auth.region must be non-empty, \
+                             lowercase, no whitespace (e.g., \"us-east-1\")"
+                        ),
+                    );
+                }
+                if let Some(ref service) = aws.service
+                    && (service.is_empty()
+                        || service.contains(char::is_whitespace)
+                        || service.chars().any(|c| c.is_uppercase()))
+                {
+                    report.error(
+                        "invalid_credential",
+                        format!(
+                            "proxy credential '{name}' aws_auth.service must be non-empty, \
+                             lowercase, no whitespace (e.g., \"sts\", \"s3\")"
+                        ),
+                    );
+                }
             }
         }
         CommandCredentialType::Ambient => {
@@ -2566,6 +2999,7 @@ fn validate_credential(
                 || credential.tls_ca.is_some()
                 || credential.tls_client_cert.is_some()
                 || credential.tls_client_key.is_some()
+                || credential.aws_auth.is_some()
             {
                 report.error(
                     "invalid_credential",
@@ -2636,14 +3070,6 @@ fn validate_environment(
                     format!("command '{command_name}' from.{caller} has empty allow_vars pattern"),
                 );
             }
-            if pattern.matches('*').count() > 1 {
-                report.error(
-                    "invalid_environment_pattern",
-                    format!(
-                        "command '{command_name}' from.{caller} allow_vars pattern '{pattern}' contains multiple wildcards"
-                    ),
-                );
-            }
         }
 
         if let Some(error) =
@@ -2693,12 +3119,6 @@ fn validate_export_env(
                 format!("{field_label} has an empty pattern"),
             );
             continue;
-        }
-        if pattern.matches('*').count() > 1 {
-            report.error(
-                "invalid_export_env",
-                format!("{field_label} pattern '{pattern}' contains multiple wildcards"),
-            );
         }
         // nono owns PATH/NONO_*, so naming them is an error. A broad pattern is
         // fine — they are excluded at build time regardless.
@@ -2762,6 +3182,14 @@ fn validate_network(
             ),
         );
     }
+    for pattern in &network.allow_domain {
+        if let Err(err) = nono::net_filter::validate_host_pattern(pattern) {
+            report.error(
+                "invalid_network_pattern",
+                format!("command '{command_name}' from.{caller} allow_domain: {err}"),
+            );
+        }
+    }
 
     if !network.tcp_connect_ports.is_empty() || !network.tcp_bind_ports.is_empty() {
         report.warning(
@@ -2783,6 +3211,26 @@ fn validate_sandbox_credentials(
     let mut credential_names = sandbox.use_credentials.clone();
     for credential in &sandbox.credentials {
         credential_names.push(credential.name().to_string());
+    }
+
+    let uses_proxy_credential = credential_names.iter().any(|name| {
+        config
+            .credentials
+            .get(name)
+            .is_some_and(|credential| credential.credential_type == CommandCredentialType::Proxy)
+    });
+    if uses_proxy_credential
+        && sandbox
+            .network
+            .as_ref()
+            .is_some_and(|network| network.allow_all)
+    {
+        report.error(
+            "proxy_credential_with_allow_all",
+            format!(
+                "command '{command_name}' from.{caller} combines a proxy credential with network.allow_all; unrestricted loopback access would bypass credential-route isolation"
+            ),
+        );
     }
 
     for credential_name in &credential_names {
@@ -3475,6 +3923,34 @@ mod tests {
     }
 
     #[test]
+    fn command_sha256_must_be_64_hexadecimal_characters() {
+        for sha256 in ["abc".to_string(), "g".repeat(64), "a".repeat(65)] {
+            let mut config = active_git_config();
+            config.commands.get_mut("git").expect("git command").sha256 = Some(sha256);
+
+            let report =
+                validate_command_policies(Some(&config), CommandPolicyValidationScope::Syntax);
+
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|finding| finding.code == "invalid_command_sha256")
+            );
+        }
+    }
+
+    #[test]
+    fn command_sha256_accepts_uppercase_hexadecimal() {
+        let mut config = active_git_config();
+        config.commands.get_mut("git").expect("git command").sha256 = Some("A".repeat(64));
+
+        let report = validate_command_policies(Some(&config), CommandPolicyValidationScope::Syntax);
+
+        assert!(report.is_ok());
+    }
+
+    #[test]
     fn session_identifier_is_reserved_case_insensitively() {
         let mut config = active_git_config();
         config
@@ -4016,7 +4492,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_rejects_non_trailing_wildcards() {
+    fn environment_accepts_multi_wildcard_patterns() {
         let mut config = active_git_config();
         if let Some(git) = config.commands.get_mut("git") {
             git.sandbox = Some(CommandSandboxConfig {
@@ -4032,7 +4508,7 @@ mod tests {
             validate_command_policies(Some(&config), CommandPolicyValidationScope::Resolved);
 
         assert!(
-            report
+            !report
                 .errors
                 .iter()
                 .any(|finding| finding.code == "invalid_environment_pattern")
@@ -4064,9 +4540,7 @@ mod tests {
     }
 
     #[test]
-    fn export_env_rejects_repeated_trailing_wildcards() {
-        // "A**" passes validate_env_var_patterns but matches_env_var_patterns
-        // treats it as unmatchable, silently excluding the var at runtime.
+    fn export_env_accepts_repeated_wildcards() {
         let mut config = active_git_config();
         if let Some(git) = config.commands.get_mut("git") {
             git.export_env = vec!["A**".to_string()];
@@ -4076,7 +4550,7 @@ mod tests {
             validate_command_policies(Some(&config), CommandPolicyValidationScope::Resolved);
 
         assert!(
-            report
+            !report
                 .errors
                 .iter()
                 .any(|finding| finding.code == "invalid_export_env")
@@ -4094,6 +4568,24 @@ mod tests {
                 "AWS_*".to_string(),
                 "*".to_string(),
             ];
+        }
+
+        let report =
+            validate_command_policies(Some(&config), CommandPolicyValidationScope::Resolved);
+
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|finding| finding.code == "invalid_export_env")
+        );
+    }
+
+    #[test]
+    fn export_env_accepts_single_mid_string_wildcard() {
+        let mut config = active_git_config();
+        if let Some(git) = config.commands.get_mut("git") {
+            git.export_env = vec!["A*B".to_string()];
         }
 
         let report =
@@ -4247,6 +4739,25 @@ mod tests {
     }
 
     #[test]
+    fn command_sha256_merge_prefers_inherited_pin() {
+        let mut base = CommandPolicyConfig {
+            sha256: Some("a".repeat(64)),
+            ..Default::default()
+        };
+        let child = CommandPolicyConfig {
+            sha256: Some("b".repeat(64)),
+            ..Default::default()
+        };
+
+        let merged = base.merge_child(&child);
+        assert_eq!(merged.sha256, Some("a".repeat(64)));
+
+        base.sha256 = None;
+        let merged = base.merge_child(&child);
+        assert_eq!(merged.sha256, Some("b".repeat(64)));
+    }
+
+    #[test]
     fn command_resolution_uses_first_original_path_match() {
         let dir = tempdir().expect("tempdir");
         let first = dir.path().join("first");
@@ -4370,6 +4881,37 @@ mod tests {
                 .expect("canonical exact git")
         );
         assert!(git.duplicate_paths.is_empty());
+    }
+
+    #[test]
+    fn command_resolution_accepts_matching_sha256_pin() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("git");
+        write_executable(&path, b"trusted executable");
+
+        let mut config = active_git_config();
+        config.commands.get_mut("git").expect("git command").sha256 =
+            Some(nono::trust::bytes_digest(b"trusted executable"));
+        let path_env = std::env::join_paths([dir.path()]).expect("join PATH entries");
+
+        let resolved = resolve_policy_command_binaries(&config, Some(path_env)).expect("resolve");
+        assert!(resolved.commands.contains_key("git"));
+    }
+
+    #[test]
+    fn command_resolution_rejects_mismatched_sha256_pin() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("git");
+        write_executable(&path, b"untrusted executable");
+
+        let mut config = active_git_config();
+        config.commands.get_mut("git").expect("git command").sha256 =
+            Some(nono::trust::bytes_digest(b"trusted executable"));
+        let path_env = std::env::join_paths([dir.path()]).expect("join PATH entries");
+
+        let error = resolve_policy_command_binaries(&config, Some(path_env))
+            .expect_err("digest mismatch must fail command policy resolution");
+        assert!(error.to_string().contains("SHA-256 mismatch"));
     }
 
     #[test]
@@ -5774,6 +6316,46 @@ mod tests {
     }
 
     #[test]
+    fn proxy_credential_with_allow_all_is_rejected() {
+        let mut config = active_git_config();
+        config.credentials.insert(
+            "api".to_string(),
+            CommandCredentialConfig {
+                credential_type: CommandCredentialType::Proxy,
+                upstream: Some("https://api.example.com".to_string()),
+                credential_key: Some("api-token".to_string()),
+                env_var: Some("API_TOKEN".to_string()),
+                ..Default::default()
+            },
+        );
+        config.commands.get_mut("git").expect("git command").sandbox = Some(CommandSandboxConfig {
+            credentials: vec![CommandCredentialGrantConfig::Policy(
+                CommandCredentialGrantPolicyConfig {
+                    name: "api".to_string(),
+                    endpoint_policy: Some(EndpointPolicyConfig::default()),
+                },
+            )],
+            network: Some(CommandNetworkConfig {
+                allow_all: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let report =
+            validate_command_policies(Some(&config), CommandPolicyValidationScope::Resolved);
+
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|finding| finding.code == "proxy_credential_with_allow_all"),
+            "expected proxy credential isolation error: {:?}",
+            report.errors
+        );
+    }
+
+    #[test]
     fn intercept_sandbox_override_on_respond_rejected() {
         let mut config = active_git_config();
         let git = config.commands.get_mut("git").expect("git command");
@@ -5844,6 +6426,282 @@ mod tests {
         assert!(report.is_ok(), "{:?}", report.errors);
     }
 
+    fn security_backend(backend_type: ApprovalBackendType) -> ApprovalBackendConfig {
+        ApprovalBackendConfig {
+            backend_type,
+            url: None,
+            timeout_secs: None,
+            mode: None,
+            backends: Vec::new(),
+            auth: None,
+        }
+    }
+
+    #[test]
+    fn security_approval_backends_platform_auth_matrix() {
+        // Platform-signed webhook may omit url: it is derived from enrollment.
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "platform".to_string(),
+            ApprovalBackendConfig {
+                auth: Some(ApprovalBackendAuth::Platform),
+                timeout_secs: Some(120),
+                ..security_backend(ApprovalBackendType::Webhook)
+            },
+        );
+        assert!(validate_security_approval_backends(&backends, None).is_ok());
+
+        // An explicit https URL is fine; loopback http is fine.
+        for url in [
+            "https://platform.example.com/api/v1/approvals",
+            "http://127.0.0.1:8090/api/v1/approvals",
+        ] {
+            let mut backends = BTreeMap::new();
+            backends.insert(
+                "platform".to_string(),
+                ApprovalBackendConfig {
+                    auth: Some(ApprovalBackendAuth::Platform),
+                    url: Some(url.to_string()),
+                    ..security_backend(ApprovalBackendType::Webhook)
+                },
+            );
+            assert!(
+                validate_security_approval_backends(&backends, None).is_ok(),
+                "{url}"
+            );
+        }
+
+        // Plain http to a remote host would leak the signed request in clear.
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "platform".to_string(),
+            ApprovalBackendConfig {
+                auth: Some(ApprovalBackendAuth::Platform),
+                url: Some("http://platform.example.com/api/v1/approvals".to_string()),
+                ..security_backend(ApprovalBackendType::Webhook)
+            },
+        );
+        let err = validate_security_approval_backends(&backends, None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("https"), "{err}");
+
+        // auth is a webhook concept only.
+        for backend_type in [ApprovalBackendType::Terminal, ApprovalBackendType::Chain] {
+            let mut backends = BTreeMap::new();
+            backends.insert(
+                "gate".to_string(),
+                ApprovalBackendConfig {
+                    auth: Some(ApprovalBackendAuth::Platform),
+                    mode: (backend_type == ApprovalBackendType::Chain)
+                        .then_some(ApprovalChainMode::All),
+                    backends: if backend_type == ApprovalBackendType::Chain {
+                        vec!["other".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..security_backend(backend_type)
+                },
+            );
+            backends.insert(
+                "other".to_string(),
+                security_backend(ApprovalBackendType::Terminal),
+            );
+            let err = validate_security_approval_backends(&backends, None)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(
+                err.contains("cannot define auth"),
+                "{backend_type:?}: {err}"
+            );
+        }
+
+        // A plain webhook still needs its url.
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "hook".to_string(),
+            security_backend(ApprovalBackendType::Webhook),
+        );
+        let err = validate_security_approval_backends(&backends, None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("must define url"), "{err}");
+    }
+
+    #[test]
+    fn parse_webhook_target_classifies_and_normalizes_unix_urls() {
+        assert_eq!(
+            parse_webhook_target("https://approval.example/hook"),
+            Ok(WebhookTarget::Http(
+                "https://approval.example/hook".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_webhook_target("unix:///run/helper//./s/approval.sock"),
+            Ok(WebhookTarget::Unix {
+                socket: PathBuf::from("/run/helper/s/approval.sock")
+            })
+        );
+
+        let too_long = format!("unix:///{}", "a".repeat(MAX_UNIX_SOCKET_PATH_BYTES));
+        for (url, expected) in [
+            ("unix://", "must name a socket path"),
+            ("unix:///", "must name a socket path"),
+            (
+                "unix://host/run/approval.sock",
+                "absolute path with no host",
+            ),
+            ("unix://run/approval.sock", "absolute path with no host"),
+            ("unix:/run/approval.sock", "must start with 'unix://'"),
+            ("UNIX:///run/approval.sock", "must start with 'unix://'"),
+            ("unix:///run/../approval.sock", "cannot contain '..'"),
+            ("unix:///run/approval.sock#/approvals", "cannot contain"),
+            ("unix:///run/approval.sock?x=1", "cannot contain"),
+            (too_long.as_str(), "longer than"),
+        ] {
+            match parse_webhook_target(url) {
+                Ok(target) => panic!("{url} must be rejected, got {target:?}"),
+                Err(err) => assert!(err.contains(expected), "{url}: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn security_approval_backends_unix_socket_url_matrix() {
+        let validate = |url: &str, auth: Option<ApprovalBackendAuth>| {
+            let mut backends = BTreeMap::new();
+            backends.insert(
+                "dialog".to_string(),
+                ApprovalBackendConfig {
+                    url: Some(url.to_string()),
+                    auth,
+                    ..security_backend(ApprovalBackendType::Webhook)
+                },
+            );
+            validate_security_approval_backends(&backends, None)
+                .err()
+                .map(|e| e.to_string())
+        };
+
+        assert_eq!(validate("unix:///run/helper/approval.sock", None), None);
+        let err = validate("unix://relative.sock", None).unwrap_or_default();
+        assert!(err.contains("absolute path"), "{err}");
+        // The platform contract signs requests for an https origin only.
+        let err = validate(
+            "unix:///run/helper/approval.sock",
+            Some(ApprovalBackendAuth::Platform),
+        )
+        .unwrap_or_default();
+        assert!(err.contains("cannot use a unix socket url"), "{err}");
+    }
+
+    #[test]
+    fn approval_backend_auth_parses_from_profile_json() {
+        let parsed: ApprovalBackendConfig =
+            serde_json::from_str(r#"{"type":"webhook","auth":"platform","timeout_secs":90}"#)
+                .expect("platform auth webhook parses");
+        assert_eq!(parsed.auth, Some(ApprovalBackendAuth::Platform));
+        assert!(parsed.url.is_none());
+        assert!(
+            serde_json::from_str::<ApprovalBackendConfig>(r#"{"type":"webhook","auth":"basic"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn security_approval_backends_accepts_valid_webhook_with_default() {
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "review".to_string(),
+            ApprovalBackendConfig {
+                url: Some("https://approval.example".to_string()),
+                timeout_secs: Some(30),
+                ..security_backend(ApprovalBackendType::Webhook)
+            },
+        );
+        let defaults = ApprovalDefaultsConfig {
+            backend: Some("review".to_string()),
+            timeout_secs: None,
+        };
+        assert!(validate_security_approval_backends(&backends, Some(&defaults)).is_ok());
+    }
+
+    #[test]
+    fn security_approval_backends_empty_is_ok() {
+        let backends = BTreeMap::new();
+        assert!(validate_security_approval_backends(&backends, None).is_ok());
+    }
+
+    #[test]
+    fn security_approval_backends_rejects_webhook_without_url() {
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "review".to_string(),
+            security_backend(ApprovalBackendType::Webhook),
+        );
+        match validate_security_approval_backends(&backends, None) {
+            Ok(()) => panic!("a webhook backend without a url must be rejected"),
+            Err(err) => assert!(err.to_string().contains("must define url"), "{err}"),
+        }
+    }
+
+    #[test]
+    fn security_approval_backends_rejects_terminal_with_url() {
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "term".to_string(),
+            ApprovalBackendConfig {
+                url: Some("https://nope.example".to_string()),
+                ..security_backend(ApprovalBackendType::Terminal)
+            },
+        );
+        match validate_security_approval_backends(&backends, None) {
+            Ok(()) => panic!("a terminal backend with a url must be rejected"),
+            Err(err) => assert!(err.to_string().contains("cannot define url"), "{err}"),
+        }
+    }
+
+    #[test]
+    fn security_approval_backends_rejects_unknown_default() {
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "review".to_string(),
+            security_backend(ApprovalBackendType::Terminal),
+        );
+        let defaults = ApprovalDefaultsConfig {
+            backend: Some("missing".to_string()),
+            timeout_secs: None,
+        };
+        match validate_security_approval_backends(&backends, Some(&defaults)) {
+            Ok(()) => panic!("a default pointing at an unknown backend must be rejected"),
+            Err(err) => assert!(
+                err.to_string().contains("unknown backend 'missing'"),
+                "{err}"
+            ),
+        }
+    }
+
+    #[test]
+    fn security_approval_backends_rejects_self_chain() {
+        let mut backends = BTreeMap::new();
+        backends.insert(
+            "loop".to_string(),
+            ApprovalBackendConfig {
+                mode: Some(ApprovalChainMode::All),
+                backends: vec!["loop".to_string()],
+                auth: None,
+                ..security_backend(ApprovalBackendType::Chain)
+            },
+        );
+        match validate_security_approval_backends(&backends, None) {
+            Ok(()) => panic!("a self-chaining backend must be rejected"),
+            Err(err) => assert!(err.to_string().contains("cannot chain to itself"), "{err}"),
+        }
+    }
+
     #[test]
     fn approval_timeouts_must_be_nonzero() {
         let mut config = active_git_config();
@@ -5859,6 +6717,7 @@ mod tests {
                 timeout_secs: Some(0),
                 mode: None,
                 backends: Vec::new(),
+                auth: None,
             },
         );
 
@@ -5886,6 +6745,7 @@ mod tests {
                                         backend: None,
                                         reason: None,
                                         timeout_secs: Some(0),
+                                        operations: None,
                                     }],
                                     ..Default::default()
                                 }),
@@ -5921,6 +6781,141 @@ mod tests {
             timeout_errors, 5,
             "expected timeout validation on defaults, backend, invocation, endpoint, and intercept"
         );
+    }
+
+    fn config_with_operations_grant(ops: Vec<String>) -> CommandPoliciesConfig {
+        let mut config = active_git_config();
+        if let Some(git) = config.commands.get_mut("git") {
+            git.sandbox = None;
+            git.from.insert(
+                "session".to_string(),
+                CommandFromConfig::Edge(Box::new(CommandEdgeConfig {
+                    sandbox: CommandSandboxConfig {
+                        credentials: vec![CommandCredentialGrantConfig::Policy(
+                            CommandCredentialGrantPolicyConfig {
+                                name: "github-api".to_string(),
+                                endpoint_policy: Some(EndpointPolicyConfig {
+                                    allow: vec![EndpointRuleConfig {
+                                        method: "POST".to_string(),
+                                        path: "/".to_string(),
+                                        backend: None,
+                                        reason: None,
+                                        timeout_secs: None,
+                                        operations: Some(ops),
+                                    }],
+                                    ..Default::default()
+                                }),
+                            },
+                        )],
+                        ..Default::default()
+                    },
+                    invocation_policy: None,
+                })),
+            );
+        }
+        config
+    }
+
+    fn endpoint_policy_errors(config: &CommandPoliciesConfig) -> Vec<String> {
+        validate_command_policies(Some(config), CommandPolicyValidationScope::Syntax)
+            .errors
+            .into_iter()
+            .filter(|finding| finding.code == "invalid_endpoint_policy")
+            .map(|finding| finding.message)
+            .collect()
+    }
+
+    #[test]
+    fn validate_default_allow_without_unknown_restriction_warns() {
+        let aws_credential = || CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            upstream: Some("https://ssm.us-east-1.amazonaws.com".to_string()),
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig::default()),
+            ..Default::default()
+        };
+        let warns = |config: &CommandPoliciesConfig| {
+            validate_command_policies(Some(config), CommandPolicyValidationScope::Syntax)
+                .warnings
+                .iter()
+                .any(|w| w.code == "endpoint_policy_unknown_operation_allowed")
+        };
+        let set_policy = |config: &mut CommandPoliciesConfig, deny_ops: Option<&str>| {
+            let Some(git) = config.commands.get_mut("git") else {
+                panic!("git command");
+            };
+            let Some(CommandFromConfig::Edge(edge)) = git.from.get_mut("session") else {
+                panic!("session edge");
+            };
+            let Some(CommandCredentialGrantConfig::Policy(grant)) =
+                edge.sandbox.credentials.first_mut()
+            else {
+                panic!("policy grant");
+            };
+            let Some(policy) = grant.endpoint_policy.as_mut() else {
+                panic!("endpoint policy");
+            };
+            policy.default = PolicyDecisionConfig::Decision(PolicyDecision::Allow);
+            policy.deny = deny_ops
+                .map(|op| {
+                    vec![EndpointRuleConfig {
+                        method: "POST".to_string(),
+                        path: "/".to_string(),
+                        backend: None,
+                        reason: None,
+                        timeout_secs: None,
+                        operations: Some(vec![op.to_string()]),
+                    }]
+                })
+                .unwrap_or_default();
+        };
+
+        let mut config = config_with_operations_grant(vec!["Describe*".to_string()]);
+        config
+            .credentials
+            .insert("github-api".to_string(), aws_credential());
+        set_policy(&mut config, None);
+        assert!(warns(&config), "default allow + allow-only ops must warn");
+        set_policy(&mut config, Some("Delete*"));
+        assert!(warns(&config), "deny not covering Unknown must warn");
+        set_policy(&mut config, Some("*"));
+        assert!(!warns(&config), "deny matching Unknown must not warn");
+    }
+
+    #[test]
+    fn validate_operations_requires_aws_auth_credential() {
+        let config = config_with_operations_grant(vec!["Describe*".to_string()]);
+        let errors = endpoint_policy_errors(&config);
+        assert!(
+            errors.iter().any(|e| e.contains("aws_auth")),
+            "operations on a non-aws_auth credential must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn validate_operations_accepts_aws_auth_credential_and_checks_patterns() {
+        let mut config = config_with_operations_grant(vec!["Describe*".to_string()]);
+        config.credentials.insert(
+            "github-api".to_string(),
+            CommandCredentialConfig {
+                credential_type: CommandCredentialType::Proxy,
+                upstream: Some("https://ssm.us-east-1.amazonaws.com".to_string()),
+                aws_auth: Some(nono_proxy::config::AwsAuthConfig::default()),
+                ..Default::default()
+            },
+        );
+        assert!(endpoint_policy_errors(&config).is_empty());
+
+        let mut config = config_with_operations_grant(vec!["Get[A]".to_string()]);
+        config.credentials.insert(
+            "github-api".to_string(),
+            CommandCredentialConfig {
+                credential_type: CommandCredentialType::Proxy,
+                upstream: Some("https://ssm.us-east-1.amazonaws.com".to_string()),
+                aws_auth: Some(nono_proxy::config::AwsAuthConfig::default()),
+                ..Default::default()
+            },
+        );
+        assert!(!endpoint_policy_errors(&config).is_empty());
     }
 
     #[test]
@@ -6094,5 +7089,256 @@ mod tests {
         let restored: CommandHashCacheFile =
             serde_json::from_str("{}").expect("missing entries should default to empty");
         assert!(restored.entries.is_empty());
+    }
+
+    fn validate_one(credential: &CommandCredentialConfig) -> CommandPolicyValidationReport {
+        let mut report = CommandPolicyValidationReport::default();
+        validate_credential("cred", credential, &mut report);
+        report
+    }
+
+    #[test]
+    fn ambient_format_single_placeholder_accepted() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Ambient,
+            format: Some("sk-ant-oat01-{}".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            validate_one(&cred).errors.is_empty(),
+            "single-placeholder ambient format should validate"
+        );
+    }
+
+    #[test]
+    fn ambient_format_with_control_characters_rejected() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Ambient,
+            format: Some("a\r\nX: y{}".to_string()),
+            ..Default::default()
+        };
+        let errors = validate_one(&cred).errors;
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("must not contain control characters")),
+            "expected control-character error, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ambient_credential_with_aws_auth_rejected() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Ambient,
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig::default()),
+            ..Default::default()
+        };
+        let errors = validate_one(&cred).errors;
+        assert!(
+            errors.iter().any(|e| e
+                .message
+                .contains("cannot define transport or proxy fields")),
+            "expected ambient aws_auth error, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn proxy_credential_with_aws_auth_accepted() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            upstream: Some("https://bedrock-runtime.us-east-1.amazonaws.com".to_string()),
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig {
+                profile: Some("production".to_string()),
+                profiles: None,
+                region: Some("us-east-1".to_string()),
+                service: Some("bedrock".to_string()),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            validate_one(&cred).errors.is_empty(),
+            "well-formed proxy aws_auth should validate"
+        );
+    }
+
+    #[test]
+    fn proxy_credential_wildcard_region_upstream_validated() {
+        let cred = |upstream: &str, region: Option<&str>| CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            upstream: Some(upstream.to_string()),
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig {
+                region: region.map(str::to_string),
+                service: Some("eks".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            validate_one(&cred("https://eks.*.amazonaws.com", None))
+                .errors
+                .is_empty()
+        );
+        for (upstream, region) in [
+            ("https://eks.*.amazonaws.com", Some("us-east-1")),
+            ("https://*.s3.*.amazonaws.com", Some("us-east-1")),
+            ("https://eks.*.amazonaws.eu", None),
+        ] {
+            assert!(
+                !validate_one(&cred(upstream, region)).errors.is_empty(),
+                "{upstream} {region:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_credential_with_aws_auth_profiles_accepted() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            upstream: Some("https://sts.us-east-1.amazonaws.com".to_string()),
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig {
+                profiles: Some(
+                    [("NONOPROFILE0DEVRO01".to_string(), "dev-ro".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            validate_one(&cred).errors.is_empty(),
+            "well-formed aws_auth.profiles should validate"
+        );
+    }
+
+    #[test]
+    fn proxy_credential_with_aws_auth_profile_and_profiles_rejected() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            upstream: Some("https://sts.us-east-1.amazonaws.com".to_string()),
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig {
+                profile: Some("dev-ro".to_string()),
+                profiles: Some(
+                    [("NONOPROFILE0DEVRO01".to_string(), "dev-ro".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let errors = validate_one(&cred).errors;
+        assert!(
+            errors.iter().any(|e| e.message.contains("profiles")),
+            "expected profile/profiles exclusivity error, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn proxy_credential_with_empty_aws_auth_profiles_rejected() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            upstream: Some("https://sts.us-east-1.amazonaws.com".to_string()),
+            aws_auth: Some(nono_proxy::config::AwsAuthConfig {
+                profiles: Some(std::collections::BTreeMap::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let errors = validate_one(&cred).errors;
+        assert!(
+            errors.iter().any(|e| e.message.contains("at least one")),
+            "expected empty profiles error, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ordinary_proxy_credential_without_env_var_rejected() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            upstream: Some("https://api.example.com".to_string()),
+            credential_key: Some("api-token".to_string()),
+            ..Default::default()
+        };
+        let errors = validate_one(&cred).errors;
+        assert!(
+            errors.iter().any(|e| e.message.contains("env_var")),
+            "expected missing env_var error, got {errors:?}"
+        );
+    }
+
+    fn capture_credential_config(
+        format: Option<&str>,
+        shape: CapturedNonceShape,
+    ) -> CommandPoliciesConfig {
+        let mut config = active_git_config();
+        config.credentials.insert(
+            "anthropic".to_string(),
+            CommandCredentialConfig {
+                credential_type: CommandCredentialType::Ambient,
+                format: format.map(str::to_string),
+                ..Default::default()
+            },
+        );
+        let git = config.commands.get_mut("git").expect("git command");
+        git.intercept.push(InterceptRuleConfig {
+            args: Some(vec!["status".to_string()]),
+            match_config: None,
+            action: InterceptActionConfig::CaptureCredential {
+                credential: "anthropic".to_string(),
+                grant_to: Vec::new(),
+                shape,
+            },
+            sandbox: None,
+        });
+        config
+    }
+
+    fn capture_shape_errors(format: Option<&str>, shape: CapturedNonceShape) -> Vec<String> {
+        validate_command_policies(
+            Some(&capture_credential_config(format, shape)),
+            CommandPolicyValidationScope::Resolved,
+        )
+        .errors
+        .into_iter()
+        .filter(|finding| finding.code == "invalid_credential_capture")
+        .map(|finding| finding.message)
+        .collect()
+    }
+
+    #[test]
+    fn ambient_format_with_jwt_capture_shape_rejected() {
+        let errors = capture_shape_errors(Some("sk-ant-oat01-{}"), CapturedNonceShape::Jwt);
+        assert!(
+            errors
+                .iter()
+                .any(|message| message.contains("shape 'jwt' cannot be combined")),
+            "expected jwt-shape/format conflict, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn ambient_format_with_opaque_capture_shape_accepted() {
+        assert!(
+            capture_shape_errors(Some("sk-ant-oat01-{}"), CapturedNonceShape::Opaque).is_empty()
+        );
+        assert!(capture_shape_errors(None, CapturedNonceShape::Jwt).is_empty());
+    }
+
+    #[test]
+    fn format_rejected_on_non_ambient_credential() {
+        let cred = CommandCredentialConfig {
+            credential_type: CommandCredentialType::Proxy,
+            format: Some("sk-{}".to_string()),
+            upstream: Some("https://example.com".to_string()),
+            inject_header: Some("Authorization".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            validate_one(&cred)
+                .errors
+                .iter()
+                .any(|e| e.message.contains("only valid for ambient credentials"))
+        );
     }
 }

@@ -8,6 +8,7 @@
 use crate::capability_ext::new_exact_path_capability;
 use nono::{
     AccessMode, CapabilitySet, CapabilitySource, FsCapability, NonoError, ResourceLimits, Result,
+    SocketScope, UnixSocketCapability,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -23,16 +24,23 @@ use std::os::unix::fs::OpenOptionsExt;
 pub struct SandboxState {
     /// Filesystem capabilities
     pub fs: Vec<FsCapState>,
+    /// Pathname AF_UNIX socket capabilities in effect for this sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unix_sockets: Vec<UnixSocketCapability>,
+    /// OS enforcement mode for pathname AF_UNIX sockets. `None` means the
+    /// state was written by an older build and cannot answer socket queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pathname_socket_enforcement: Option<PathnameSocketEnforcement>,
     /// Whether network is blocked
     pub net_blocked: bool,
     /// Commands explicitly allowed
     pub allowed_commands: Vec<String>,
     /// Commands explicitly blocked
     pub blocked_commands: Vec<String>,
-    /// Paths exempted from deny groups via bypass_protection (canonicalized)
-    /// ALIAS(canonical="bypass_protection_paths", introduced="v0.41.0", remove_by="v1.0.0", issue="#594")
-    #[serde(default, alias = "override_deny_paths")]
-    pub bypass_protection_paths: Vec<String>,
+    /// Applied bypasses with the access modes Seatbelt actually reopens.
+    /// Older state files without mode data default to no bypass authority.
+    #[serde(default)]
+    pub applied_bypasses: Vec<crate::policy::AppliedBypass>,
     /// Resolved filesystem deny paths enforced by the active profile.
     ///
     /// These are not filesystem capabilities: on macOS they are explicit
@@ -44,6 +52,12 @@ pub struct SandboxState {
     /// Proxy domain allowlist at sandbox creation time
     #[serde(default)]
     pub allowed_domains: Vec<String>,
+    /// Unlisted hosts require a network approval, including with an empty allowlist.
+    #[serde(default)]
+    pub network_approvals: bool,
+    /// Proxy domain denylist (`network.deny_domain`) at sandbox creation time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_domains: Vec<String>,
     /// Endpoint-restricted domains with method+path rules
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domain_endpoints: Vec<DomainEndpointState>,
@@ -52,6 +66,62 @@ pub struct SandboxState {
     /// nono builds; `#[serde(default)]` keeps those loadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_limits: Option<ResourceLimits>,
+    /// Effective Linux namespace isolation (NEP-0004). Absent when no
+    /// isolation was requested, and in states written by older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<IsolationState>,
+}
+
+/// Linux namespace isolation in effect for a sandbox (NEP-0004).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsolationState {
+    /// Requested namespaces, as `--isolate` names them (`net`, `mounts`, ...).
+    pub namespaces: Vec<String>,
+    /// Host paths hidden by the mount mask, as the applied plan masks them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_paths: Vec<PathBuf>,
+    /// Host paths bound back over the masks, as the applied plan re-binds
+    /// them. Everything beneath a re-bound directory is reachable again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rebound_paths: Vec<PathBuf>,
+}
+
+/// Enforcement applied to pathname AF_UNIX operations for a running sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathnameSocketEnforcement {
+    /// Linux seccomp pathname mediation is disabled.
+    LinuxUnmediated,
+    /// Linux seccomp pathname mediation enforces explicit socket grants.
+    LinuxAllowlist,
+    /// macOS Seatbelt enforces pathname socket policy directly.
+    MacosSeatbelt,
+}
+
+/// Resolve the platform enforcement mode from the Linux mediation setting.
+/// The argument is ignored on macOS, where Seatbelt is always the backend.
+#[must_use]
+pub fn pathname_socket_enforcement(
+    linux_mediation_enabled: bool,
+) -> Option<PathnameSocketEnforcement> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(if linux_mediation_enabled {
+            PathnameSocketEnforcement::LinuxAllowlist
+        } else {
+            PathnameSocketEnforcement::LinuxUnmediated
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = linux_mediation_enabled;
+        Some(PathnameSocketEnforcement::MacosSeatbelt)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = linux_mediation_enabled;
+        None
+    }
 }
 
 /// Serializable domain endpoint restriction state
@@ -61,6 +131,53 @@ pub struct DomainEndpointState {
     pub domain: String,
     /// Allowed method+path rules (default-deny when non-empty)
     pub endpoints: Vec<EndpointRuleState>,
+    /// The entry's `endpoint_policy` as the proxy enforces it. `endpoints`
+    /// then lists only its `allow` rules, for display; `nono why` evaluates
+    /// this policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_policy: Option<nono_proxy::config::EndpointPolicyConfig>,
+}
+
+impl DomainEndpointState {
+    /// Endpoint state for an `allow_domain` entry, or `None` when the entry
+    /// does not restrict endpoints.
+    pub fn from_allow_domain(entry: &crate::profile::AllowDomainEntry) -> Option<Self> {
+        if !entry.has_endpoint_restrictions() {
+            return None;
+        }
+        let crate::profile::AllowDomainEntry::WithEndpoints {
+            domain,
+            endpoints,
+            endpoint_policy,
+        } = entry
+        else {
+            return None;
+        };
+        let rules: Vec<EndpointRuleState> = match endpoint_policy {
+            Some(policy) => policy
+                .allow
+                .iter()
+                .map(|r| EndpointRuleState {
+                    method: r.method.clone(),
+                    path: r.path.clone(),
+                })
+                .collect(),
+            None => endpoints
+                .iter()
+                .map(|r| EndpointRuleState {
+                    method: r.method.clone(),
+                    path: r.path.clone(),
+                })
+                .collect(),
+        };
+        Some(Self {
+            domain: domain.clone(),
+            endpoints: rules,
+            endpoint_policy: endpoint_policy
+                .as_ref()
+                .map(crate::profile::AllowDomainEndpointPolicy::to_proxy),
+        })
+    }
 }
 
 /// Serializable endpoint rule
@@ -68,8 +185,8 @@ pub struct DomainEndpointState {
 pub struct EndpointRuleState {
     /// HTTP method ("GET", "POST", "*", etc.)
     pub method: String,
-    /// URL path glob pattern
-    pub path: String,
+    /// URL path glob pattern, normalized like the proxy's rule paths
+    pub path: nono_proxy::config::EndpointPath,
 }
 
 /// Serializable filesystem capability state
@@ -124,7 +241,7 @@ impl SandboxState {
     #[cfg(test)]
     pub fn from_caps(
         caps: &CapabilitySet,
-        bypass_protection_paths: &[PathBuf],
+        bypass_protection_paths: &[crate::policy::AppliedBypass],
         allowed_domains: &[String],
         domain_endpoints: &[DomainEndpointState],
     ) -> Self {
@@ -133,6 +250,7 @@ impl SandboxState {
             bypass_protection_paths,
             &[],
             allowed_domains,
+            &[],
             domain_endpoints,
         )
     }
@@ -140,9 +258,10 @@ impl SandboxState {
     /// Create sandbox state including explicit filesystem deny paths.
     pub fn from_caps_with_denies(
         caps: &CapabilitySet,
-        bypass_protection_paths: &[PathBuf],
+        bypass_protection_paths: &[crate::policy::AppliedBypass],
         deny_paths: &[PathBuf],
         allowed_domains: &[String],
+        denied_domains: &[String],
         domain_endpoints: &[DomainEndpointState],
     ) -> Self {
         Self {
@@ -166,26 +285,20 @@ impl SandboxState {
                     }
                 })
                 .collect(),
+            unix_sockets: caps.unix_socket_capabilities().to_vec(),
+            pathname_socket_enforcement: None,
             net_blocked: caps.is_network_blocked(),
             allowed_commands: caps.allowed_commands().to_vec(),
             blocked_commands: caps.blocked_commands().to_vec(),
-            bypass_protection_paths: bypass_protection_paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect(),
+            applied_bypasses: bypass_protection_paths.to_vec(),
             deny_paths: deny_paths.iter().map(|p| p.display().to_string()).collect(),
             allowed_domains: allowed_domains.to_vec(),
+            network_approvals: false,
+            denied_domains: denied_domains.to_vec(),
             domain_endpoints: domain_endpoints.to_vec(),
             resource_limits: caps.resource_limits().copied(),
+            isolation: None,
         }
-    }
-
-    /// Get bypass_protection paths as PathBufs for query use
-    pub fn bypass_protection_as_paths(&self) -> Vec<PathBuf> {
-        self.bypass_protection_paths
-            .iter()
-            .map(PathBuf::from)
-            .collect()
     }
 
     /// Get resolved filesystem deny paths for query use.
@@ -198,8 +311,10 @@ impl SandboxState {
     /// Paths are re-validated through the standard constructors whenever
     /// possible. On macOS, exact-file grants for missing leaf paths are
     /// reconstructed with the same future-file logic used at profile load time.
-    /// In all cases, the reconstructed canonical path must match the path
-    /// serialized in the state file.
+    /// On Linux, paths or direct symlinks that resolve to or via /proc/self/*
+    /// are ignored since these are process specific (e.g. /dev/stdin ->
+    /// /proc/self/fd/0 -> /dev/pts/7). In all cases, the reconstructed
+    /// canonical path must match the path serialized in the state file.
     ///
     /// Returns an error if a stored grant fails validation or if the current
     /// filesystem state no longer matches the serialized grant.
@@ -218,7 +333,11 @@ impl SandboxState {
             caps.add_fs(cap);
         }
 
-        if !self.allowed_domains.is_empty() {
+        for stored in &self.unix_sockets {
+            caps.add_unix_socket(restore_unix_socket_capability(stored)?);
+        }
+
+        if !self.allowed_domains.is_empty() || self.network_approvals {
             caps.set_network_mode_mut(nono::NetworkMode::ProxyOnly {
                 port: 0,
                 bind_ports: vec![],
@@ -240,14 +359,39 @@ impl SandboxState {
         Ok(caps)
     }
 
-    /// Write sandbox state to a file with secure permissions
+    /// Write sandbox state to a new file; see [`create_file`](Self::create_file).
+    #[cfg(test)]
+    pub fn write_to_file(&self, path: &std::path::Path) -> Result<()> {
+        self.create_file(path).map(drop)
+    }
+
+    /// Replace the contents of a state file created by
+    /// [`create_file`](Self::create_file), through its open handle, so the
+    /// path is never re-resolved.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn rewrite(&self, file: &mut std::fs::File, path: &std::path::Path) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let json = serde_json::to_string_pretty(self).map_err(|e| {
+            NonoError::ConfigParse(format!("Failed to serialize sandbox state: {}", e))
+        })?;
+        let io = |source| NonoError::ConfigWrite {
+            path: path.to_path_buf(),
+            source,
+        };
+        file.set_len(0).map_err(io)?;
+        file.seek(SeekFrom::Start(0)).map_err(io)?;
+        file.write_all(json.as_bytes()).map_err(io)
+    }
+
+    /// Write sandbox state to a new file with secure permissions and return
+    /// its open handle.
     ///
     /// # Security
     /// This function implements multiple defenses against temp file attacks:
     /// - Uses `create_new(true)` to fail if file exists (prevents symlink attacks)
     /// - Sets `mode(0o600)` for owner-only read/write permissions (Unix)
-    /// - Atomic write operation (no TOCTOU window)
-    pub fn write_to_file(&self, path: &std::path::Path) -> Result<()> {
+    /// - Later updates go through the returned handle, never the path
+    pub fn create_file(&self, path: &std::path::Path) -> Result<std::fs::File> {
         let json = serde_json::to_string_pretty(self).map_err(|e| {
             NonoError::ConfigParse(format!("Failed to serialize sandbox state: {}", e))
         })?;
@@ -280,8 +424,27 @@ impl SandboxState {
                 source: e,
             })?;
 
-        Ok(())
+        Ok(file)
     }
+}
+
+fn restore_unix_socket_capability(stored: &UnixSocketCapability) -> Result<UnixSocketCapability> {
+    let mut restored = match stored.scope {
+        SocketScope::File => UnixSocketCapability::new_file(&stored.original, stored.mode)?,
+        SocketScope::DirChildren => UnixSocketCapability::new_dir(&stored.original, stored.mode)?,
+        SocketScope::DirSubtree => {
+            UnixSocketCapability::new_dir_subtree(&stored.original, stored.mode)?
+        }
+    };
+    if restored.resolved != stored.resolved {
+        return Err(NonoError::ConfigParse(format!(
+            "unix socket grant canonical path drifted at state reload: serialized resolved={}, actual resolved={}",
+            stored.resolved.display(),
+            restored.resolved.display(),
+        )));
+    }
+    restored.source = stored.source.clone();
+    Ok(restored)
 }
 
 fn parse_access_mode(access: &str) -> Result<AccessMode> {
@@ -314,7 +477,50 @@ fn parse_capability_source(source: Option<&str>) -> Result<CapabilitySource> {
     }
 }
 
+/// `/proc/self` prefix under which any path is PID-relative
+#[cfg(target_os = "linux")]
+const PROC_SELF_PREFIX: &str = "/proc/self";
+
+/// A grant's `original` path is PID-relative — and so legitimately
+/// re-resolves to a different concrete path in every reading process — if
+/// it is `/proc/self` (or anything under it), or if it is itself a symlink
+/// whose immediate target (e.g. /dev/stdin -> /proc/self/fd/0) lands under
+/// `/proc/self`. Several of the Linux platform grants resolve via /proc/self,
+/// and these are expected to vary from process to process since these reflect
+/// the process state, and not the sandbox state.
+#[cfg(target_os = "linux")]
+fn is_volatile_alias(original: &str) -> bool {
+    let path = Path::new(original);
+
+    if path.starts_with(PROC_SELF_PREFIX) {
+        return true;
+    }
+
+    // The paths in the policies only ever at most have a single hop in the
+    // symlink to reach a location in /proc/self, so let's just check the
+    // first symlink.
+    match std::fs::read_link(path) {
+        Ok(target) => target.starts_with(PROC_SELF_PREFIX),
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_volatile_alias(_original: &str) -> bool {
+    false
+}
+
 fn validate_restored_path(fs_cap: &FsCapState, actual: &Path) -> Result<()> {
+    if is_volatile_alias(&fs_cap.original) {
+        debug!(
+            original = %fs_cap.original,
+            serialized = %fs_cap.path,
+            actual = %actual.display(),
+            "skipping path-drift check for volatile /proc/self alias"
+        );
+        return Ok(());
+    }
+
     let serialized = Path::new(&fs_cap.path);
     if actual != serialized {
         return Err(NonoError::ConfigParse(format!(
@@ -633,6 +839,8 @@ pub fn cleanup_stale_state_files() {
 mod tests {
     use super::*;
     use nono::CapabilitySource;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixListener;
     use tempfile::tempdir;
 
     #[test]
@@ -652,15 +860,106 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn test_sandbox_state_roundtrip_preserves_unix_socket_policy() {
+        let dir = tempdir().expect("tempdir");
+        let socket_path = dir.path().join("service.sock");
+        let _listener = UnixListener::bind(&socket_path).expect("bind socket");
+        let mut socket =
+            UnixSocketCapability::new_file(&socket_path, nono::UnixSocketMode::Connect)
+                .expect("socket capability");
+        socket.source = CapabilitySource::Profile;
+        let mut caps = CapabilitySet::new();
+        caps.add_unix_socket(socket);
+
+        let mut state = SandboxState::from_caps(&caps, &[], &[], &[]);
+        state.pathname_socket_enforcement = Some(PathnameSocketEnforcement::LinuxAllowlist);
+        let json = serde_json::to_string(&state).expect("serialize");
+        let restored: SandboxState = serde_json::from_str(&json).expect("deserialize");
+        let restored_caps = restored.to_caps().expect("restore caps");
+
+        assert_eq!(
+            restored.pathname_socket_enforcement,
+            Some(PathnameSocketEnforcement::LinuxAllowlist)
+        );
+        let restored_socket = restored_caps
+            .unix_socket_capabilities()
+            .first()
+            .expect("restored socket");
+        assert_eq!(restored_socket.source, CapabilitySource::Profile);
+        assert_eq!(restored_socket.mode, nono::UnixSocketMode::Connect);
+        assert_eq!(restored_socket.scope, SocketScope::File);
+    }
+
+    #[test]
+    fn test_legacy_sandbox_state_has_unknown_socket_enforcement() {
+        let state = SandboxState::from_caps(&CapabilitySet::new(), &[], &[], &[]);
+        let mut value = serde_json::to_value(state).expect("serialize state");
+        let object = value.as_object_mut().expect("state object");
+        object.remove("unix_sockets");
+        object.remove("pathname_socket_enforcement");
+
+        let state: SandboxState = serde_json::from_value(value).expect("legacy state");
+        assert!(state.pathname_socket_enforcement.is_none());
+        assert!(state.unix_sockets.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_sandbox_state_rejects_drifted_unix_socket_path() {
+        let dir = tempdir().expect("tempdir");
+        let socket_path = dir.path().join("service.sock");
+        let _listener = UnixListener::bind(&socket_path).expect("bind socket");
+        let mut caps = CapabilitySet::new();
+        caps.add_unix_socket(
+            UnixSocketCapability::new_file(&socket_path, nono::UnixSocketMode::Connect)
+                .expect("socket capability"),
+        );
+        let mut state = SandboxState::from_caps(&caps, &[], &[], &[]);
+        state.unix_sockets[0].resolved = dir.path().join("other.sock");
+
+        let error = state.to_caps().expect_err("drifted socket must fail");
+        assert!(error.to_string().contains("canonical path drifted"));
+    }
+
+    #[test]
     fn test_sandbox_state_roundtrip_preserves_deny_paths() {
         let caps = CapabilitySet::new();
         let deny_paths = vec![PathBuf::from("/workspace/blocked.txt")];
-        let state = SandboxState::from_caps_with_denies(&caps, &[], &deny_paths, &[], &[]);
+        let state = SandboxState::from_caps_with_denies(&caps, &[], &deny_paths, &[], &[], &[]);
 
         let json = serde_json::to_string(&state).expect("serialize state");
         let restored: SandboxState = serde_json::from_str(&json).expect("deserialize state");
 
         assert_eq!(restored.deny_paths_as_paths(), deny_paths);
+    }
+
+    #[test]
+    fn test_sandbox_state_roundtrip_preserves_bypass_access() {
+        let bypass = crate::policy::AppliedBypass {
+            path: PathBuf::from("/workspace/blocked.txt"),
+            access: AccessMode::Read,
+            is_file: true,
+            removed_denies: vec![PathBuf::from("/workspace/blocked.txt")],
+        };
+        let state = SandboxState::from_caps_with_denies(
+            &CapabilitySet::new(),
+            std::slice::from_ref(&bypass),
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+
+        let json = serde_json::to_string(&state).expect("serialize state");
+        let restored: SandboxState = serde_json::from_str(&json).expect("deserialize state");
+        assert_eq!(restored.applied_bypasses.len(), 1);
+        assert_eq!(restored.applied_bypasses[0].access, AccessMode::Read);
+        assert!(restored.applied_bypasses[0].is_file);
+        assert_eq!(
+            restored.applied_bypasses[0].removed_denies,
+            bypass.removed_denies
+        );
     }
 
     #[test]
@@ -865,12 +1164,17 @@ mod tests {
                 dev: None,
                 ino: None,
             }],
+            unix_sockets: vec![],
+            pathname_socket_enforcement: None,
+            isolation: None,
             net_blocked: false,
             allowed_commands: vec![],
             blocked_commands: vec![],
-            bypass_protection_paths: vec![],
+            applied_bypasses: vec![],
             deny_paths: vec![],
             allowed_domains: vec![],
+            network_approvals: false,
+            denied_domains: vec![],
             domain_endpoints: vec![],
             resource_limits: None,
         };
@@ -882,6 +1186,237 @@ mod tests {
             format!("{err}").contains("sandbox state path drifted"),
             "error should mention path drift"
         );
+    }
+
+    #[test]
+    fn test_validate_restored_path_rejects_drift_for_ordinary_paths() {
+        let fs_cap = FsCapState {
+            original: "/some/real/file".to_string(),
+            path: "/dev/pts/6".to_string(),
+            access: "read".to_string(),
+            is_file: true,
+            source: None,
+            dev: None,
+            ino: None,
+        };
+
+        let err = validate_restored_path(&fs_cap, Path::new("/dev/null"))
+            .expect_err("non-aliased path drift must still be rejected");
+        assert!(format!("{err}").contains("sandbox state path drifted"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_validate_restored_path_tolerates_stdio_alias_drift_to_dev_null() {
+        // Mirrors https://github.com/nolabs-ai/nono/issues/1647: a grant
+        // recorded via a `/dev/stdin`-style alias resolved to the PTY slave
+        // at launch (`/dev/pts/6`), but a later `nono why --self` invocation
+        // has its own stdin on `/dev/null`. Built with a real on-disk
+        // symlink (rather than relying on the host's actual `/dev/stdin`)
+        // so the test is hermetic and exercises the same symlink-chasing
+        // `is_volatile_alias` uses for real aliases.
+        let dir = tempdir().expect("tempdir");
+        let alias = dir.path().join("stdin_alias");
+        std::os::unix::fs::symlink("/proc/self/fd/0", &alias).expect("create symlink");
+
+        let fs_cap = FsCapState {
+            original: alias.display().to_string(),
+            path: "/dev/pts/6".to_string(),
+            access: "read".to_string(),
+            is_file: true,
+            source: Some("system".to_string()),
+            dev: None,
+            ino: None,
+        };
+
+        validate_restored_path(&fs_cap, Path::new("/dev/null"))
+            .expect("symlink into /proc/self must not be treated as drift");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_validate_restored_path_tolerates_stdio_alias_drift_between_ptys() {
+        // Each `nono`-launched sandbox opens its own PTY, so two processes
+        // consulting the same capability state file can legitimately see
+        // two different pts slave numbers for the same alias.
+        let dir = tempdir().expect("tempdir");
+        let alias = dir.path().join("tty_alias");
+        std::os::unix::fs::symlink("/proc/self/fd/0", &alias).expect("create symlink");
+
+        let fs_cap = FsCapState {
+            original: alias.display().to_string(),
+            path: "/dev/pts/6".to_string(),
+            access: "readwrite".to_string(),
+            is_file: true,
+            source: Some("system".to_string()),
+            dev: None,
+            ino: None,
+        };
+
+        validate_restored_path(&fs_cap, Path::new("/dev/pts/11"))
+            .expect("volatile alias must tolerate a different pts number");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_validate_restored_path_tolerates_dev_fd_alias_drift_across_pids() {
+        // `/dev/fd` resolves through `/proc/self`, which always follows the
+        // *current* PID, so it necessarily differs between the launching
+        // process and a later reader. Built with a real on-disk symlink
+        // (mirroring the system-provided `/dev/fd -> /proc/self/fd`) rather
+        // than relying on the host's actual `/dev/fd`.
+        let dir = tempdir().expect("tempdir");
+        let alias = dir.path().join("fd_alias");
+        std::os::unix::fs::symlink("/proc/self/fd", &alias).expect("create symlink");
+
+        let fs_cap = FsCapState {
+            original: alias.display().to_string(),
+            path: "/proc/1234/fd".to_string(),
+            access: "read".to_string(),
+            is_file: false,
+            source: Some("system".to_string()),
+            dev: None,
+            ino: None,
+        };
+
+        validate_restored_path(&fs_cap, Path::new("/proc/5678/fd"))
+            .expect("volatile alias must tolerate a different pid");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_validate_restored_path_rejects_drift_for_symlink_not_into_proc_self() {
+        // A symlink that happens to point somewhere else entirely (not
+        // `/proc/self`) must not be swept up as volatile just because it's
+        // a symlink — only chains that actually land under `/proc/self`
+        // are PID-relative.
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("target-file");
+        std::fs::write(&target, b"x").expect("write target");
+        let alias = dir.path().join("unrelated_alias");
+        std::os::unix::fs::symlink(&target, &alias).expect("create symlink");
+
+        let fs_cap = FsCapState {
+            original: alias.display().to_string(),
+            path: "/dev/pts/6".to_string(),
+            access: "read".to_string(),
+            is_file: true,
+            source: None,
+            dev: None,
+            ino: None,
+        };
+
+        let err = validate_restored_path(&fs_cap, Path::new("/dev/null"))
+            .expect_err("a symlink not resolving into /proc/self must not be volatile");
+        assert!(format!("{err}").contains("sandbox state path drifted"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_validate_restored_path_rejects_drift_for_relative_symlink_into_proc_self_lookalike() {
+        // A relative symlink target never matches the absolute
+        // `/proc/self` prefix (an absolute and a relative path can never
+        // be path-prefixes of one another), so it is correctly treated as
+        // not volatile.
+        let dir = tempdir().expect("tempdir");
+        let alias = dir.path().join("relative_alias");
+        std::os::unix::fs::symlink("proc/self/fd/0", &alias).expect("create symlink");
+
+        let fs_cap = FsCapState {
+            original: alias.display().to_string(),
+            path: "/dev/pts/6".to_string(),
+            access: "read".to_string(),
+            is_file: true,
+            source: None,
+            dev: None,
+            ino: None,
+        };
+
+        let err = validate_restored_path(&fs_cap, Path::new("/dev/null"))
+            .expect_err("a relative symlink target must not be treated as volatile");
+        assert!(format!("{err}").contains("sandbox state path drifted"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_validate_restored_path_tolerates_bare_proc_self_alias_drift_across_pids() {
+        // Regression test: a grant recorded via the bare `/proc/self` alias
+        // (distinct from `/proc/self/fd`) canonicalizes straight to
+        // `/proc/<pid>`, so it drifts across PIDs the same way `/dev/fd`
+        // does: "serialized resolved=/proc/58225, actual resolved=/proc/58241".
+        let fs_cap = FsCapState {
+            original: "/proc/self".to_string(),
+            path: "/proc/58225".to_string(),
+            access: "read".to_string(),
+            is_file: false,
+            source: Some("system".to_string()),
+            dev: None,
+            ino: None,
+        };
+
+        validate_restored_path(&fs_cap, Path::new("/proc/58241"))
+            .expect("bare /proc/self alias must tolerate a different pid");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_validate_restored_path_tolerates_any_proc_self_subpath_drift_across_pids() {
+        // Any path under /proc/self (not just /proc/self/fd) is PID-relative,
+        // e.g. /proc/self/exe, /proc/self/status, /proc/self/cwd.
+        let fs_cap = FsCapState {
+            original: "/proc/self/exe".to_string(),
+            path: "/proc/58225/exe".to_string(),
+            access: "read".to_string(),
+            is_file: true,
+            source: Some("system".to_string()),
+            dev: None,
+            ino: None,
+        };
+
+        validate_restored_path(&fs_cap, Path::new("/proc/58241/exe"))
+            .expect("any /proc/self subpath must tolerate a different pid");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_validate_restored_path_rejects_drift_for_proc_self_lookalike() {
+        // `/proc/selfish` is not a descendant of `/proc/self` by path
+        // components, so it must not be swept up by the prefix match.
+        let fs_cap = FsCapState {
+            original: "/proc/selfish".to_string(),
+            path: "/proc/58225".to_string(),
+            access: "read".to_string(),
+            is_file: false,
+            source: None,
+            dev: None,
+            ino: None,
+        };
+
+        let err = validate_restored_path(&fs_cap, Path::new("/proc/58241"))
+            .expect_err("a /proc/self lookalike must not be treated as a volatile alias");
+        assert!(format!("{err}").contains("sandbox state path drifted"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn test_validate_restored_path_rejects_stdio_alias_drift_on_non_linux() {
+        // On non-Linux platforms `is_volatile_alias` is unconditionally
+        // `false` (these process-relative aliases are never granted there —
+        // see the doc comment on `is_volatile_alias`), so the same drift
+        // that Linux tolerates for `--self` must still be rejected here.
+        let fs_cap = FsCapState {
+            original: "/dev/stdin".to_string(),
+            path: "/dev/pts/6".to_string(),
+            access: "read".to_string(),
+            is_file: true,
+            source: Some("system".to_string()),
+            dev: None,
+            ino: None,
+        };
+
+        let err = validate_restored_path(&fs_cap, Path::new("/dev/null"))
+            .expect_err("stdio alias drift must still be rejected on non-Linux platforms");
+        assert!(format!("{err}").contains("sandbox state path drifted"));
     }
 }
 
@@ -956,9 +1491,11 @@ mod cap_file_validation_tests {
         let path = write_cap_file(file_dir.path());
         let path_str = path.to_str().expect("utf8 path").to_string();
 
-        // Point $TMPDIR at a *different* existing directory.
-        let other_dir = tempfile::tempdir_in("/tmp").expect("other tempdir");
-        let other = other_dir.path().to_str().expect("utf8 other");
+        // Point $TMPDIR at a *different* existing directory. Kept, not
+        // deleted: tests running in parallel may create temp dirs under it
+        // while it is set, and deleting it would make those fail.
+        let other_dir = tempfile::tempdir_in("/tmp").expect("other tempdir").keep();
+        let other = other_dir.to_str().expect("utf8 other");
         let _env = EnvVarGuard::set_all(&[("TMPDIR", other)]);
 
         // The cap file's canonical path is not under the overridden $TMPDIR, but
@@ -1130,5 +1667,50 @@ mod cap_file_validation_tests {
         // the field to None via #[serde(default)] — the back-compat guarantee.
         let reloaded: SandboxState = serde_json::from_str(&json).expect("loads");
         assert!(reloaded.resource_limits.is_none());
+    }
+
+    #[test]
+    fn domain_endpoint_state_from_allow_domain_entries() {
+        use crate::profile::AllowDomainEntry;
+        let entries: Vec<AllowDomainEntry> = serde_json::from_str(
+            r#"[
+                "plain.example.com",
+                { "domain": "object.example.com" },
+                { "domain": "rules.example.com", "endpoints": [{ "method": "GET", "path": "/v1/**" }] },
+                { "domain": "policy.example.com", "endpoint_policy": {
+                    "approve": [{ "method": "*", "path": "/**" }],
+                    "allow": [{ "method": "GET", "path": "/health" }]
+                } },
+                { "domain": "open.example.com", "endpoint_policy": { "default": { "decision": "allow" } } }
+            ]"#,
+        )
+        .expect("entries");
+        let states: Vec<DomainEndpointState> = entries
+            .iter()
+            .filter_map(DomainEndpointState::from_allow_domain)
+            .collect();
+
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].domain, "rules.example.com");
+        assert!(states[0].endpoint_policy.is_none());
+        assert_eq!(states[1].domain, "policy.example.com");
+        let policy = states[1].endpoint_policy.as_ref().expect("policy");
+        assert_eq!(policy.approve.len(), 1);
+        assert_eq!(
+            policy.default.decision,
+            nono_proxy::config::EndpointPolicyDecision::Deny
+        );
+        assert_eq!(states[1].endpoints.len(), 1);
+        assert_eq!(states[1].endpoints[0].path, "/health");
+
+        // Entries without a policy keep the existing state-file shape.
+        let encoded = serde_json::to_value(&states[0]).expect("encode");
+        assert!(encoded.get("endpoint_policy").is_none());
+        let decoded: DomainEndpointState = serde_json::from_value(serde_json::json!({
+            "domain": "old.example.com",
+            "endpoints": []
+        }))
+        .expect("old state files still load");
+        assert!(decoded.endpoint_policy.is_none());
     }
 }

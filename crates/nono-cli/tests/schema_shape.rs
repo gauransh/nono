@@ -67,14 +67,9 @@ fn test_schema_network_config_matches_rust_model() {
             "allow_http2",
             "network_profile",
             "allow_domain",
-            "proxy_allow",
-            "allow_proxy",
             "deny_domain",
             "credentials",
-            "proxy_credentials",
             "open_port",
-            "port_allow",
-            "allow_port",
             "open_port_range",
             "listen_port",
             "listen_port_range",
@@ -83,9 +78,9 @@ fn test_schema_network_config_matches_rust_model() {
             "custom_credentials",
             "tls_intercept",
             "upstream_proxy",
-            "external_proxy",
             "upstream_bypass",
-            "external_proxy_bypass",
+            "approval_backends",
+            "approval_defaults",
         ],
     );
 }
@@ -109,7 +104,6 @@ fn test_schema_top_level_profile_matches_rust_model() {
             "diagnostics",
             "linux",
             "env_credentials",
-            "secrets",
             "environment",
             "command_policies",
             "credential_capture",
@@ -119,12 +113,12 @@ fn test_schema_top_level_profile_matches_rust_model() {
             "hooks",
             "session_hooks",
             "rollback",
-            "undo",
+            "session_recording",
+            "show_approval_view",
             "open_urls",
             "allow_launch_services",
             "allow_gpu",
             "allow_parent_of_protected",
-            "interactive",
             "skipdirs",
             "packs",
             "binary",
@@ -491,12 +485,14 @@ fn test_schema_custom_credential_def_matches_rust_model() {
             "query_param_name",
             "proxy",
             "env_var",
+            "phantom_format",
             "endpoint_rules",
             "endpoint_policy",
             "tls_ca",
             "tls_client_cert",
             "tls_client_key",
             "rate_limit",
+            "redeem_phantoms",
         ],
     );
 }
@@ -527,6 +523,31 @@ fn test_schema_validates_custom_credential_with_spiffe_and_endpoint_policy() {
     validator
         .validate(&profile)
         .expect("custom credential with spiffe and endpoint_policy should validate");
+}
+
+#[test]
+fn test_schema_validates_custom_credential_phantom_format() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let profile = |fmt: &str| {
+        json!({
+            "network": { "custom_credentials": { "github": {
+                "upstream": "https://api.github.com",
+                "credential_key": "cmd://github",
+                "env_var": "GH_TOKEN",
+                "phantom_format": fmt
+            } } }
+        })
+    };
+
+    assert!(validator.is_valid(&profile("ghp_{}")));
+    assert!(validator.is_valid(&profile("pre-{}-post")));
+    for bad in ["{}", "Bearer {}", "a/{}", "no placeholder", "a{}{}"] {
+        assert!(
+            !validator.is_valid(&profile(bad)),
+            "{bad} should be rejected"
+        );
+    }
 }
 
 #[test]
@@ -600,16 +621,18 @@ fn test_schema_command_policies_match_tool_sandbox_guide_shape() {
     assert_schema_properties(
         &schema,
         "ApprovalBackendConfig",
-        &["backends", "mode", "timeout_secs", "type", "url"],
+        &["auth", "backends", "mode", "timeout_secs", "type", "url"],
     );
     assert_schema_properties(
         &schema,
         "CommandCredentialConfig",
         &[
+            "aws_auth",
             "base_url_env_var",
             "credential_format",
             "credential_key",
             "env_var",
+            "format",
             "inject_header",
             "mode",
             "path",
@@ -637,6 +660,7 @@ fn test_schema_command_policies_match_tool_sandbox_guide_shape() {
             "from",
             "intercept",
             "sandbox",
+            "sha256",
         ],
     );
     assert_schema_properties(&schema, "DaemonPidSource", &["argv", "env"]);
@@ -654,14 +678,17 @@ fn test_schema_command_policies_match_tool_sandbox_guide_shape() {
             "argv_prepend",
             "credentials",
             "environment",
+            "exec_paths",
             "fs_read",
             "fs_read_file",
             "fs_write",
             "fs_write_file",
+            "keychain_access",
             "network",
             "open_urls",
             "resources",
             "stdio",
+            "unix_socket_bind",
             "unsafe_macos_seatbelt_rules",
             "use_credentials",
         ],
@@ -674,7 +701,14 @@ fn test_schema_command_policies_match_tool_sandbox_guide_shape() {
     assert_schema_properties(
         &schema,
         "EndpointRuleConfig",
-        &["backend", "method", "path", "reason", "timeout_secs"],
+        &[
+            "backend",
+            "method",
+            "operations",
+            "path",
+            "reason",
+            "timeout_secs",
+        ],
     );
     assert_schema_properties(
         &schema,
@@ -723,6 +757,8 @@ fn test_schema_command_policies_match_tool_sandbox_guide_shape() {
         &[
             "allow_all",
             "allow_domain",
+            "open_port",
+            "open_port_range",
             "tcp_bind_ports",
             "tcp_connect_ports",
         ],
@@ -744,6 +780,31 @@ fn test_schema_command_policies_match_tool_sandbox_guide_shape() {
                 == Some("#/$defs/CommandEdgeConfig")),
         "CommandPolicyConfig.from must allow edge objects with sandbox and invocation_policy"
     );
+}
+
+#[test]
+fn test_schema_validates_command_proxy_credential_with_aws_auth() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let profile = json!({
+        "command_policies": {
+            "credentials": {
+                "bedrock": {
+                    "type": "proxy",
+                    "upstream": "https://bedrock-runtime.us-east-1.amazonaws.com",
+                    "aws_auth": {
+                        "profile": "production",
+                        "region": "us-east-1",
+                        "service": "bedrock"
+                    }
+                }
+            }
+        }
+    });
+
+    validator
+        .validate(&profile)
+        .expect("command proxy credential with aws_auth should validate");
 }
 
 #[test]
@@ -980,7 +1041,6 @@ fn test_schema_filesystem_config_matches_rust_model() {
             "deny",
             "bypass_protection",
             "suppress_save_prompt",
-            "ignore",
         ],
     );
 }
@@ -1070,10 +1130,13 @@ fn test_schema_security_config_matches_rust_model() {
         &schema,
         "SecurityConfig",
         &[
+            "session_socket_auth",
             "signal_mode",
             "process_info_mode",
             "ipc_mode",
             "capability_elevation",
+            "approval_backends",
+            "approval_defaults",
             "wsl2_proxy_policy",
         ],
     );
@@ -1085,8 +1148,37 @@ fn test_schema_linux_config_matches_rust_model() {
     assert_schema_properties(
         &schema,
         "LinuxConfig",
-        &["af_unix_mediation", "sandbox_policy"],
+        &["af_unix_mediation", "sandbox_policy", "isolate"],
     );
+}
+
+#[test]
+fn test_schema_linux_isolate_config_matches_rust_model() {
+    let schema = load_schema();
+    assert_schema_properties(
+        &schema,
+        "LinuxIsolateConfig",
+        &["network", "loopback", "ipc", "uts", "mounts", "extra_masks"],
+    );
+}
+
+#[test]
+fn test_schema_validates_linux_isolate() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let profile = json!({ "linux": { "isolate": { "network": true, "loopback": true, "ipc": true, "uts": false } } });
+    validator
+        .validate(&profile)
+        .unwrap_or_else(|e| panic!("linux.isolate should validate: {e}"));
+    let phase_two =
+        json!({ "linux": { "isolate": { "mounts": true, "extra_masks": ["/opt/agent.sock"] } } });
+    validator
+        .validate(&phase_two)
+        .unwrap_or_else(|e| panic!("linux.isolate.mounts should validate: {e}"));
+    // Unknown fields stay rejected, so a profile cannot believe it is
+    // isolated by a field nono does not implement.
+    let unknown = json!({ "linux": { "isolate": { "pid": true } } });
+    assert!(validator.validate(&unknown).is_err());
 }
 
 #[test]
@@ -1108,6 +1200,23 @@ fn test_schema_workdir_config_matches_rust_model() {
 }
 
 #[test]
+fn test_schema_session_recording_config_matches_rust_model() {
+    let schema = load_schema();
+    assert_schema_properties(
+        &schema,
+        "SessionRecordingConfig",
+        &[
+            "enabled",
+            "required",
+            "input",
+            "max_bytes",
+            "file",
+            "delivery",
+        ],
+    );
+}
+
+#[test]
 fn test_schema_rollback_config_matches_rust_model() {
     let schema = load_schema();
     assert_schema_properties(
@@ -1120,7 +1229,66 @@ fn test_schema_rollback_config_matches_rust_model() {
 #[test]
 fn test_schema_diagnostics_config_matches_rust_model() {
     let schema = load_schema();
-    assert_schema_properties(&schema, "DiagnosticsConfig", &["suppress_system_services"]);
+    assert_schema_properties(
+        &schema,
+        "DiagnosticsConfig",
+        &[
+            "suppress_system_services",
+            "redaction",
+            "network_denial_audit",
+        ],
+    );
+}
+
+#[test]
+fn test_schema_network_denial_audit_config_matches_rust_model() {
+    let schema = load_schema();
+    assert_schema_properties(
+        &schema,
+        "NetworkDenialAuditConfig",
+        &["rate_per_sec", "burst"],
+    );
+}
+
+/// The schema bounds must equal the ceilings `NetworkDenialAuditLimits`
+/// enforces, so an editor accepting a value never disagrees with nono.
+#[test]
+fn test_schema_network_denial_audit_bounds_match_runtime_ceilings() {
+    let schema = load_schema();
+    let props = &schema["$defs"]["NetworkDenialAuditConfig"]["properties"];
+    assert_eq!(props["rate_per_sec"]["minimum"], 1);
+    assert_eq!(props["rate_per_sec"]["maximum"], 1000);
+    assert_eq!(props["burst"]["minimum"], 1);
+    assert_eq!(props["burst"]["maximum"], 10000);
+}
+
+#[test]
+fn test_schema_redaction_config_matches_rust_model() {
+    let schema = load_schema();
+    assert_schema_properties(&schema, "RedactionConfig", &["extra_env_vars"]);
+}
+
+/// Every env-var pattern list resolves to one definition, so tightening
+/// validation in `validate_env_var_patterns` has a single schema counterpart
+/// instead of three that can drift apart.
+#[test]
+fn test_schema_env_var_pattern_lists_share_one_definition() {
+    let schema = load_schema();
+    assert!(
+        schema.pointer("/$defs/EnvVarPattern").is_some(),
+        "schema should define $defs/EnvVarPattern"
+    );
+    for pointer in [
+        "/$defs/EnvironmentConfig/properties/allow_vars/items/$ref",
+        "/$defs/EnvironmentConfig/properties/deny_vars/items/$ref",
+        "/$defs/RedactionConfig/properties/extra_env_vars/items/$ref",
+    ] {
+        assert_eq!(
+            schema.pointer(pointer).and_then(Value::as_str),
+            Some("#/$defs/EnvVarPattern"),
+            "{pointer} should reference the shared env-var pattern definition"
+        );
+    }
 }
 
 #[test]
@@ -1144,7 +1312,12 @@ fn test_schema_environment_config_matches_rust_model() {
     assert_schema_properties(
         &schema,
         "EnvironmentConfig",
-        &["allow_vars", "deny_vars", "set_vars"],
+        &[
+            "allow_vars",
+            "deny_vars",
+            "case_insensitive_vars",
+            "set_vars",
+        ],
     );
 }
 
@@ -1202,6 +1375,7 @@ fn test_schema_credential_provider_def_matches_rust_model() {
             "inject_header",
             "credential_format",
             "credential_store",
+            "store",
             "helpers",
         ],
     );
@@ -1214,6 +1388,7 @@ fn test_schema_credential_provider_def_matches_rust_model() {
             "response_fields",
             "request_body",
             "request_nonce_fields",
+            "passthrough_paths",
         ],
     );
     assert_schema_properties(
@@ -1246,4 +1421,180 @@ fn test_schema_validates_credential_provider_inject_header_and_format() {
     validator
         .validate(&profile)
         .expect("credential provider inject_header/credential_format should validate");
+}
+
+#[test]
+fn test_schema_rejects_empty_and_nul_env_patterns() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+
+    let empty_pattern = json!({ "environment": { "allow_vars": [""] } });
+    assert!(
+        validator.validate(&empty_pattern).is_err(),
+        "schema should reject an empty allow_vars pattern"
+    );
+
+    let nul_pattern = json!({ "environment": { "deny_vars": ["AWS_\0TOKEN"] } });
+    assert!(
+        validator.validate(&nul_pattern).is_err(),
+        "schema should reject a NUL byte in a deny_vars pattern"
+    );
+
+    let valid_infix = json!({ "environment": { "allow_vars": ["*_TOKEN", "AWS_*_TOKEN"] } });
+    assert!(
+        validator.validate(&valid_infix).is_ok(),
+        "schema should accept infix/leading wildcard patterns"
+    );
+
+    for blank in ["   ", "\t", " \n "] {
+        let whitespace_pattern = json!({ "environment": { "deny_vars": [blank] } });
+        assert!(
+            validator.validate(&whitespace_pattern).is_err(),
+            "schema should reject a whitespace-only deny_vars pattern {blank:?}"
+        );
+    }
+}
+
+/// `diagnostics.redaction.extra_env_vars` shares its grammar and its
+/// validation with `environment.deny_vars`, so the schema must reject the
+/// same entries `validate_env_var_patterns` rejects. An entry accepted here
+/// and dropped at runtime is a rule the author believes is in force and is
+/// not.
+#[test]
+fn test_schema_rejects_empty_whitespace_and_nul_redaction_patterns() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+
+    for rejected in ["", "   ", "\t", " \n ", "ACME\u{0}TOKEN"] {
+        let profile = json!({
+            "diagnostics": { "redaction": { "extra_env_vars": [rejected] } }
+        });
+        assert!(
+            validator.validate(&profile).is_err(),
+            "schema should reject extra_env_vars entry {rejected:?}"
+        );
+    }
+
+    let accepted = json!({
+        "diagnostics": {
+            "redaction": {
+                "extra_env_vars": ["DEPLOY_TOKEN", "ACME_*", "*_SECRET", "AWS_*_TOKEN", "*"]
+            }
+        }
+    });
+    validator
+        .validate(&accepted)
+        .expect("schema should accept exact names and wildcard redaction patterns");
+}
+
+#[test]
+fn test_schema_validates_profile_authoring_guide_environment_example() {
+    // The exact JSON snippet from the "environment" section of
+    // profile-authoring-guide.md — must stay valid as the schema evolves.
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let profile = json!({
+        "environment": {
+            "allow_vars": ["*"],
+            "deny_vars": ["*TOKEN*", "*KEY*", "*SECRET*"],
+            "case_insensitive_vars": true,
+            "set_vars": { "RUST_LOG": "debug", "XDG_CONFIG_HOME": "$HOME/.config" }
+        }
+    });
+
+    validator
+        .validate(&profile)
+        .expect("profile-authoring-guide.md environment example should validate");
+}
+
+#[test]
+fn test_schema_allow_domain_endpoint_policy_excludes_endpoints() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let with_policy = json!({
+        "network": {
+            "allow_domain": [{
+                "domain": "github.com",
+                "endpoint_policy": {
+                    "deny": [{ "method": "*", "path": "/*/*/git-receive-pack" }],
+                    "approve": [{ "method": "*", "path": "/*/*/**", "reason": "outside the org" }],
+                    "default": { "decision": "deny" }
+                }
+            }]
+        }
+    });
+    assert!(validator.validate(&with_policy).is_ok());
+
+    let with_both = json!({
+        "network": {
+            "allow_domain": [{
+                "domain": "github.com",
+                "endpoints": [{ "method": "GET", "path": "/my-org/**" }],
+                "endpoint_policy": { "approve": [{ "method": "*", "path": "/**" }] }
+            }]
+        }
+    });
+    assert!(
+        validator.validate(&with_both).is_err(),
+        "endpoints and endpoint_policy are mutually exclusive"
+    );
+}
+
+#[test]
+fn test_schema_validates_aws_auth_profiles_map() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let profile = json!({
+        "network": { "custom_credentials": { "aws-sts": {
+            "upstream": "https://sts.us-east-1.amazonaws.com",
+            "aws_auth": {
+                "profiles": {
+                    "NONOPROFILE0DEVRO01": "dev-ro",
+                    "NONOPROFILE0STGRO01": "staging-ro"
+                }
+            }
+        } } }
+    });
+
+    validator
+        .validate(&profile)
+        .expect("aws_auth.profiles map should validate");
+}
+
+#[test]
+fn test_schema_rejects_aws_auth_profile_with_profiles() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let profile = json!({
+        "network": { "custom_credentials": { "aws-sts": {
+            "upstream": "https://sts.us-east-1.amazonaws.com",
+            "aws_auth": {
+                "profile": "dev-ro",
+                "profiles": { "NONOPROFILE0DEVRO01": "dev-ro" }
+            }
+        } } }
+    });
+
+    assert!(
+        validator.validate(&profile).is_err(),
+        "aws_auth.profile and aws_auth.profiles must be mutually exclusive"
+    );
+}
+
+#[test]
+fn test_schema_rejects_aws_auth_profiles_bad_key() {
+    let schema = load_schema();
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    for profiles in [json!({}), json!({ "dev": "dev-ro" })] {
+        let profile = json!({
+            "network": { "custom_credentials": { "aws-sts": {
+                "upstream": "https://sts.us-east-1.amazonaws.com",
+                "aws_auth": { "profiles": profiles }
+            } } }
+        });
+        assert!(
+            validator.validate(&profile).is_err(),
+            "aws_auth.profiles {profiles} should be rejected"
+        );
+    }
 }

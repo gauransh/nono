@@ -1,8 +1,7 @@
 use crate::audit_commands;
-use crate::cli::{Cli, Commands, RunArgs, SetupArgs};
+use crate::cli::{Cli, Commands, RemoteArgs, RemoteCommands, RunArgs, SetupArgs};
 use crate::command_runtime::{run_sandbox, run_shell, run_wrap};
 use crate::completions::run_completions;
-use crate::deprecated_policy;
 use crate::open_url_runtime::run_open_url_helper;
 use crate::output;
 use crate::package_cmd;
@@ -22,6 +21,7 @@ use crate::why_runtime::run_why;
 use crate::{DETACHED_LAUNCH_ENV, Result};
 
 pub(crate) fn run(cli: Cli) -> Result<()> {
+    crate::platform_policy::enforced::guard_command(&cli.command, cli.silent)?;
     let mut update_handle = start_update_check_handle(&cli);
     dispatch_command(cli.command, cli.silent, &mut update_handle)
 }
@@ -68,34 +68,12 @@ fn dispatch_command(
         Commands::Platform(args) => run_command_with_update(update_handle, silent, || {
             platform_client::run_platform(args)
         }),
-        Commands::Connect(args) => run_command_with_update(update_handle, silent, || {
-            #[cfg(unix)]
-            {
-                crate::connect_client::run_connect(args)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = args;
-                Err(nono::NonoError::UnsupportedPlatform(
-                    "remote terminal attach currently requires a Unix terminal".to_string(),
-                ))
-            }
-        }),
-        Commands::Ps(args) => run_command_with_update(update_handle, silent, || {
-            if args.remote {
-                #[cfg(unix)]
-                {
-                    return crate::connect_client::run_remote_ps(&args);
-                }
-                #[cfg(not(unix))]
-                {
-                    return Err(nono::NonoError::UnsupportedPlatform(
-                        "remote session listing is not implemented on this platform".to_string(),
-                    ));
-                }
-            }
-            session_commands::run_ps(&args)
-        }),
+        Commands::Remote(args) => {
+            run_command_with_update(update_handle, silent, || run_remote(args))
+        }
+        Commands::Ps(args) => {
+            run_command_with_update(update_handle, silent, || session_commands::run_ps(&args))
+        }
         Commands::Stop(args) => {
             run_command_with_update(update_handle, silent, || session_commands::run_stop(&args))
         }
@@ -111,16 +89,16 @@ fn dispatch_command(
         Commands::Inspect(args) => run_command_with_update(update_handle, silent, || {
             session_commands::run_inspect(&args)
         }),
-        Commands::Prune(args) => {
-            run_command_with_update(update_handle, silent, || session_commands::run_prune(&args))
-        }
+        Commands::Replay(args) => run_command_with_update(update_handle, silent, || {
+            crate::terminal_capture::commands::run_replay(&args)
+        }),
+        Commands::Transcript(args) => run_command_with_update(update_handle, silent, || {
+            crate::terminal_capture::commands::run_transcript(&args)
+        }),
         Commands::Session(args) => {
             run_command_with_update(update_handle, silent, || match args.command {
                 crate::cli::SessionCommands::Cleanup(args) => session_commands::run_prune(&args),
             })
-        }
-        Commands::Policy(args) => {
-            run_command_with_update(update_handle, silent, || deprecated_policy::dispatch(args))
         }
         Commands::Profile(args) => {
             run_command_with_update(update_handle, silent, || profile_cmd::run_profile(args))
@@ -155,6 +133,24 @@ fn dispatch_command(
     }
 }
 
+fn run_remote(args: RemoteArgs) -> Result<()> {
+    #[cfg(unix)]
+    {
+        match args.command {
+            RemoteCommands::Run(args) => crate::remote_run::run(args),
+            RemoteCommands::List(args) => crate::connect_client::run_remote_ps(&args),
+            RemoteCommands::Connect(args) => crate::connect_client::run_connect(args),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        Err(nono::NonoError::UnsupportedPlatform(
+            "remote commands currently require Unix".into(),
+        ))
+    }
+}
+
 fn run_command_with_update<T>(
     update_handle: &mut Option<update_check::UpdateCheckHandle>,
     silent: bool,
@@ -173,8 +169,9 @@ fn run_command_with_banner_and_update<T>(
     run_command_with_update(update_handle, silent, command)
 }
 
-fn run_or_detach(args: RunArgs, silent: bool) -> Result<()> {
+fn run_or_detach(mut args: RunArgs, silent: bool) -> Result<()> {
     if args.detached && std::env::var_os(DETACHED_LAUNCH_ENV).is_none() {
+        crate::platform_policy::prepare_start(&mut args.sandbox, silent)?;
         run_detached_launch(args, silent)
     } else {
         output::print_banner(silent);

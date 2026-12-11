@@ -184,7 +184,11 @@ impl FsCapability {
         })
     }
 
-    /// Create a new single file capability, canonicalizing the path
+    /// Create a capability for one non-directory filesystem node.
+    ///
+    /// This includes regular files, device nodes, FIFOs, and pathname socket
+    /// nodes.  The capability grants filesystem access only; use
+    /// [`UnixSocketCapability`] as well to authorize AF_UNIX operations.
     ///
     /// Canonicalizes first, then checks metadata on the resolved path
     /// to avoid TOCTOU races between exists() and canonicalize().
@@ -268,7 +272,8 @@ impl std::fmt::Display for UnixSocketMode {
 /// do) are not conflated. The supervisor's seccomp-notify handler maps
 /// `SYS_CONNECT` -> `Connect`, `SYS_BIND` -> `Bind`,
 /// `SYS_SENDTO`/`SYS_SENDMSG`/`SYS_SENDMMSG` -> `Send`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnixSocketOp {
     /// About to call `connect(2)`.
     Connect,
@@ -401,8 +406,8 @@ impl<'de> Deserialize<'de> for UnixSocketCapability {
 impl UnixSocketCapability {
     /// Grant for a single socket file.
     ///
-    /// If `mode == Connect`, the path must already exist and must not be
-    /// a directory.
+    /// If `mode == Connect`, the path must already exist and identify a
+    /// pathname Unix socket.
     ///
     /// If `mode == ConnectBind`, the path may not yet exist (bind creates
     /// it). In that case the parent directory must exist; canonicalisation
@@ -411,10 +416,30 @@ impl UnixSocketCapability {
         let path = path.as_ref();
 
         let resolved = match path.canonicalize() {
-            Ok(p) if p.is_dir() => {
-                return Err(NonoError::ExpectedFile(path.to_path_buf()));
+            Ok(p) => {
+                #[cfg(not(unix))]
+                {
+                    let _ = p;
+                    return Err(NonoError::UnsupportedPlatform(
+                        "pathname Unix socket capabilities require a Unix platform".to_string(),
+                    ));
+                }
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    let metadata =
+                        p.metadata()
+                            .map_err(|source| NonoError::PathCanonicalization {
+                                path: path.to_path_buf(),
+                                source,
+                            })?;
+                    if !metadata.file_type().is_socket() {
+                        return Err(NonoError::ExpectedUnixSocket(path.to_path_buf()));
+                    }
+                    p
+                }
             }
-            Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // ConnectBind is allowed to grant paths that do not exist
                 // yet — bind(2) will create the socket file. Canonicalise
@@ -932,6 +957,8 @@ pub struct CapabilitySet {
     unix_sockets: Vec<UnixSocketCapability>,
     /// Network access mode (default: AllowAll)
     network_mode: NetworkMode,
+    /// Omit the implicit macOS resolver grants in restricted network modes.
+    dns_blocked: bool,
     /// Per-port TCP connect allowlist (Linux Landlock V4+ only).
     /// Adding any entry implies Blocked base with specific port exceptions.
     tcp_connect_ports: Vec<u16>,
@@ -1075,9 +1102,38 @@ impl CapabilitySet {
     /// Block network access (builder pattern)
     ///
     /// By default, network access is allowed. Call this to block all network.
+    /// On macOS, the host DNS resolver remains accessible unless
+    /// [`block_dns()`](Self::block_dns) is also called. Explicit socket and
+    /// port grants still apply.
     #[must_use]
     pub fn block_network(mut self) -> Self {
         self.network_mode = NetworkMode::Blocked;
+        self
+    }
+
+    /// Omit the implicit macOS DNS resolver exceptions (builder pattern).
+    ///
+    /// In [`NetworkMode::Blocked`] and [`NetworkMode::ProxyOnly`], this omits
+    /// the Seatbelt grants for the `mDNSResponder` Unix socket. For example,
+    /// Nix dynamic derivations need to prevent host DNS queries as well as
+    /// direct network connections:
+    ///
+    /// ```
+    /// use nono::CapabilitySet;
+    ///
+    /// let caps = CapabilitySet::new().block_network().block_dns();
+    /// assert!(!caps.dns_enabled());
+    /// ```
+    ///
+    /// This does not change the network mode or revoke explicit Unix socket,
+    /// localhost, proxy, or platform-rule grants. It has no enforcement effect
+    /// in [`NetworkMode::AllowAll`] or on Linux, and is not a general DNS
+    /// filter. Callers requiring strict isolation must also avoid granting
+    /// other paths to a resolver. The setting survives network-mode changes
+    /// and [`crate::SandboxState`] round trips.
+    #[must_use]
+    pub fn block_dns(mut self) -> Self {
+        self.dns_blocked = true;
         self
     }
 
@@ -1172,8 +1228,9 @@ impl CapabilitySet {
 
     /// Allow an inclusive range of localhost ports for bidirectional IPC.
     ///
-    /// Returns an error if `start` is 0 (port 0 has no defined meaning in a
-    /// range; use `allow_localhost_port(0)` for the macOS `localhost:*` wildcard).
+    /// Returns an error if `start` is 0 or `end` is 0 (port 0 has no defined
+    /// meaning in a range; use `allow_localhost_port(0)` for the macOS
+    /// `localhost:*` wildcard), or if `end < start`.
     ///
     /// See [`localhost_port_ranges`](Self::localhost_port_ranges) for
     /// platform-specific behaviour and expansion limits.
@@ -1183,6 +1240,17 @@ impl CapabilitySet {
                 "port range starting at 0 is invalid; port 0 has no defined meaning in a range"
                     .to_string(),
             ));
+        }
+        if end == 0 {
+            return Err(NonoError::ConfigParse(
+                "port range ending at 0 is invalid; port 0 has no defined meaning in a range"
+                    .to_string(),
+            ));
+        }
+        if end < start {
+            return Err(NonoError::ConfigParse(format!(
+                "port range end {end} is less than start {start}"
+            )));
         }
         self.localhost_port_ranges.push((start, end));
         Ok(self)
@@ -1361,13 +1429,25 @@ impl CapabilitySet {
 
     /// Add an inclusive localhost port range for bidirectional IPC (mutable).
     ///
-    /// Returns an error if `start` is 0 (port 0 has no defined meaning in a range).
+    /// Returns an error if `start` is 0, `end` is 0, or `end < start` (port 0
+    /// has no defined meaning in a range).
     pub fn add_localhost_port_range(&mut self, start: u16, end: u16) -> Result<()> {
         if start == 0 {
             return Err(NonoError::ConfigParse(
                 "port range starting at 0 is invalid; port 0 has no defined meaning in a range"
                     .to_string(),
             ));
+        }
+        if end == 0 {
+            return Err(NonoError::ConfigParse(
+                "port range ending at 0 is invalid; port 0 has no defined meaning in a range"
+                    .to_string(),
+            ));
+        }
+        if end < start {
+            return Err(NonoError::ConfigParse(format!(
+                "port range end {end} is less than start {start}"
+            )));
         }
         self.localhost_port_ranges.push((start, end));
         Ok(())
@@ -1510,7 +1590,21 @@ impl CapabilitySet {
     /// -> [`UnixSocketOp::Send`].
     #[must_use]
     pub fn unix_socket_allowed(&self, sockaddr_path: &Path, op: UnixSocketOp) -> bool {
-        self.unix_sockets.iter().any(|cap| {
+        self.matching_unix_socket(sockaddr_path, op).is_some()
+    }
+
+    /// Return the first AF_UNIX socket capability that covers `sockaddr_path`
+    /// and permits `op`.
+    ///
+    /// Enforcement and diagnostics share this matcher so they cannot disagree
+    /// about file, direct-child, subtree, or bind semantics.
+    #[must_use]
+    pub fn matching_unix_socket(
+        &self,
+        sockaddr_path: &Path,
+        op: UnixSocketOp,
+    ) -> Option<&UnixSocketCapability> {
+        self.unix_sockets.iter().find(|cap| {
             cap.covers(sockaddr_path)
                 && match op {
                     UnixSocketOp::Connect | UnixSocketOp::Send => true, // any grant allows connect/send
@@ -1597,6 +1691,16 @@ impl CapabilitySet {
     #[must_use]
     pub fn network_mode(&self) -> &NetworkMode {
         &self.network_mode
+    }
+
+    /// Whether restricted macOS network modes include implicit resolver grants.
+    ///
+    /// Defaults to `true`. This reports the configuration, not whether DNS is
+    /// reachable through other grants or on another platform. See
+    /// [`block_dns()`](Self::block_dns).
+    #[must_use]
+    pub fn dns_enabled(&self) -> bool {
+        !self.dns_blocked
     }
 
     /// Get per-port TCP connect allowlist
@@ -2189,6 +2293,7 @@ mod procfs_remap_tests {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::net::UnixListener;
     use tempfile::tempdir;
 
     #[test]
@@ -2212,6 +2317,26 @@ mod tests {
         assert_eq!(cap.access, AccessMode::Read);
         assert!(cap.resolved.is_absolute());
         assert!(cap.is_file);
+    }
+
+    #[test]
+    fn test_fs_capability_accepts_non_directory_nodes() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("events.fifo");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        let fifo_cap = FsCapability::new_file(&fifo, AccessMode::ReadWrite).unwrap();
+        assert!(fifo_cap.is_file);
+
+        let socket = dir.path().join("service.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let socket_cap = FsCapability::new_file(&socket, AccessMode::ReadWrite).unwrap();
+        assert!(socket_cap.is_file);
+
+        let device_cap = FsCapability::new_file("/dev/null", AccessMode::ReadWrite).unwrap();
+        assert!(device_cap.is_file);
     }
 
     #[test]
@@ -2902,6 +3027,35 @@ mod tests {
     }
 
     #[test]
+    fn test_dns_exceptions_enabled_by_default() {
+        assert!(CapabilitySet::default().dns_enabled());
+        assert!(CapabilitySet::new().block_network().dns_enabled());
+        assert!(CapabilitySet::new().proxy_only(8080).dns_enabled());
+    }
+
+    #[test]
+    fn test_block_dns_is_independent_of_network_mode() {
+        let caps = CapabilitySet::new().block_dns();
+        assert_eq!(*caps.network_mode(), NetworkMode::AllowAll);
+        assert!(!caps.dns_enabled());
+
+        let caps = caps.clone().block_network();
+        assert_eq!(*caps.network_mode(), NetworkMode::Blocked);
+        assert!(!caps.dns_enabled());
+        assert!(
+            !CapabilitySet::new()
+                .block_network()
+                .block_dns()
+                .dns_enabled()
+        );
+
+        let caps = caps.proxy_only(8080);
+        assert!(!caps.dns_enabled());
+        let caps = caps.set_network_mode(NetworkMode::AllowAll);
+        assert!(!caps.dns_enabled());
+    }
+
+    #[test]
     fn test_proxy_only_mode() {
         let caps = CapabilitySet::new().proxy_only(8080);
         assert_eq!(
@@ -3032,6 +3186,57 @@ mod tests {
         );
         let mut caps = CapabilitySet::new();
         assert!(caps.add_localhost_port_range(0, 100).is_err());
+    }
+
+    #[test]
+    fn test_localhost_port_range_rejects_zero_end() {
+        assert!(
+            CapabilitySet::new()
+                .allow_localhost_port_range(100, 0)
+                .is_err()
+        );
+        let mut caps = CapabilitySet::new();
+        assert!(caps.add_localhost_port_range(100, 0).is_err());
+    }
+
+    #[test]
+    fn test_localhost_port_range_rejects_inverted() {
+        assert!(
+            CapabilitySet::new()
+                .allow_localhost_port_range(5000, 4000)
+                .is_err()
+        );
+        assert!(
+            CapabilitySet::new()
+                .allow_localhost_port_range(8080, 8000)
+                .is_err()
+        );
+        let mut caps = CapabilitySet::new();
+        assert!(caps.add_localhost_port_range(5000, 4000).is_err());
+    }
+
+    #[test]
+    fn test_localhost_port_range_accepts_single_port_range() {
+        // start == end is valid (single port expressed as range)
+        let caps = CapabilitySet::new()
+            .allow_localhost_port_range(3000, 3000)
+            .expect("single-port range should be valid");
+        assert_eq!(caps.localhost_port_ranges(), &[(3000, 3000)]);
+    }
+
+    #[test]
+    fn test_localhost_port_range_accepts_valid_ranges() {
+        let caps = CapabilitySet::new()
+            .allow_localhost_port_range(1, 1024)
+            .expect("valid")
+            .allow_localhost_port_range(5000, 5000)
+            .expect("valid")
+            .allow_localhost_port_range(49152, 65535)
+            .expect("valid");
+        assert_eq!(
+            caps.localhost_port_ranges(),
+            &[(1, 1024), (5000, 5000), (49152, 65535)]
+        );
     }
 
     #[test]
@@ -3337,15 +3542,57 @@ mod tests {
     }
 
     #[test]
-    fn test_unix_socket_connect_on_existing_file() {
+    fn test_unix_socket_connect_on_existing_socket() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("existing.sock");
-        fs::write(&path, b"").unwrap(); // stand-in for a real socket file
+        let _listener = UnixListener::bind(&path).unwrap();
 
         let cap = UnixSocketCapability::new_file(&path, UnixSocketMode::Connect).unwrap();
         assert_eq!(cap.mode, UnixSocketMode::Connect);
         assert!(!cap.is_directory());
         assert!(cap.resolved.is_absolute());
+    }
+
+    #[test]
+    fn test_unix_socket_file_resolves_symlink_to_socket() {
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("service.sock");
+        let alias = dir.path().join("service-link.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        std::os::unix::fs::symlink(&socket, &alias).unwrap();
+
+        let cap = UnixSocketCapability::new_file(&alias, UnixSocketMode::Connect).unwrap();
+        assert_eq!(cap.original, alias);
+        assert_eq!(cap.resolved, socket.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn test_unix_socket_file_rejects_regular_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("not-a-socket");
+        fs::write(&path, b"").unwrap();
+
+        let result = UnixSocketCapability::new_file(&path, UnixSocketMode::Connect);
+        assert!(matches!(result, Err(NonoError::ExpectedUnixSocket(_))));
+    }
+
+    #[test]
+    fn test_unix_socket_file_rejects_fifo_and_device() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("not-a-socket.fifo");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+
+        let fifo_result = UnixSocketCapability::new_file(&fifo, UnixSocketMode::Connect);
+        assert!(matches!(fifo_result, Err(NonoError::ExpectedUnixSocket(_))));
+
+        let device_result = UnixSocketCapability::new_file("/dev/null", UnixSocketMode::Connect);
+        assert!(matches!(
+            device_result,
+            Err(NonoError::ExpectedUnixSocket(_))
+        ));
     }
 
     #[test]
@@ -3381,7 +3628,7 @@ mod tests {
 
         let result = UnixSocketCapability::new_file(dir.path(), UnixSocketMode::Connect);
         assert!(
-            matches!(result, Err(NonoError::ExpectedFile(_))),
+            matches!(result, Err(NonoError::ExpectedUnixSocket(_))),
             "new_file must reject a directory path: {result:?}"
         );
     }
@@ -3442,7 +3689,7 @@ mod tests {
     fn test_unix_socket_covers_file_exact_match() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("a.sock");
-        fs::write(&path, b"").unwrap();
+        UnixListener::bind(&path).unwrap();
         let cap = UnixSocketCapability::new_file(&path, UnixSocketMode::Connect).unwrap();
 
         // Exact match covers; anything else does not.
@@ -3506,7 +3753,7 @@ mod tests {
     fn test_unix_socket_display() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("a.sock");
-        fs::write(&path, b"").unwrap();
+        UnixListener::bind(&path).unwrap();
 
         let file_cap = UnixSocketCapability::new_file(&path, UnixSocketMode::Connect).unwrap();
         let rendered = format!("{file_cap}");
@@ -3530,7 +3777,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let a = dir.path().join("a.sock");
         let b = dir.path().join("b.sock");
-        fs::write(&a, b"").unwrap();
+        UnixListener::bind(&a).unwrap();
 
         let caps = CapabilitySet::new()
             .allow_unix_socket(&a, UnixSocketMode::Connect)
@@ -3556,7 +3803,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let connect_sock = dir.path().join("connect-only.sock");
         let bind_sock = dir.path().join("bind.sock");
-        fs::write(&connect_sock, b"").unwrap();
+        UnixListener::bind(&connect_sock).unwrap();
         // bind_sock deliberately does not exist — allow_unix_socket with
         // ConnectBind must accept that.
 
@@ -3626,7 +3873,7 @@ mod tests {
     fn test_capability_set_unix_socket_send_covered_by_connect_grant() {
         let dir = tempdir().unwrap();
         let sock = dir.path().join("dgram.sock");
-        fs::write(&sock, b"").unwrap();
+        UnixListener::bind(&sock).unwrap();
 
         let caps = CapabilitySet::new()
             .allow_unix_socket(&sock, UnixSocketMode::Connect)
@@ -3646,7 +3893,7 @@ mod tests {
     fn test_deduplicate_unix_sockets_merges_identical_grants() {
         let dir = tempdir().unwrap();
         let sock = dir.path().join("a.sock");
-        fs::write(&sock, b"").unwrap();
+        UnixListener::bind(&sock).unwrap();
 
         let mut caps = CapabilitySet::new()
             .allow_unix_socket(&sock, UnixSocketMode::Connect)
@@ -3665,7 +3912,7 @@ mod tests {
         // path, the retained entry ends up as ConnectBind (superset).
         let dir = tempdir().unwrap();
         let sock = dir.path().join("a.sock");
-        fs::write(&sock, b"").unwrap();
+        UnixListener::bind(&sock).unwrap();
 
         let mut caps = CapabilitySet::new()
             .allow_unix_socket(&sock, UnixSocketMode::Connect)
@@ -3686,7 +3933,7 @@ mod tests {
         // because a group/default also covers it.
         let dir = tempdir().unwrap();
         let sock = dir.path().join("a.sock");
-        fs::write(&sock, b"").unwrap();
+        UnixListener::bind(&sock).unwrap();
 
         let group_cap = UnixSocketCapability {
             original: sock.clone(),
@@ -3724,7 +3971,7 @@ mod tests {
         // different keys — both should survive.
         let dir = tempdir().unwrap();
         let sock = dir.path().join("a.sock");
-        fs::write(&sock, b"").unwrap();
+        UnixListener::bind(&sock).unwrap();
 
         let mut caps = CapabilitySet::new()
             .allow_unix_socket(&sock, UnixSocketMode::Connect)
@@ -3740,7 +3987,7 @@ mod tests {
     fn test_summary_includes_unix_sockets() {
         let dir = tempdir().unwrap();
         let sock = dir.path().join("a.sock");
-        fs::write(&sock, b"").unwrap();
+        UnixListener::bind(&sock).unwrap();
 
         let caps = CapabilitySet::new()
             .allow_unix_socket(&sock, UnixSocketMode::Connect)

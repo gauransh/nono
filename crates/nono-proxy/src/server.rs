@@ -9,13 +9,14 @@
 
 use crate::audit;
 use crate::capture::CredentialCaptureBackend;
-use crate::config::ProxyConfig;
+use crate::config::{EndpointPolicyOutcome, ProxyConfig};
 use crate::connect;
 use crate::credential::CredentialStore;
 use crate::error::{ProxyError, Result};
 use crate::external;
 use crate::filter::ProxyFilter;
 use crate::forward::{self, AuditCtx, UpstreamScheme, UpstreamSpec, UpstreamStrategy};
+use crate::line_reader;
 use crate::oauth_capture::OAuthCaptureStore;
 use crate::pool::UpstreamPool;
 use crate::reverse;
@@ -26,7 +27,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -149,14 +150,30 @@ fn rewrite_absolute_to_origin_form(line: &str) -> Result<String> {
     ))
 }
 
-/// Strip hop-by-hop proxy headers (`Proxy-Connection`, `Proxy-Authorization`)
-/// from a raw header block before forwarding upstream.
+/// Header fields the forward path never passes upstream: proxy hop-by-hop
+/// fields, connection management (re-added as `Connection: close`), and body
+/// framing (re-added as `Content-Length` after the body is read).
+fn is_forward_stripped_header(name: &str) -> bool {
+    [
+        "proxy-connection",
+        "proxy-authorization",
+        "connection",
+        "keep-alive",
+        "content-length",
+        "transfer-encoding",
+    ]
+    .iter()
+    .any(|stripped| name.eq_ignore_ascii_case(stripped))
+}
+
+/// Strip hop-by-hop headers from a raw header block before forwarding upstream.
 ///
 /// These headers are meaningful only on the client<->proxy hop and must never
-/// be forwarded: `Proxy-Authorization` carries the session token, and
-/// `Proxy-Connection` is a non-standard hop-by-hop hint. Other headers
-/// (including `Host`) are preserved verbatim so the forwarded request matches
-/// what the client sent.
+/// be forwarded: `Proxy-Authorization` carries the session token,
+/// `Proxy-Connection` is a non-standard hop-by-hop hint, and the client's
+/// `Connection`/`Keep-Alive` would keep the upstream connection open after a
+/// response the proxy relays until EOF. Other headers (including `Host`) are
+/// preserved verbatim so the forwarded request matches what the client sent.
 fn strip_proxy_headers(header_bytes: &[u8]) -> Vec<u8> {
     let header_str = match std::str::from_utf8(header_bytes) {
         Ok(s) => s,
@@ -167,9 +184,7 @@ fn strip_proxy_headers(header_bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(header_bytes.len());
     for line in header_str.split_inclusive("\r\n") {
         let name = line.split(':').next().unwrap_or("").trim();
-        if name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("proxy-authorization")
-        {
+        if is_forward_stripped_header(name) {
             continue;
         }
         out.extend_from_slice(line.as_bytes());
@@ -177,15 +192,42 @@ fn strip_proxy_headers(header_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Like [`strip_proxy_headers`], but also redeems any `nono_…` phantom nonce
-/// via `resolver`/`consumer`, fail-open per [`tls_intercept::handle::resolve_nonce_in_header_value`].
+/// Credential names every route on `host_port` redeems. The absolute-form path
+/// has only the target host to go on, so when several routes share an upstream it
+/// must not grant one route's phantoms to another: intersect instead.
 ///
-/// Returns the rewritten headers and whether a real credential was swapped in,
-/// so the audit event can distinguish an injected credential from a bare route
-/// match (no credential configured, or a nonce that failed to redeem).
+/// `None` means the routes declared by-value redemption but agree on nothing —
+/// no header may be redeemed at all, not even via the grant set.
+fn shared_redeem_phantoms(
+    store: &crate::route::RouteStore,
+    host_port: &str,
+) -> Option<Vec<String>> {
+    let candidates = store.lookup_all_by_upstream(host_port);
+    let any_declared = candidates
+        .iter()
+        .any(|(_, route)| !route.redeem_phantoms.is_empty());
+    let mut routes = candidates.into_iter();
+    let (_, first) = routes.next()?;
+    let mut shared = first.redeem_phantoms.clone();
+    for (_, route) in routes {
+        shared.retain(|name| route.redeem_phantoms.contains(name));
+    }
+    if any_declared && shared.is_empty() {
+        return None;
+    }
+    Some(shared)
+}
+
+/// Like [`strip_proxy_headers`], but also redeems any phantom via
+/// [`crate::token::NonceResolver::rewrite_header_value`] or, when
+/// `allowed_credentials` is non-empty, the route-authoritative
+/// [`crate::token::NonceResolver::rewrite_header_value_for_credentials`]. The
+/// returned flag lets the audit event distinguish an injected credential from a
+/// bare route match.
 fn strip_and_redeem_proxy_headers(
     header_bytes: &[u8],
     consumer: &str,
+    allowed_credentials: &[String],
     resolver: &dyn crate::token::NonceResolver,
 ) -> (Vec<u8>, bool) {
     let header_str = match std::str::from_utf8(header_bytes) {
@@ -199,18 +241,19 @@ fn strip_and_redeem_proxy_headers(
             out.extend_from_slice(line.as_bytes());
             continue;
         };
-        let trimmed_name = name.trim();
-        if trimmed_name.eq_ignore_ascii_case("proxy-connection")
-            || trimmed_name.eq_ignore_ascii_case("proxy-authorization")
-        {
+        if is_forward_stripped_header(name.trim()) {
             continue;
         }
         let (value, line_ending) = match rest.strip_suffix("\r\n") {
             Some(v) => (v, "\r\n"),
             None => (rest, ""),
         };
-        match tls_intercept::handle::resolve_nonce_in_header_value(value.trim(), consumer, resolver)
-        {
+        match tls_intercept::handle::resolve_nonce_in_header_value(
+            value.trim(),
+            consumer,
+            allowed_credentials,
+            resolver,
+        ) {
             Some(resolved) => {
                 redeemed = true;
                 out.extend_from_slice(name.as_bytes());
@@ -239,8 +282,8 @@ pub struct ProxyHandle {
     pub port: u16,
     /// Session token for client authentication
     pub token: Zeroizing<String>,
-    /// Shared in-memory network audit log
-    audit_log: audit::SharedAuditLog,
+    /// Shared in-memory network audit log. `None` when network audit is disabled.
+    audit_log: Option<audit::SharedAuditLog>,
     /// Send `true` to trigger graceful shutdown
     shutdown_tx: watch::Sender<bool>,
     /// Route prefixes that have credentials actually loaded.
@@ -268,18 +311,124 @@ pub struct ProxyHandle {
     intercept_ca_env_vars: Vec<String>,
     /// Credential load warnings collected at startup.
     diagnostics: Vec<crate::diagnostic::ProxyDiagnostic>,
+    /// What [`Self::add_listener`] needs to serve another listener with this
+    /// proxy's state. `None` only for handles built directly in tests.
+    listener_attach: Option<ListenerAttach>,
+}
+
+/// Shared proxy state plus the runtime its accept loops run on.
+struct ListenerAttach {
+    state: Arc<ProxyState>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl ProxyHandle {
+    /// Serve an additional, already-listening socket with this proxy.
+    ///
+    /// Used for the namespace-isolation bridge (NEP-0004): a listener created
+    /// inside the sandbox's network namespace and handed to the supervisor.
+    /// Connections on it are handled exactly like connections on the primary
+    /// listener, including session-token authentication and the connection
+    /// limit. Its local port must equal the proxy port, so requests addressed
+    /// to the proxy itself are still recognised as such.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the port differs from the proxy port, the listener
+    /// cannot be registered with the runtime, or this handle has no runtime.
+    pub fn add_listener(&self, listener: std::net::TcpListener) -> Result<()> {
+        let attach = self.listener_attach.as_ref().ok_or_else(|| {
+            ProxyError::Config("proxy handle cannot accept additional listeners".to_string())
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| ProxyError::Config(format!("bridge listener address: {e}")))?
+            .port();
+        if port != self.port {
+            return Err(ProxyError::Config(format!(
+                "bridge listener port {port} does not match proxy port {}",
+                self.port
+            )));
+        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| ProxyError::Config(format!("bridge listener: {e}")))?;
+        let _entered = attach.runtime.enter();
+        let listener = TcpListener::from_std(listener)
+            .map_err(|e| ProxyError::Config(format!("bridge listener: {e}")))?;
+        attach.runtime.spawn(accept_loop(
+            listener,
+            Arc::clone(&attach.state),
+            self.shutdown_tx.subscribe(),
+        ));
+        Ok(())
+    }
+
     /// Signal the proxy to shut down gracefully.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
 
+    /// Clone the collected network audit events without clearing them.
+    ///
+    /// Read-only view for the end-of-session diagnostic footer. The events
+    /// stay queued so the subsequent [`Self::drain_audit_events`] in session
+    /// finalization still delivers every event to the persistent audit
+    /// record — the snapshot must never reduce audit coverage.
+    ///
+    /// Returns an empty vec when network audit was disabled at start.
+    #[must_use]
+    pub fn snapshot_audit_events(&self) -> Vec<nono::undo::NetworkAuditEvent> {
+        match self.audit_log.as_ref() {
+            Some(audit_log) => audit::snapshot_audit_events(audit_log),
+            None => Vec::new(),
+        }
+    }
+
     /// Drain and return collected network audit events.
+    ///
+    /// Returns an empty vec when network audit was disabled at start.
     #[must_use]
     pub fn drain_audit_events(&self) -> Vec<nono::undo::NetworkAuditEvent> {
-        audit::drain_audit_events(&self.audit_log)
+        match self.audit_log.as_ref() {
+            Some(audit_log) => audit::drain_audit_events(audit_log),
+            None => Vec::new(),
+        }
+    }
+
+    /// Drain collected network audit events with their live-delivery status.
+    ///
+    /// Returns an empty vec when network audit was disabled at start.
+    #[must_use]
+    pub fn drain_buffered_audit_events(&self) -> Vec<audit::BufferedAuditEvent> {
+        match self.audit_log.as_ref() {
+            Some(audit_log) => audit::drain_buffered_audit_events(audit_log),
+            None => Vec::new(),
+        }
+    }
+
+    /// Deliver network audit events to `sink` as they happen.
+    ///
+    /// Events emitted before the sink is attached, or that the sink rejects,
+    /// stay buffered with `live_recorded == false`. No-op when network audit
+    /// was disabled at start.
+    pub fn attach_audit_sink(&self, sink: audit::AuditSink) {
+        if let Some(audit_log) = self.audit_log.as_ref() {
+            audit_log.attach_sink(sink);
+        }
+    }
+
+    /// Stop live delivery of network audit events.
+    pub fn detach_audit_sink(&self) {
+        if let Some(audit_log) = self.audit_log.as_ref() {
+            audit_log.detach_sink();
+        }
+    }
+
+    /// Whether this proxy allocated the in-memory network audit buffer.
+    #[must_use]
+    pub fn network_audit_enabled(&self) -> bool {
+        self.audit_log.is_some()
     }
 
     /// Path to the TLS-intercept trust bundle, when interception is active.
@@ -337,19 +486,10 @@ impl ProxyHandle {
     /// the handle doesn't keep a copy, so the CLI passes it back in.
     #[must_use]
     pub fn route_diagnostics(&self, config: &ProxyConfig) -> Vec<String> {
-        // Reconstruct the same host filter the server applies (see `start`).
-        // A credential/endpoint route only injects or filters; traffic still
-        // has to clear the allowlist to reach the upstream at all. A route
-        // whose upstream is not allow-listed is dead config (the proxy 403s
-        // it), so skip it here rather than advertise an unreachable route.
-        let filter = if config.strict_filter {
-            crate::filter::ProxyFilter::new_strict(&config.allowed_hosts)
-        } else if config.allowed_hosts.is_empty() {
-            crate::filter::ProxyFilter::allow_all()
-        } else {
-            crate::filter::ProxyFilter::new(&config.allowed_hosts)
-        }
-        .with_denied_hosts(&config.denied_hosts);
+        // Explicit reverse routes have their own allowlist and do not inherit
+        // the general forward-proxy allowlist. Session deny rules still apply.
+        let filter =
+            crate::filter::ProxyFilter::allow_all().with_denied_hosts(&config.denied_hosts);
         // Hostname-only reachability: pass no resolved IPs so the link-local
         // SSRF check is skipped (that is a runtime DNS concern, not a config
         // one) and only the deny-list / allowlist hostname rules apply.
@@ -571,6 +711,18 @@ impl ProxyHandle {
             // and double-slashed URLs.
             let prefix = route.prefix.trim_matches('/');
 
+            // Synthetic endpoint-filtered routes (prefix
+            // `ENDPOINT_ROUTE_PREFIX` + `<domain>`, created by
+            // `partition_allow_domain` for `allow_domain`
+            // entries with `endpoints`) have no credential and no SDK to
+            // point at them, so a `{PREFIX}_BASE_URL` var only hands the
+            // agent a dead end it will try and fail (see #2286). Skip
+            // them entirely; the route itself stays in the route store,
+            // so proxying and endpoint filtering are unchanged.
+            if prefix.starts_with(crate::config::ENDPOINT_ROUTE_PREFIX) {
+                continue;
+            }
+
             // Base URL override (e.g., OPENAI_BASE_URL)
             let base_url_name = format!("{}_BASE_URL", prefix.to_uppercase());
             let url = format!("http://127.0.0.1:{}/{}", self.port, prefix);
@@ -584,35 +736,15 @@ impl ProxyHandle {
                 continue;
             }
 
-            // API key set to session token (phantom token pattern).
-            // Use explicit env_var if set (required for URI manager refs), otherwise
-            // fall back to uppercasing the credential_key (e.g., "openai_api_key" -> "OPENAI_API_KEY").
-            if let Some(ref env_var) = route.env_var {
-                vars.push((env_var.clone(), self.token.to_string()));
-            } else if let Some(ref cred_key) = route.credential_key {
-                // Skip URI-format keys (e.g. env://, op://, apple-password://) —
-                // uppercasing a URI produces a nonsensical env var name. These
-                // routes must declare an explicit env_var to get phantom token injection.
-                if !cred_key.contains("://") {
-                    let api_key_name = cred_key.to_uppercase();
-                    vars.push((api_key_name, self.token.to_string()));
+            // API key set to the session token (phantom token pattern), wrapped
+            // in the route's `phantom_format` when one is configured.
+            if let Some(name) = phantom_env_name(route, prefix) {
+                match phantom_value(route, &self.token) {
+                    Some(value) => vars.push((name, value)),
+                    // Never fall back to the bare token: the client would hold
+                    // a value the route rejects.
+                    None => warn!("Route '{}': invalid phantom_format; no phantom set", prefix),
                 }
-            } else if route.spiffe.is_some() {
-                // SPIFFE routes use the same phantom token pattern for SDK-style
-                // `*_BASE_URL` clients even though upstream auth is SPIFFE.
-                let api_key_name = format!("{}_API_KEY", prefix.to_uppercase());
-                vars.push((api_key_name, self.token.to_string()));
-            } else if route
-                .oauth2
-                .as_ref()
-                .and_then(|o| o.client_assertion.as_ref())
-                .is_some()
-            {
-                // OAuth2 jwt-bearer assertion routes need the same phantom token
-                // pattern — the proxy validates session integrity before injecting
-                // the exchanged access token, so the child process must present it.
-                let api_key_name = format!("{}_API_KEY", prefix.to_uppercase());
-                vars.push((api_key_name, self.token.to_string()));
             }
         }
         vars
@@ -849,7 +981,11 @@ fn connect_target_from_normalized_authority(host_port: &str) -> Option<(String, 
 
 /// Shared state for the proxy server.
 struct ProxyState {
+    /// General forward-proxy policy selected by the sandbox/session.
     filter: ProxyFilter,
+    /// Explicit upstream authority carried by configured reverse routes.
+    /// Keeping this separate prevents a credential route from widening CONNECT.
+    route_filter: ProxyFilter,
     session_token: Zeroizing<String>,
     /// Route-level configuration (upstream, L7 filtering, custom TLS CA) for all routes.
     route_store: Arc<RouteStore>,
@@ -871,12 +1007,32 @@ struct ProxyState {
     /// Active connection count for connection limiting.
     active_connections: AtomicUsize,
     /// Shared network audit log for this proxy session.
-    audit_log: audit::SharedAuditLog,
+    /// `None` when `ProxyConfig.enable_network_audit` is false.
+    audit_log: Option<audit::SharedAuditLog>,
     /// Optional approval backend registry for L7 endpoint-policy approve routes.
     approval_backends: Option<crate::approval::ApprovalBackendRegistry>,
+    /// Optional backend that answers interactive approval prompts for CONNECT
+    /// hosts not on the allowlist (profile `network.approval_backends`). `None`
+    /// keeps the historical behavior: a not-allowed host gets an immediate 403.
+    network_approval_backend: Option<Arc<dyn nono::ApprovalBackend>>,
+    /// Session-scoped network approval decisions keyed by `(host, port)`
+    /// (`true` = allow, `false` = deny). Populated by "Always allow"/"Always
+    /// deny" choices so repeated connections to the same host within a session
+    /// are not re-prompted. Lives for the proxy's lifetime (one session).
+    network_session_decisions:
+        Arc<std::sync::Mutex<std::collections::HashMap<(String, u16), bool>>>,
+    /// Coordinates concurrent first-touch network-approval prompts (keyed by
+    /// `(host, port)`) so a burst of connections to the same not-yet-decided
+    /// host shares one prompt instead of stacking duplicate prompts. Lives for
+    /// the proxy's lifetime (one session).
+    network_inflight: Arc<connect::InFlightMap>,
+    /// Session identifier recorded in network approval requests, so a backend
+    /// (terminal/webhook) and the audit trail can attribute a prompt to the
+    /// originating sandbox session.
+    network_session_id: String,
     /// Optional supervisor-backed capture backend for command-backed credentials.
     credential_capture_backend: Option<Arc<dyn CredentialCaptureBackend>>,
-    /// Optional resolver for tool-sandbox broker nonces found in request headers.
+    /// Optional resolver for command-mediation broker nonces found in request headers.
     /// Resolves `nono_<hex>` values in `Authorization` and similar headers before
     /// forwarding upstream. Consumer IDs use the form `"proxy.<route_id>"`.
     nonce_resolver: Option<Arc<dyn crate::token::NonceResolver>>,
@@ -900,6 +1056,23 @@ struct ProxyState {
     bound_port: u16,
 }
 
+impl ProxyState {
+    /// Interactive approval context for hosts not on the allowlist, when a
+    /// `network.approval_backends` backend is configured. Shared by the
+    /// CONNECT and plain-HTTP forward paths so both use the same backend,
+    /// session cache, and in-flight prompt coalescing.
+    fn network_approval(&self) -> Option<connect::NetworkApproval<'_>> {
+        self.network_approval_backend
+            .as_ref()
+            .map(|backend| connect::NetworkApproval {
+                backend,
+                session_decisions: self.network_session_decisions.as_ref(),
+                in_flight: self.network_inflight.as_ref(),
+                session_id: &self.network_session_id,
+            })
+    }
+}
+
 struct CompositeNonceResolver {
     external: Option<Arc<dyn crate::token::NonceResolver>>,
     oauth: Arc<OAuthCaptureStore>,
@@ -912,6 +1085,133 @@ impl crate::token::NonceResolver for CompositeNonceResolver {
             .and_then(|resolver| resolver.resolve(nonce, consumer))
             .or_else(|| self.oauth.resolve(nonce, consumer))
     }
+
+    fn resolve_for_credentials(
+        &self,
+        nonce: &str,
+        allowed_credentials: &[String],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        // Only the broker tracks credential names; OAuth-capture has none.
+        self.external
+            .as_ref()
+            .and_then(|resolver| resolver.resolve_for_credentials(nonce, allowed_credentials))
+    }
+
+    fn rewrite_header_value(&self, value: &str, consumer: &str) -> Option<String> {
+        self.external
+            .as_ref()
+            .and_then(|resolver| resolver.rewrite_header_value(value, consumer))
+            .or_else(|| self.oauth.rewrite_header_value(value, consumer))
+    }
+
+    fn rewrite_header_value_for_credentials(
+        &self,
+        value: &str,
+        allowed_credentials: &[String],
+    ) -> Option<String> {
+        // Only the broker tracks credential names; OAuth-capture has none.
+        self.external.as_ref().and_then(|resolver| {
+            resolver.rewrite_header_value_for_credentials(value, allowed_credentials)
+        })
+    }
+
+    fn contains_phantom(&self, value: &str) -> bool {
+        self.external
+            .as_ref()
+            .is_some_and(|resolver| resolver.contains_phantom(value))
+            || self.oauth.contains_phantom(value)
+    }
+}
+
+/// Env var name carrying a route's phantom token, if the route has one.
+///
+/// Uses explicit `env_var` if set (required for URI manager refs), otherwise the
+/// uppercased `credential_key` (e.g., "openai_api_key" -> "OPENAI_API_KEY").
+/// URI-format keys (env://, op://, apple-password://) are skipped because
+/// uppercasing a URI yields a nonsensical name.
+fn phantom_env_name(route: &crate::config::RouteConfig, prefix: &str) -> Option<String> {
+    if let Some(ref env_var) = route.env_var {
+        return Some(env_var.clone());
+    }
+    if let Some(ref cred_key) = route.credential_key {
+        return (!cred_key.contains("://")).then(|| cred_key.to_uppercase());
+    }
+    // SPIFFE and OAuth2 jwt-bearer assertion routes use the same phantom
+    // pattern: the proxy validates session integrity before injecting the
+    // exchanged token, so the child must present it.
+    let uses_assertion = route
+        .oauth2
+        .as_ref()
+        .and_then(|o| o.client_assertion.as_ref())
+        .is_some();
+    (route.spiffe.is_some() || uses_assertion).then(|| format!("{}_API_KEY", prefix.to_uppercase()))
+}
+
+/// Phantom value for a route: the session token, wrapped in `phantom_format`
+/// when set. `None` means the template is invalid.
+fn phantom_value(route: &crate::config::RouteConfig, token: &str) -> Option<String> {
+    match route.phantom_format.as_deref() {
+        None => Some(token.to_string()),
+        Some(fmt) => crate::token::PhantomTemplate::parse_route(fmt)
+            .ok()
+            .map(|t| t.render(token)),
+    }
+}
+
+/// Reject `phantom_format` configurations that would make the injected
+/// environment ambiguous or clobber env vars nono sets itself.
+pub fn validate_phantom_formats(
+    routes: &[crate::config::RouteConfig],
+    intercept_ca_env_vars: &[String],
+) -> Result<()> {
+    use std::collections::HashMap;
+
+    let base_url_names: std::collections::HashSet<String> = routes
+        .iter()
+        .map(|r| format!("{}_BASE_URL", r.prefix.trim_matches('/').to_uppercase()))
+        .collect();
+    let mut formats: HashMap<String, Option<&str>> = HashMap::new();
+    for route in routes {
+        let prefix = route.prefix.trim_matches('/');
+        let Some(name) = phantom_env_name(route, prefix) else {
+            // The route would reject the bare token yet no env var carries the
+            // formatted phantom, leaving it unusable.
+            if route.phantom_format.is_some() {
+                return Err(ProxyError::Config(format!(
+                    "route '{prefix}': `phantom_format` needs an `env_var` (none can be derived)"
+                )));
+            }
+            continue;
+        };
+        if let Some(fmt) = route.phantom_format.as_deref() {
+            let upper = name.to_ascii_uppercase();
+            let reserved = matches!(
+                upper.as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY" | "NODE_USE_ENV_PROXY"
+            ) || upper.starts_with("NONO_")
+                || base_url_names.contains(&name)
+                || intercept_ca_env_vars.iter().any(|v| v == &name);
+            if reserved {
+                return Err(ProxyError::Config(format!(
+                    "route '{prefix}': `phantom_format` cannot target reserved env var '{name}'"
+                )));
+            }
+            if let Err(e) = crate::token::PhantomTemplate::parse_route(fmt) {
+                return Err(ProxyError::Config(format!("route '{prefix}': {e}")));
+            }
+        }
+        match formats.get(&name) {
+            Some(prev) if *prev != route.phantom_format.as_deref() => {
+                return Err(ProxyError::Config(format!(
+                    "env var '{name}' is shared by routes with different `phantom_format` values"
+                )));
+            }
+            _ => {
+                formats.insert(name, route.phantom_format.as_deref());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Start the proxy server.
@@ -962,7 +1262,39 @@ pub async fn start_with_nonce_resolver(
     credential_capture_backend: Option<Arc<dyn CredentialCaptureBackend>>,
     nonce_resolver: Option<Arc<dyn crate::token::NonceResolver>>,
 ) -> Result<ProxyHandle> {
+    start_with_network_approval(
+        config,
+        approval_backends,
+        credential_capture_backend,
+        nonce_resolver,
+        None,
+        String::new(),
+    )
+    .await
+}
+
+/// Start the proxy server with all optional backends, including an interactive
+/// approval backend for CONNECT hosts that are not on the allowlist.
+///
+/// `network_approval_backend` is distinct from `approval_backends` (which
+/// answers L7 endpoint-policy `approve` decisions): it gates the transparent
+/// CONNECT tunnel itself. When `None`, a not-allowed host is denied with an
+/// immediate 403, exactly as before.
+///
+/// `network_session_id` is recorded in each network approval request so the
+/// backend and audit trail can attribute a prompt to the originating sandbox
+/// session; pass an empty string when there is no session context.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_with_network_approval(
+    config: ProxyConfig,
+    approval_backends: Option<crate::approval::ApprovalBackendRegistry>,
+    credential_capture_backend: Option<Arc<dyn CredentialCaptureBackend>>,
+    nonce_resolver: Option<Arc<dyn crate::token::NonceResolver>>,
+    network_approval_backend: Option<Arc<dyn nono::ApprovalBackend>>,
+    network_session_id: String,
+) -> Result<ProxyHandle> {
     validate_no_proxy_config(&config)?;
+    validate_phantom_formats(&config.routes, &config.intercept_ca_env_vars)?;
 
     // Load route-level configuration (upstream, L7 filtering, custom TLS CA)
     // for ALL routes, regardless of credential presence. This happens before
@@ -971,7 +1303,7 @@ pub async fn start_with_nonce_resolver(
     let route_store = if config.routes.is_empty() {
         RouteStore::empty()
     } else {
-        RouteStore::load(&config.routes).await?
+        RouteStore::load_with_registry(&config.routes, config.secret_registry.as_ref()).await?
     };
     let route_hosts = route_store.route_upstream_hosts();
     validate_no_proxy_route_conflicts(&config.no_proxy, &route_hosts)?;
@@ -1002,10 +1334,18 @@ pub async fn start_with_nonce_resolver(
 
     info!("Proxy server listening on {}", local_addr);
 
-    let oauth_capture_store = OAuthCaptureStore::load_with_persistence(
+    let audit_log = if config.enable_network_audit {
+        Some(audit::new_audit_log())
+    } else {
+        None
+    };
+    let mut oauth_capture_store = OAuthCaptureStore::load_with_command_stores(
         &config.oauth_capture,
         config.oauth_capture_store_path.clone(),
+        config.oauth_capture_command_stores.clone(),
     )?;
+    oauth_capture_store.set_secret_registry(config.secret_registry.clone());
+    oauth_capture_store.set_audit_log(audit_log.clone());
     let oauth_capture_store = Arc::new(oauth_capture_store);
     let effective_nonce_resolver: Option<Arc<dyn crate::token::NonceResolver>> =
         if oauth_capture_store.is_empty() {
@@ -1061,8 +1401,13 @@ pub async fn start_with_nonce_resolver(
     let (credential_store, proxy_diagnostics) = if config.routes.is_empty() {
         (CredentialStore::empty(), Vec::new())
     } else {
-        let outcome =
-            CredentialStore::load_with_diagnostics(&config.routes, &tls_connector).await?;
+        let outcome = CredentialStore::load_with_registry(
+            &config.routes,
+            &tls_connector,
+            config.outer_caps.as_ref(),
+            config.secret_registry.as_ref(),
+        )
+        .await?;
         (outcome.store, outcome.diagnostics)
     };
     let mut loaded_routes = credential_store.loaded_prefixes();
@@ -1086,6 +1431,10 @@ pub async fn start_with_nonce_resolver(
         ProxyFilter::new(&config.allowed_hosts)
     }
     .with_denied_hosts(&config.denied_hosts);
+    let mut route_allowed_hosts: Vec<String> = route_hosts.iter().cloned().collect();
+    route_allowed_hosts.extend(oauth_capture_store.host_ports());
+    let route_filter =
+        ProxyFilter::new_strict(&route_allowed_hosts).with_denied_hosts(&config.denied_hosts);
 
     // Build bypass matcher from external proxy config (once, not per-request)
     let bypass_matcher = config
@@ -1096,7 +1445,6 @@ pub async fn start_with_nonce_resolver(
 
     // Shutdown channel
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let audit_log = audit::new_audit_log();
 
     // Compute NO_PROXY hosts: allowed_hosts that can be reached via
     // direct TCP connections (i.e. their port is in direct_connect_ports).
@@ -1235,6 +1583,7 @@ pub async fn start_with_nonce_resolver(
     let intercept_ca_env_vars = config.intercept_ca_env_vars.clone();
     let state = Arc::new(ProxyState {
         filter,
+        route_filter,
         session_token: session_token.clone(),
         route_store: Arc::new(route_store),
         credential_store: Arc::new(credential_store),
@@ -1245,8 +1594,14 @@ pub async fn start_with_nonce_resolver(
         upstream_pool,
         tls_connector_h2,
         active_connections: AtomicUsize::new(0),
-        audit_log: Arc::clone(&audit_log),
+        audit_log: audit_log.clone(),
         approval_backends,
+        network_approval_backend,
+        network_session_decisions: Arc::new(
+            std::sync::Mutex::new(std::collections::HashMap::new()),
+        ),
+        network_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        network_session_id,
         credential_capture_backend,
         nonce_resolver: effective_nonce_resolver,
         bypass_matcher,
@@ -1259,7 +1614,7 @@ pub async fn start_with_nonce_resolver(
     // Spawn accept loop as a task within the current runtime.
     // The caller MUST ensure this runtime is being driven (e.g., via
     // a dedicated thread calling block_on or a multi-thread runtime).
-    tokio::spawn(accept_loop(listener, state, shutdown_rx));
+    tokio::spawn(accept_loop(listener, Arc::clone(&state), shutdown_rx));
 
     Ok(ProxyHandle {
         port,
@@ -1273,6 +1628,10 @@ pub async fn start_with_nonce_resolver(
         intercept_ca_path,
         intercept_ca_env_vars,
         diagnostics: proxy_diagnostics,
+        listener_attach: Some(ListenerAttach {
+            state,
+            runtime: tokio::runtime::Handle::current(),
+        }),
     })
 }
 
@@ -1372,7 +1731,12 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     // to prevent data loss (BufReader may read ahead into the body).
     let mut buf_reader = BufReader::new(&mut stream);
     let mut first_line = String::new();
-    buf_reader.read_line(&mut first_line).await?;
+    line_reader::read_line_limited_string(
+        &mut buf_reader,
+        &mut first_line,
+        line_reader::MAX_HEADER_LINE_SIZE,
+    )
+    .await?;
 
     if first_line.is_empty() {
         return Ok(()); // Client disconnected
@@ -1382,7 +1746,12 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
     let mut header_bytes = Vec::new();
     loop {
         let mut line = String::new();
-        let n = buf_reader.read_line(&mut line).await?;
+        let n = line_reader::read_line_limited_string(
+            &mut buf_reader,
+            &mut line,
+            line_reader::MAX_HEADER_LINE_SIZE,
+        )
+        .await?;
         if n == 0 || line.trim().is_empty() {
             break;
         }
@@ -1488,7 +1857,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                         host, port, e
                                     );
                                     audit::log_denied(
-                                        Some(&state.audit_log),
+                                        state.audit_log.as_ref(),
                                         audit::ProxyMode::ConnectIntercept,
                                         &audit::EventContext {
                                             route_id,
@@ -1514,14 +1883,24 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                     // the same connection.
                                     let mut buf_reader = BufReader::new(&mut stream);
                                     let mut retry_line = String::new();
-                                    buf_reader.read_line(&mut retry_line).await?;
+                                    line_reader::read_line_limited_string(
+                                        &mut buf_reader,
+                                        &mut retry_line,
+                                        line_reader::MAX_HEADER_LINE_SIZE,
+                                    )
+                                    .await?;
                                     if retry_line.is_empty() {
                                         return Ok(()); // client disconnected
                                     }
                                     let mut retry_headers = Vec::new();
                                     loop {
                                         let mut line = String::new();
-                                        let n = buf_reader.read_line(&mut line).await?;
+                                        let n = line_reader::read_line_limited_string(
+                                            &mut buf_reader,
+                                            &mut line,
+                                            line_reader::MAX_HEADER_LINE_SIZE,
+                                        )
+                                        .await?;
                                         if n == 0 || line.trim().is_empty() {
                                             break;
                                         }
@@ -1574,7 +1953,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                          section from the external proxy config or \
                                          wait for a future release";
                                     audit::log_denied(
-                                        Some(&state.audit_log),
+                                        state.audit_log.as_ref(),
                                         audit::ProxyMode::ConnectIntercept,
                                         &audit::EventContext {
                                             route_id,
@@ -1598,11 +1977,19 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                 None
                             };
 
+                        let requires_http1 = state.route_store.requires_http1(&host_port);
+                        if state.enable_h2 && requires_http1 {
+                            debug!(
+                                "tls_intercept: disabling h2 for {}:{}: AWS SigV4 or operation policy requires HTTP/1.1",
+                                host, port
+                            );
+                        }
                         let mut h2_enabled_for_target = state.enable_h2
+                            && !requires_http1
                             && !oauth_host_policy
                                 .as_ref()
                                 .is_some_and(|policy| policy.force_http1);
-                        let (tls_connector_h2, h2_connector_cache_key) = if state.enable_h2 {
+                        let (tls_connector_h2, h2_connector_cache_key) = if h2_enabled_for_target {
                             match tls_intercept::handle::select_h2_tls_connector_for_target(
                                 &state.route_store,
                                 &host,
@@ -1635,7 +2022,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                                 .get_or_probe(
                                     &host,
                                     port,
-                                    &state.filter,
+                                    &state.route_filter,
                                     &tls_connector_h2,
                                     upstream_proxy.as_ref(),
                                     &h2_connector_cache_key,
@@ -1655,8 +2042,8 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                             cert_cache: Arc::clone(cache),
                             tls_connector: &state.tls_connector,
                             tls_connector_h2: &tls_connector_h2,
-                            filter: &state.filter,
-                            audit_log: Some(&state.audit_log),
+                            filter: &state.route_filter,
+                            audit_log: state.audit_log.as_ref(),
                             upstream_proxy,
                             approval_backends: state.approval_backends.clone(),
                             credential_capture_backend: state.credential_capture_backend.clone(),
@@ -1674,7 +2061,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                             authority
                         );
                         audit::log_denied(
-                            Some(&state.audit_log),
+                            state.audit_log.as_ref(),
                             audit::ProxyMode::Connect,
                             &audit::EventContext {
                                 route_id,
@@ -1722,6 +2109,10 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             None
         };
 
+        // Interactive approval for CONNECT hosts not on the allowlist. Not
+        // applied to the chained external-proxy path (that upstream enforces).
+        let network_approval = state.network_approval();
+
         if let Some(ext_config) = use_external {
             external::handle_external_proxy(
                 first_line,
@@ -1731,7 +2122,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 &state.session_token,
                 state.config.require_auth,
                 ext_config,
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
             )
             .await
         } else if state.config.external_proxy.is_some() {
@@ -1739,11 +2130,41 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             // routing direct. Without this, bypassed hosts would inherit
             // connect::handle_connect()'s lenient auth (which tolerates
             // missing Proxy-Authorization for Node.js undici compat).
-            token::enforce_proxy_auth(
+            // A failed check answers with a 407 challenge (RFC 9110 section
+            // 15.5.8) so reactive clients can retry with credentials.
+            if let Err(e) = token::enforce_proxy_auth(
                 state.config.require_auth,
                 &header_bytes,
                 &state.session_token,
-            )?;
+            ) {
+                let authority = first_line.split_whitespace().nth(1).unwrap_or("");
+                let host_port = normalize_authority(authority);
+                let (host, port) = connect_target_from_normalized_authority(&host_port)
+                    .unwrap_or_else(|| (host_port.clone(), 443));
+                debug!(
+                    "Bypass CONNECT to {}:{} failed proxy auth: {}",
+                    host, port, e
+                );
+                audit::log_denied(
+                    state.audit_log.as_ref(),
+                    audit::ProxyMode::Connect,
+                    &audit::EventContext {
+                        auth_mechanism: Some(
+                            nono::undo::NetworkAuditAuthMechanism::ProxyAuthorization,
+                        ),
+                        auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Failed),
+                        denial_category: Some(
+                            nono::undo::NetworkAuditDenialCategory::AuthenticationFailed,
+                        ),
+                        ..audit::EventContext::default()
+                    },
+                    &host,
+                    port,
+                    "proxy auth missing or invalid",
+                );
+                connect::write_proxy_auth_challenge(&mut stream).await?;
+                return Ok(());
+            }
             connect::handle_connect(
                 first_line,
                 &mut stream,
@@ -1751,7 +2172,8 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 &state.session_token,
                 &header_bytes,
                 connect_auth_mode,
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
+                network_approval.as_ref(),
             )
             .await
         } else {
@@ -1762,7 +2184,8 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
                 &state.session_token,
                 &header_bytes,
                 connect_auth_mode,
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
+                network_approval.as_ref(),
             )
             .await
         }
@@ -1789,11 +2212,11 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
             credential_store: &state.credential_store,
             session_token: &state.session_token,
             require_auth: state.config.require_auth,
-            filter: &state.filter,
+            filter: &state.route_filter,
             tls_connector: &state.tls_connector,
             default_tls_config: &state.default_tls_config,
             upstream_pool: &state.upstream_pool,
-            audit_log: Some(&state.audit_log),
+            audit_log: state.audit_log.as_ref(),
             approval_backends: state.approval_backends.clone(),
             credential_capture_backend: state.credential_capture_backend.clone(),
         };
@@ -1805,7 +2228,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
         if !check.result.is_allowed() {
             let reason = check.result.reason();
             audit::log_denied(
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
                 audit::ProxyMode::Connect,
                 &audit::EventContext {
                     denial_category: Some(nono::undo::NetworkAuditDenialCategory::HostDenied),
@@ -1836,10 +2259,13 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, state: &ProxyState
 ///
 /// Steps:
 /// 1. Enforce `Proxy-Authorization` (same session-token gate as CONNECT /
-///    reverse). On failure: 407 + audit denial, matching the reverse path's
+///    reverse), honouring `require_auth` so `--no-auth` exempts this path too.
+///    On failure: 407 + audit denial, matching the reverse path's
 ///    no-credential branch.
-/// 2. Parse host+port from the absolute URL and run the host filter. On deny:
-///    403 + `HostDenied` audit event, mirroring the no-routes inline `else`.
+/// 2. Parse host+port from the absolute URL and run the host filter. A plain
+///    allowlist miss consults the network approval backend, as CONNECT does
+///    (not when chaining through the external proxy). On deny: 403 + audit
+///    event (`HostDenied`, or `ApproveDenied` for a refused approval).
 /// 3. Rewrite the request line to origin-form and strip hop-by-hop proxy
 ///    headers, then forward via the shared L7 pipeline using the
 ///    DNS-rebinding-safe resolved addresses (or the external proxy chain).
@@ -1864,14 +2290,26 @@ async fn handle_forward_http(
 ) -> Result<()> {
     // 1. Proxy-Authorization gate — identical to the reverse-proxy
     //    no-credential branch: 407 on missing/invalid auth, with an audit
-    //    denial recording the authentication failure. No auth bypass.
-    if let Err(e) = token::validate_proxy_auth(header_bytes, &state.session_token) {
+    //    denial recording the authentication failure.
+    //
+    //    Routed through `enforce_proxy_auth` so the `require_auth` toggle is
+    //    honoured here exactly as it is on the CONNECT and reverse paths.
+    //    Without it, `nono proxy --no-auth` still answered plain-HTTP forward
+    //    requests with 407 while accepting CONNECT tunnels, splitting
+    //    behaviour by scheme (see issue #1666: `apt-get` over `http://`
+    //    failed where `apk` over HTTPS succeeded). With auth disabled the
+    //    host filter below remains the authoritative trust boundary.
+    if let Err(e) = token::enforce_proxy_auth(
+        state.config.require_auth,
+        header_bytes,
+        &state.session_token,
+    ) {
         // Parse the target host for the audit record where possible; fall
         // back to a placeholder so a malformed line still audits.
         let (host, port) =
             parse_non_connect_target(first_line).unwrap_or_else(|_| ("unknown".to_string(), 0));
         audit::log_denied(
-            Some(&state.audit_log),
+            state.audit_log.as_ref(),
             audit::ProxyMode::Reverse,
             &audit::EventContext {
                 auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::ProxyAuthorization),
@@ -1912,11 +2350,11 @@ async fn handle_forward_http(
             credential_store: &state.credential_store,
             session_token: &state.session_token,
             require_auth: state.config.require_auth,
-            filter: &state.filter,
+            filter: &state.route_filter,
             tls_connector: &state.tls_connector,
             default_tls_config: &state.default_tls_config,
             upstream_pool: &state.upstream_pool,
-            audit_log: Some(&state.audit_log),
+            audit_log: state.audit_log.as_ref(),
             approval_backends: state.approval_backends.clone(),
             credential_capture_backend: state.credential_capture_backend.clone(),
         };
@@ -1924,28 +2362,65 @@ async fn handle_forward_http(
             .await;
     }
 
+    // Chained through the external/enterprise proxy unless this is a bypass
+    // host. Decided up front because approval is not offered on the chained
+    // path, mirroring CONNECT (`external::handle_external_proxy`).
+    let chain_external =
+        state.config.external_proxy.is_some() && !state.bypass_matcher.matches(&host);
+
     let check = state.filter.check_host(&host, port).await?;
-    if !check.result.is_allowed() {
-        let reason = check.result.reason();
-        audit::log_denied(
-            Some(&state.audit_log),
+
+    // A plain allowlist miss may still proceed if the operator approves the
+    // host (or approved it earlier this session), exactly as on the CONNECT
+    // path; see `connect::authorize_host`. Approval is not offered when
+    // chaining through the external proxy.
+    let network_approval = if chain_external {
+        None
+    } else {
+        state.network_approval()
+    };
+    let (resolved_addrs, approved_backend) = match connect::authorize_host(
+        audit::ProxyMode::Reverse,
+        &host,
+        port,
+        check,
+        network_approval.as_ref(),
+        &state.filter,
+        state.audit_log.as_ref(),
+    )
+    .await?
+    {
+        connect::HostAuthorization::Authorized {
+            addrs,
+            approval_backend,
+        } => (addrs, approval_backend),
+        connect::HostAuthorization::Denied { reason } => {
+            let sanitised = reason.replace(['\r', '\n'], " ");
+            let response = format!("HTTP/1.1 403 Forbidden: {}\r\n\r\n", sanitised);
+            stream.write_all(response.as_bytes()).await?;
+            return Ok(());
+        }
+    };
+    if let Some(backend) = approved_backend.as_deref() {
+        // Host was authorized by a runtime approval decision, not the static
+        // allowlist — record it as such, with the deciding backend. Per-request
+        // L7 events follow from forward_request.
+        audit::log_host_approval(
+            state.audit_log.as_ref(),
             audit::ProxyMode::Reverse,
             &audit::EventContext {
-                denial_category: Some(nono::undo::NetworkAuditDenialCategory::HostDenied),
+                approval_backend: Some(backend),
                 ..audit::EventContext::default()
             },
             &host,
             port,
-            &reason,
+            nono::undo::NetworkAuditDecision::ApproveGranted,
+            None,
         );
-        let sanitised = reason.replace(['\r', '\n'], " ");
-        let response = format!("HTTP/1.1 403 Forbidden: {}\r\n\r\n", sanitised);
-        stream.write_all(response.as_bytes()).await?;
-        return Ok(());
     }
 
-    // 3. Build the origin-form request bytes: rewritten request line +
-    //    proxy-header-stripped header block + terminating CRLF.
+    // Build the origin-form request line and extract method + path so the
+    // endpoint-policy gate below can evaluate the L7 rules.
     let origin_line = rewrite_absolute_to_origin_form(first_line)?;
     let inbound_path = origin_line
         .split_whitespace()
@@ -1958,6 +2433,24 @@ async fn handle_forward_http(
         .unwrap_or("GET")
         .to_string();
 
+    // 2b. Endpoint-policy gate. The host filter authorizes the HOST; endpoint
+    //     rules configured on routes for that host restrict which method+path
+    //     combinations may pass. The CONNECT-intercept path enforces them via
+    //     `select_intercept_route`; without the same gate here every
+    //     plain-HTTP request to an allowed host would bypass the rules
+    //     entirely (issue #2174).
+    if enforce_forward_http_endpoint_rules(state, &host, port, &method, &inbound_path).await {
+        reverse::send_error_generic(stream, 403, "Forbidden").await?;
+        return Ok(());
+    }
+
+    // 3. Read the request body before building upstream headers so chunked
+    //    framing can be decoded and re-written with Content-Length.
+    let body = match reverse::read_request_body(stream, header_bytes, buffered).await? {
+        Some(body) => body,
+        None => return Ok(()), // send_error already written (e.g. 413 / 400)
+    };
+
     // Target matches a route's upstream (not nono's own port, handled above) —
     // redeem any phantom nonce before forwarding, as CONNECT already does.
     let host_port = crate::route::format_host_port(&host, port);
@@ -1965,37 +2458,44 @@ async fn handle_forward_http(
         .route_store
         .lookup_by_upstream(&host_port)
         .map(|(prefix, _)| prefix.to_string());
+    let redeemable = matched_route.as_ref().and_then(|prefix| {
+        Some((
+            prefix,
+            shared_redeem_phantoms(&state.route_store, &host_port)?,
+        ))
+    });
     let (filtered_headers, credential_redeemed) =
-        match (&matched_route, state.nonce_resolver.as_deref()) {
-            (Some(prefix), Some(resolver)) => {
+        match (&redeemable, state.nonce_resolver.as_deref()) {
+            (Some((prefix, redeem_phantoms)), Some(resolver)) => {
                 debug!(
                     "forward-http: absolute-form target {} matches route '{}' upstream; \
                  redeeming phantom headers before forwarding",
                     host_port, prefix
                 );
                 let consumer = format!("proxy.{prefix}");
-                strip_and_redeem_proxy_headers(header_bytes, &consumer, resolver)
+                strip_and_redeem_proxy_headers(header_bytes, &consumer, redeem_phantoms, resolver)
             }
             _ => (strip_proxy_headers(header_bytes), false),
         };
-    let mut request_bytes = Vec::with_capacity(origin_line.len() + filtered_headers.len() + 2);
+
+    let mut request_bytes = Vec::with_capacity(origin_line.len() + filtered_headers.len() + 64);
     request_bytes.extend_from_slice(origin_line.as_bytes());
     request_bytes.extend_from_slice(&filtered_headers);
+    // One request per inbound connection: ask the upstream to close after the
+    // response so the EOF-delimited relay ends when the response does.
+    request_bytes.extend_from_slice(b"Connection: close\r\n");
+    // Always re-frame when the client declared a body (CL or chunked TE),
+    // including empty bodies — otherwise upstreams may answer 411 or hang.
+    if reverse::should_reframe_with_content_length(header_bytes) {
+        request_bytes.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    }
     request_bytes.extend_from_slice(b"\r\n");
-
-    // Read the request body honoring Content-Length. `buffered` holds any
-    // bytes the BufReader already read past the header terminator.
-    let content_length = reverse::extract_content_length(header_bytes);
-    let body = match reverse::read_request_body(stream, content_length, buffered).await? {
-        Some(body) => body,
-        None => return Ok(()), // send_error already written (e.g. 413)
-    };
 
     // 4. Choose the upstream strategy: chain through the external/enterprise
     //    proxy when configured (unless the host is a bypass host), else
     //    connect directly to the resolved addresses (DNS-rebinding-safe).
     let ext_proxy_addr = match state.config.external_proxy.as_ref() {
-        Some(ext) if !(state.bypass_matcher.matches(&host)) => {
+        Some(ext) if chain_external => {
             // Mirror the CONNECT/intercept paths: external proxy auth is
             // configured-but-unimplemented, so fail loudly rather than
             // silently connecting unauthenticated.
@@ -2004,7 +2504,7 @@ async fn handle_forward_http(
                      implemented; remove the auth section from the external proxy \
                      config or wait for a future release";
                 audit::log_denied(
-                    Some(&state.audit_log),
+                    state.audit_log.as_ref(),
                     audit::ProxyMode::Reverse,
                     &audit::EventContext {
                         denial_category: Some(
@@ -2031,7 +2531,7 @@ async fn handle_forward_http(
             proxy_auth_header: None,
         },
         None => UpstreamStrategy::Direct {
-            resolved_addrs: &check.resolved_addrs,
+            resolved_addrs: &resolved_addrs,
         },
     };
 
@@ -2046,13 +2546,14 @@ async fn handle_forward_http(
     };
 
     let audit_ctx = AuditCtx {
-        log: Some(&state.audit_log),
+        log: state.audit_log.as_ref(),
         mode: audit::ProxyMode::Reverse,
         event_ctx: audit::EventContext {
             route_id: matched_route.as_deref(),
             auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::ProxyAuthorization),
             auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Succeeded),
             managed_credential_active: Some(credential_redeemed),
+            approval_backend: approved_backend.as_deref(),
             ..audit::EventContext::default()
         },
         target: &host,
@@ -2060,12 +2561,20 @@ async fn handle_forward_http(
         path: &inbound_path,
     };
 
-    match forward::forward_request(stream, &request_bytes, &body, upstream, audit_ctx).await {
+    match forward::forward_request_closing_inbound(
+        stream,
+        &request_bytes,
+        &body,
+        upstream,
+        audit_ctx,
+    )
+    .await
+    {
         Ok(_status) => Ok(()),
         Err(e) => {
             warn!("forward-http upstream connection failed: {}", e);
             audit::log_denied(
-                Some(&state.audit_log),
+                state.audit_log.as_ref(),
                 audit::ProxyMode::Reverse,
                 &audit::EventContext {
                     denial_category: Some(
@@ -2086,9 +2595,399 @@ async fn handle_forward_http(
     }
 }
 
+/// Audit an endpoint-policy denial on the plain-HTTP forward path.
+async fn log_forward_endpoint_denial(
+    state: &ProxyState,
+    host: &str,
+    port: u16,
+    route_id: Option<&str>,
+    reason: &str,
+) {
+    warn!("forward-http: {}", reason);
+    audit::log_denied(
+        state.audit_log.as_ref(),
+        audit::ProxyMode::Reverse,
+        &audit::EventContext {
+            route_id,
+            denial_category: Some(nono::undo::NetworkAuditDenialCategory::EndpointPolicy),
+            ..audit::EventContext::default()
+        },
+        host,
+        port,
+        reason,
+    );
+}
+
+/// Evaluate the endpoint rules configured on routes matching an absolute-form
+/// forward target, mirroring `select_intercept_route`'s authorization
+/// semantics (without credential selection, approval workflows, or rate
+/// limiting — the forward path is a transparent proxy that never injects a
+/// managed credential).
+///
+/// Returns `true` when the request must be denied (the caller responds 403);
+/// `false` when it may proceed.
+async fn enforce_forward_http_endpoint_rules(
+    state: &ProxyState,
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+) -> bool {
+    let candidates = state
+        .route_store
+        .lookup_forward_endpoint_candidates(host, port);
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut has_endpoint_only_route = false;
+    let mut endpoint_authorized = false;
+    let mut ambiguous_path_refused = false;
+    for (prefix, route) in &candidates {
+        if route.endpoint_policy.allows_all_without_l7() {
+            // Catch-all route for this host: no L7 constraint.
+            continue;
+        }
+        match route.endpoint_policy.evaluate(method, path) {
+            EndpointPolicyOutcome::Allow { .. } => {
+                endpoint_authorized = true;
+            }
+            EndpointPolicyOutcome::Approve { rule_label, .. } => {
+                // Approval workflows have no client surface on the
+                // plain-HTTP forward path; fail closed.
+                let reason = format!(
+                    "endpoint rule {} requires approval, which is not supported \
+                     on the plain-HTTP forward path: {} {} on {}:{}",
+                    rule_label, method, path, host, port
+                );
+                log_forward_endpoint_denial(state, host, port, Some(prefix), &reason).await;
+                return true;
+            }
+            EndpointPolicyOutcome::Deny { reason, rule_label } => {
+                // Legacy `endpoint_rules` allow-lists compile to a
+                // non-explicit default-deny policy: a non-matching route
+                // simply does not authorize the request. It must not
+                // hard-deny on its own — mirror `select_intercept_route` by
+                // letting credential-less (`_ep_`) routes gate the request
+                // via the post-loop check, and dropping managed-credential
+                // routes (another candidate may still authorize).
+                if !route.endpoint_policy.is_explicit() {
+                    if !route.requires_managed_credential {
+                        has_endpoint_only_route = true;
+                        ambiguous_path_refused |=
+                            rule_label == crate::config::AMBIGUOUS_PATH_RULE_LABEL;
+                    }
+                    continue;
+                }
+                let reason = reason.map_or_else(
+                    || format!("endpoint denied by policy ({})", rule_label),
+                    std::string::ToString::to_string,
+                );
+                log_forward_endpoint_denial(state, host, port, Some(prefix), &reason).await;
+                return true;
+            }
+        }
+    }
+
+    // A credential catch-all must not be shadowed by an endpoint-only route
+    // that gates this host but did not authorize the request (mirrors
+    // `select_intercept_route`).
+    if has_endpoint_only_route && !endpoint_authorized {
+        let reason = format!(
+            "endpoint rules denied {} {}: {} on {}:{}",
+            method,
+            path,
+            crate::config::endpoint_rules_denial_cause(ambiguous_path_refused),
+            host,
+            port
+        );
+        log_forward_endpoint_denial(state, host, port, None, &reason).await;
+        return true;
+    }
+
+    false
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    /// Mock origin that records each full request head it receives.
+    async fn spawn_recording_upstream() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heads_handle = std::sync::Arc::clone(&heads);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let heads_handle = std::sync::Arc::clone(&heads_handle);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        heads_handle
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    }
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("127.0.0.1:{}", addr.port()), heads)
+    }
+
+    /// End to end: a route with `phantom_format` accepts only the rendered
+    /// phantom, swaps in the real credential, and never forwards the phantom.
+    #[tokio::test]
+    async fn test_phantom_format_reverse_route_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("secret");
+        std::fs::write(&secret_path, "real-upstream-secret").unwrap();
+
+        let (upstream, heads) = spawn_recording_upstream().await;
+        let token = "c".repeat(64);
+        let mut route = declarative_route(&format!("http://{upstream}"));
+        route.credential_key = Some(format!("file://{}", secret_path.display()));
+        route.credential_format = Some("Bearer {}".to_string());
+        route.phantom_format = Some("ghp_{}".to_string());
+        route.env_var = Some("GH_TOKEN".to_string());
+        let config = ProxyConfig {
+            routes: vec![route],
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            session_token: Some(Zeroizing::new(token.clone())),
+            ..Default::default()
+        };
+        let handle = start(config.clone()).await.unwrap();
+
+        let vars = handle.credential_env_vars(&config);
+        assert!(vars.contains(&("GH_TOKEN".to_string(), format!("ghp_{token}"))));
+
+        let request = |auth: &str| {
+            format!(
+                "GET /svc/x HTTP/1.1\r\nHost: h\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n"
+            )
+        };
+
+        // The bare session token and a wrong body are rejected.
+        for bad in [
+            format!("Bearer {token}"),
+            format!("Bearer ghp_{}", "d".repeat(64)),
+        ] {
+            let resp = send_raw_request(handle.port, request(&bad).as_bytes()).await;
+            assert!(resp.starts_with("HTTP/1.1 401"), "{bad}: {resp:?}");
+        }
+        assert!(
+            heads.lock().unwrap().is_empty(),
+            "rejected requests must not reach upstream"
+        );
+
+        // The rendered phantom is accepted and swapped for the real credential.
+        let resp = send_raw_request(
+            handle.port,
+            request(&format!("Bearer ghp_{token}")).as_bytes(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        let seen = heads.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("Bearer real-upstream-secret"),
+            "{}",
+            seen[0]
+        );
+        assert!(!seen[0].contains(&token), "phantom must not be forwarded");
+
+        // No audit event or response carries the token.
+        let events = format!("{:?}", handle.drain_audit_events());
+        assert!(!events.contains(&token));
+
+        handle.shutdown();
+    }
+
+    /// Regression: a route without `phantom_format` keeps requiring the bare token.
+    #[tokio::test]
+    async fn test_unformatted_reverse_route_still_requires_bare_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("secret");
+        std::fs::write(&secret_path, "real-upstream-secret").unwrap();
+
+        let (upstream, heads) = spawn_recording_upstream().await;
+        let token = "e".repeat(64);
+        let mut route = declarative_route(&format!("http://{upstream}"));
+        route.credential_key = Some(format!("file://{}", secret_path.display()));
+        route.credential_format = Some("Bearer {}".to_string());
+        let config = ProxyConfig {
+            routes: vec![route],
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            session_token: Some(Zeroizing::new(token.clone())),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let request = |auth: &str| {
+            format!(
+                "GET /svc/x HTTP/1.1\r\nHost: h\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let resp = send_raw_request(
+            handle.port,
+            request(&format!("Bearer ghp_{token}")).as_bytes(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp:?}");
+        let resp =
+            send_raw_request(handle.port, request(&format!("Bearer {token}")).as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:?}");
+        assert_eq!(heads.lock().unwrap().len(), 1);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_start_rejects_invalid_phantom_format() {
+        let mut route = declarative_route("https://api.example.com");
+        route.credential_key = Some("env://NONO_TEST_MISSING".to_string());
+        route.phantom_format = Some("Bearer {}".to_string());
+        let config = ProxyConfig {
+            routes: vec![route],
+            ..Default::default()
+        };
+        assert!(start(config).await.is_err());
+    }
+
+    fn phantom_route(
+        prefix: &str,
+        env_var: Option<&str>,
+        phantom_format: Option<&str>,
+    ) -> crate::config::RouteConfig {
+        crate::config::RouteConfig {
+            prefix: prefix.to_string(),
+            upstream: "https://api.example.com".to_string(),
+            credential_key: Some("env://CRED".to_string()),
+            env_var: env_var.map(str::to_string),
+            phantom_format: phantom_format.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn handle_with_token(loaded: &[&str]) -> ProxyHandle {
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        ProxyHandle {
+            listener_attach: None,
+            port: 12345,
+            token: Zeroizing::new("tok".to_string()),
+            audit_log: Some(audit::new_audit_log()),
+            shutdown_tx,
+            loaded_routes: loaded.iter().map(|s| s.to_string()).collect(),
+            no_proxy_hosts: Vec::new(),
+            managed_loopback_upstream: false,
+            canonical_no_proxy_hosts: Vec::new(),
+            intercept_ca_path: None,
+            intercept_ca_env_vars: crate::config::default_intercept_ca_env_vars(),
+            diagnostics: vec![],
+        }
+    }
+
+    #[test]
+    fn test_phantom_format_env_vars() {
+        let handle = handle_with_token(&["gh", "oa"]);
+        let config = ProxyConfig {
+            routes: vec![
+                phantom_route("gh", Some("GH_TOKEN"), Some("ghp_{}")),
+                phantom_route("oa", Some("OA_KEY"), None),
+            ],
+            ..Default::default()
+        };
+        let vars = handle.credential_env_vars(&config);
+        let get = |k: &str| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("GH_TOKEN"), Some("ghp_tok"));
+        assert_eq!(get("OA_KEY"), Some("tok"));
+
+        // A route whose credential did not load gets no phantom.
+        let handle = handle_with_token(&[]);
+        assert!(
+            handle
+                .credential_env_vars(&config)
+                .iter()
+                .all(|(k, _)| k.ends_with("_BASE_URL"))
+        );
+    }
+
+    #[test]
+    fn test_phantom_format_derived_env_name() {
+        let handle = handle_with_token(&["gh"]);
+        let mut route = phantom_route("gh", None, Some("ghp_{}"));
+        route.credential_key = Some("gh_token".to_string());
+        let config = ProxyConfig {
+            routes: vec![route],
+            ..Default::default()
+        };
+        let vars = handle.credential_env_vars(&config);
+        assert!(vars.contains(&("GH_TOKEN".to_string(), "ghp_tok".to_string())));
+    }
+
+    #[test]
+    fn test_validate_phantom_formats() {
+        let ca = crate::config::default_intercept_ca_env_vars();
+        let ok = |routes: Vec<crate::config::RouteConfig>| validate_phantom_formats(&routes, &ca);
+
+        // Same env var with identical formats (or none) is allowed.
+        assert!(
+            ok(vec![
+                phantom_route("a", Some("X_TOKEN"), Some("ghp_{}")),
+                phantom_route("b", Some("X_TOKEN"), Some("ghp_{}")),
+            ])
+            .is_ok()
+        );
+        assert!(
+            ok(vec![
+                phantom_route("a", Some("X_TOKEN"), None),
+                phantom_route("b", Some("X_TOKEN"), None),
+            ])
+            .is_ok()
+        );
+        // Differing formats on one env var are ambiguous.
+        assert!(
+            ok(vec![
+                phantom_route("a", Some("X_TOKEN"), Some("ghp_{}")),
+                phantom_route("b", Some("X_TOKEN"), Some("gho_{}")),
+            ])
+            .is_err()
+        );
+        assert!(
+            ok(vec![
+                phantom_route("a", Some("X_TOKEN"), Some("ghp_{}")),
+                phantom_route("b", Some("X_TOKEN"), None),
+            ])
+            .is_err()
+        );
+        // Reserved env vars.
+        for name in [
+            "NONO_PROXY_TOKEN",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "NODE_USE_ENV_PROXY",
+            "SSL_CERT_FILE",
+            "OTHER_BASE_URL",
+        ] {
+            let routes = vec![
+                phantom_route("a", Some(name), Some("ghp_{}")),
+                phantom_route("other", Some("OTHER_KEY"), None),
+            ];
+            assert!(ok(routes).is_err(), "{name}");
+        }
+        // No derivable env var (URI key, no env_var) leaves a formatted route dead.
+        let mut uri = phantom_route("a", None, Some("ghp_{}"));
+        uri.credential_key = Some("op://v/i/f".to_string());
+        assert!(ok(vec![uri]).is_err());
+        // Unformatted routes keep today's behavior.
+        assert!(ok(vec![phantom_route("a", Some("HTTPS_PROXY"), None)]).is_ok());
+    }
     use super::*;
     use tokio::io::AsyncReadExt;
 
@@ -2110,6 +3009,929 @@ mod tests {
                 ))
             }
         }
+    }
+
+    /// Exercise CONNECT dispatch, ALPN, and the existing HTTP/1.1 signing path
+    /// against an upstream that would otherwise permit h2.
+    #[test]
+    fn aws_intercept_falls_back_to_http1_and_signs_request() {
+        use base64::Engine;
+        use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let _lock = crate::test_env::ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let empty_profile = dir.path().join("aws-empty");
+        std::fs::write(&empty_profile, "").unwrap();
+
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            ("AWS_SESSION_TOKEN", "fake-session-token"),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_CONFIG_FILE", empty_profile.to_str().unwrap()),
+            (
+                "AWS_SHARED_CREDENTIALS_FILE",
+                empty_profile.to_str().unwrap(),
+            ),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+        ]);
+
+        // Hold the environment lock until the runtime and guard are dropped.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let ca = Arc::new(EphemeralCa::generate().unwrap());
+                let cache = Arc::new(CertCache::new(Arc::clone(&ca)));
+                let acceptor = tokio_rustls::TlsAcceptor::from(
+                    tls_intercept::acceptor::build_server_config(cache, true).unwrap(),
+                );
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let upstream_port = listener.local_addr().unwrap().port();
+                let body = br#"{"messages":[{"text":"hi"}]}"#;
+
+                let upstream = tokio::spawn(async move {
+                    // A pre-flight h2 probe would consume this connection and
+                    // fail the HTTP/1.1 assertion, so this also checks probe suppression.
+                    let (sock, _) = listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(sock).await.unwrap();
+                    assert_ne!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+
+                    let mut request = Vec::new();
+                    let header_end = loop {
+                        let mut byte = [0];
+                        tls.read_exact(&mut byte).await.unwrap();
+                        request.push(byte[0]);
+                        if request.ends_with(b"\r\n\r\n") {
+                            break request.len();
+                        }
+                        assert!(request.len() < 16384);
+                    };
+
+                    let mut received_body = vec![0; body.len()];
+                    tls.read_exact(&mut received_body).await.unwrap();
+                    assert_eq!(received_body, body);
+
+                    let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
+                    assert!(headers.starts_with("POST /model/test/converse HTTP/1.1\r\n"));
+                    assert!(headers.contains("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"));
+                    assert!(headers.contains("/us-east-1/bedrock/aws4_request"));
+                    assert!(!headers.contains("agent-signature"));
+
+                    let lower = headers.to_ascii_lowercase();
+                    let body_hash: String = Sha256::digest(body)
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect();
+                    assert!(lower.contains(&format!("x-amz-content-sha256: {body_hash}")));
+                    assert!(lower.contains("x-amz-security-token: fake-session-token"));
+                    assert!(!lower.contains("proxy-authorization"));
+
+                    tls.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                    tls.shutdown().await.unwrap();
+                });
+
+                let ca_file = dir.path().join("upstream-ca.pem");
+                std::fs::write(&ca_file, ca.cert_pem()).unwrap();
+                let route = serde_json::from_value(serde_json::json!({
+                    "prefix": "aws",
+                    "upstream": format!("https://localhost:{upstream_port}"),
+                    "aws_auth": {"region": "us-east-1", "service": "bedrock"},
+                    "tls_ca": ca_file,
+                    "endpoint_rules": [{"method": "POST", "path": "/model/**"}]
+                }))
+                .unwrap();
+
+                let handle = start(ProxyConfig {
+                    routes: vec![route],
+                    enable_h2: true,
+                    intercept_ca_dir: Some(dir.path().to_path_buf()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+                let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+                    .await
+                    .unwrap();
+                let auth = base64::engine::general_purpose::STANDARD
+                    .encode(format!("nono:{}", handle.token.as_str()));
+                sock.write_all(
+                    format!(
+                        "CONNECT localhost:{upstream_port} HTTP/1.1\r\nHost: localhost:{upstream_port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    sock.read_exact(&mut byte).await.unwrap();
+                    response.push(byte[0]);
+                    assert!(response.len() < 16384);
+                }
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+
+                let bundle = std::fs::read(handle.intercept_ca_path().unwrap()).unwrap();
+                let mut roots = rustls::RootCertStore::empty();
+                for cert in CertificateDer::pem_slice_iter(&bundle) {
+                    roots.add(cert.unwrap()).unwrap();
+                }
+
+                let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                client.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+                    .connect(ServerName::try_from("localhost").unwrap(), sock)
+                    .await
+                    .unwrap();
+                assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"http/1.1".as_slice()));
+
+                tls.write_all(
+                    format!(
+                        "POST /model/test/converse HTTP/1.1\r\nHost: localhost:{upstream_port}\r\nAuthorization: agent-signature\r\nX-Amz-Date: agent-signature\r\nX-Amz-Content-Sha256: agent-signature\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                tls.write_all(body).await.unwrap();
+
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    tls.read_exact(&mut byte).await.unwrap();
+                    response.push(byte[0]);
+                    assert!(response.len() < 16384);
+                }
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+
+                let mut response_body = [0; 2];
+                tls.read_exact(&mut response_body).await.unwrap();
+                assert_eq!(&response_body, b"ok");
+
+                upstream.await.unwrap();
+                handle.shutdown();
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    enum AwsStep {
+        Send(Vec<u8>),
+        /// Read from the client side until the bytes seen so far contain this.
+        ExpectRead(&'static [u8]),
+    }
+
+    struct AwsCaseResult {
+        /// Raw bytes the client read back from the proxy.
+        client: Vec<u8>,
+        /// Raw request (head and body) the upstream received, if any.
+        upstream: Option<Vec<u8>>,
+    }
+
+    /// Run one request through the CONNECT-intercept AWS path against a mock
+    /// upstream. `steps` gets the upstream port for the Host header.
+    fn run_aws_case(
+        endpoint_policy: serde_json::Value,
+        steps: impl FnOnce(u16) -> Vec<AwsStep>,
+    ) -> AwsCaseResult {
+        run_aws_case_with_routes(endpoint_policy, |_, _| Vec::new(), steps)
+    }
+
+    /// Like [`run_aws_case`] with extra routes on the same upstream. The
+    /// closure gets the upstream port and the upstream CA file path.
+    fn run_aws_case_with_routes(
+        endpoint_policy: serde_json::Value,
+        extra_routes: impl FnOnce(u16, &std::path::Path) -> Vec<serde_json::Value>,
+        steps: impl FnOnce(u16) -> Vec<AwsStep>,
+    ) -> AwsCaseResult {
+        run_aws_case_at("localhost", true, endpoint_policy, extra_routes, steps)
+    }
+
+    /// Like [`run_aws_case_with_routes`] with the upstream at `host` (mapped to
+    /// the local mock upstream) and, when `aws_auth` is false, a
+    /// credential-free main route.
+    fn run_aws_case_at(
+        host: &str,
+        aws_auth: bool,
+        endpoint_policy: serde_json::Value,
+        extra_routes: impl FnOnce(u16, &std::path::Path) -> Vec<serde_json::Value>,
+        steps: impl FnOnce(u16) -> Vec<AwsStep>,
+    ) -> AwsCaseResult {
+        use base64::Engine;
+        use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let _lock = crate::test_env::ENV_LOCK.lock().unwrap();
+        crate::filter::TEST_HOSTS
+            .lock()
+            .unwrap()
+            .push((host.to_string(), std::net::Ipv4Addr::LOCALHOST.into()));
+        let dir = tempfile::tempdir().unwrap();
+        let empty_profile = dir.path().join("aws-empty");
+        std::fs::write(&empty_profile, "").unwrap();
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            ("AWS_SESSION_TOKEN", "fake-session-token"),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_CONFIG_FILE", empty_profile.to_str().unwrap()),
+            (
+                "AWS_SHARED_CREDENTIALS_FILE",
+                empty_profile.to_str().unwrap(),
+            ),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+        ]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let ca = Arc::new(EphemeralCa::generate().unwrap());
+                let cache = Arc::new(CertCache::new(Arc::clone(&ca)));
+                let acceptor = tokio_rustls::TlsAcceptor::from(
+                    tls_intercept::acceptor::build_server_config(cache, true).unwrap(),
+                );
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let upstream_port = listener.local_addr().unwrap().port();
+
+                let captured: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let captured_task = Arc::clone(&captured);
+                let upstream = tokio::spawn(async move {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    let mut tls = acceptor.accept(sock).await.unwrap();
+                    let mut request = Vec::new();
+                    let header_end = loop {
+                        let mut byte = [0];
+                        tls.read_exact(&mut byte).await.unwrap();
+                        request.push(byte[0]);
+                        if request.ends_with(b"\r\n\r\n") {
+                            break request.len();
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                    let mut body = vec![0; len];
+                    tls.read_exact(&mut body).await.unwrap();
+                    request.extend_from_slice(&body);
+                    // Whatever else the proxy sent counts as forwarded too.
+                    let mut extra = Vec::new();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        tls.read_buf(&mut extra),
+                    )
+                    .await;
+                    request.extend_from_slice(&extra);
+                    *captured_task.lock().unwrap() = Some(request);
+                    tls.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                    tls.shutdown().await.unwrap();
+                });
+
+                let ca_file = dir.path().join("upstream-ca.pem");
+                std::fs::write(&ca_file, ca.cert_pem()).unwrap();
+                let mut route = serde_json::json!({
+                    "prefix": "aws",
+                    "upstream": format!("https://{host}:{upstream_port}"),
+                    "aws_auth": {"region": "us-east-1", "service": "ssm"},
+                    "tls_ca": ca_file,
+                });
+                if !aws_auth {
+                    route.as_object_mut().unwrap().remove("aws_auth");
+                }
+                if endpoint_policy.is_null() {
+                    // Legacy allow-list: non-explicit, so a miss lets other
+                    // routes on this host handle the request.
+                    route["endpoint_rules"] =
+                        serde_json::json!([{"method": "GET", "path": "/never"}]);
+                } else {
+                    route["endpoint_policy"] = endpoint_policy;
+                }
+                let route = serde_json::from_value(route).unwrap();
+                let mut routes = vec![route];
+                for extra in extra_routes(upstream_port, &ca_file) {
+                    routes.push(serde_json::from_value(extra).unwrap());
+                }
+                let handle = start(ProxyConfig {
+                    routes,
+                    enable_h2: true,
+                    intercept_ca_dir: Some(dir.path().to_path_buf()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+                let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+                    .await
+                    .unwrap();
+                let auth = base64::engine::general_purpose::STANDARD
+                    .encode(format!("nono:{}", handle.token.as_str()));
+                sock.write_all(
+                    format!(
+                        "CONNECT {host}:{upstream_port} HTTP/1.1\r\nHost: {host}:{upstream_port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    sock.read_exact(&mut byte).await.unwrap();
+                    response.push(byte[0]);
+                }
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+
+                let bundle = std::fs::read(handle.intercept_ca_path().unwrap()).unwrap();
+                let mut roots = rustls::RootCertStore::empty();
+                for cert in CertificateDer::pem_slice_iter(&bundle) {
+                    roots.add(cert.unwrap()).unwrap();
+                }
+                let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                client.alpn_protocols = vec![b"http/1.1".to_vec()];
+                let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+                    .connect(ServerName::try_from(host.to_string()).unwrap(), sock)
+                    .await
+                    .unwrap();
+
+                let mut seen = Vec::new();
+                for step in steps(upstream_port) {
+                    match step {
+                        AwsStep::Send(bytes) => {
+                            tls.write_all(&bytes).await.unwrap();
+                            tls.flush().await.unwrap();
+                        }
+                        AwsStep::ExpectRead(needle) => {
+                            while !seen.windows(needle.len()).any(|w| w == needle) {
+                                let mut buf = [0u8; 1024];
+                                let n = tls.read(&mut buf).await.unwrap();
+                                assert!(n > 0, "closed before {:?}", String::from_utf8_lossy(needle));
+                                seen.extend_from_slice(&buf[..n]);
+                            }
+                        }
+                    }
+                }
+                let mut rest = Vec::new();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    tls.read_to_end(&mut rest),
+                )
+                .await;
+                seen.extend_from_slice(&rest);
+
+                // Let an in-flight upstream finish capturing before aborting.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                upstream.abort();
+                handle.shutdown();
+                let upstream = captured.lock().unwrap().clone();
+                AwsCaseResult {
+                    client: seen,
+                    upstream,
+                }
+            })
+            .await
+            .unwrap()
+        })
+    }
+
+    fn allow_ops_policy(ops: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "default": {"decision": "deny"},
+            "allow": [{"method": "POST", "path": "/", "operations": ops}]
+        })
+    }
+
+    fn json_request(port: u16, target: &str, body: &[u8], extra: &str) -> Vec<u8> {
+        let mut req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-amz-json-1.1\r\nX-Amz-Target: {target}\r\nAuthorization: agent-signature\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(body);
+        req
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Split an upstream capture into (lowercased head, body).
+    fn split_capture(raw: &[u8]) -> (String, Vec<u8>) {
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        (
+            String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase(),
+            raw[end..].to_vec(),
+        )
+    }
+
+    fn assert_signed_body(head: &str, body: &[u8]) {
+        assert!(head.contains(&format!("x-amz-content-sha256: {}", sha256_hex(body))));
+        assert!(head.contains("aws4-hmac-sha256 credential=akiaiosfodnn7example/"));
+        assert!(!head.contains("agent-signature"));
+    }
+
+    #[test]
+    fn aws_operations_allowed_op_is_signed_and_forwarded_verbatim() {
+        let body = br#"{"Path":"/prod"}"#;
+        let result = run_aws_case(allow_ops_policy(&["Describe*", "GetParameter"]), |port| {
+            vec![AwsStep::Send(json_request(
+                port,
+                "AmazonSSM.GetParameter",
+                body,
+                "",
+            ))]
+        });
+        assert!(result.client.starts_with(b"HTTP/1.1 200"));
+        let (head, forwarded) = split_capture(&result.upstream.expect("forwarded"));
+        assert_eq!(forwarded, body);
+        assert_signed_body(&head, body);
+        let signed = head
+            .lines()
+            .find(|l| l.starts_with("authorization:"))
+            .unwrap();
+        assert!(signed.contains("x-amz-target"));
+    }
+
+    /// A credential-free `allow_domain` route on an AWS host filters by
+    /// operation and forwards the agent's own signed request unchanged.
+    #[test]
+    fn ep_aws_route_forwards_agent_signed_request_verbatim() {
+        let host = "ssm.us-east-1.amazonaws.com";
+        let run = |target: &'static str, body: &'static [u8]| {
+            run_aws_case_at(
+                host,
+                false,
+                allow_ops_policy(&["Describe*"]),
+                |_, _| Vec::new(),
+                move |port| vec![AwsStep::Send(json_request(port, target, body, ""))],
+            )
+        };
+        let body = br#"{"MaxResults":1}"#;
+        let allowed = run("AmazonSSM.DescribeParameters", body);
+        assert!(allowed.client.starts_with(b"HTTP/1.1 200"));
+        let (head, forwarded) = split_capture(&allowed.upstream.expect("forwarded"));
+        assert_eq!(forwarded, body);
+        assert!(head.contains("authorization: agent-signature"));
+        assert!(!head.contains("aws4-hmac-sha256"));
+
+        let denied = run("AmazonSSM.DeleteParameter", b"{}");
+        assert!(denied.client.starts_with(b"HTTP/1.1 403"));
+        assert!(denied.upstream.is_none());
+    }
+
+    #[test]
+    fn aws_operations_denied_op_gets_403_and_no_upstream() {
+        let result = run_aws_case(allow_ops_policy(&["Describe*"]), |port| {
+            vec![AwsStep::Send(json_request(
+                port,
+                "AmazonSSM.DeleteParameter",
+                b"{}",
+                "",
+            ))]
+        });
+        assert!(result.client.starts_with(b"HTTP/1.1 403"));
+        assert!(result.upstream.is_none());
+    }
+
+    #[test]
+    fn aws_operations_cross_protocol_request_is_unknown_and_denied() {
+        let result = run_aws_case(allow_ops_policy(&["Describe*"]), |port| {
+            let mut req = json_request(port, "AmazonSSM.DescribeParameters", b"{}", "");
+            let line_end = req.windows(2).position(|w| w == b"\r\n").unwrap();
+            req.splice(
+                ..line_end,
+                b"POST /?Action=DeleteParameter HTTP/1.1".to_vec(),
+            );
+            vec![AwsStep::Send(req)]
+        });
+        assert!(result.client.starts_with(b"HTTP/1.1 403"));
+        assert!(result.upstream.is_none());
+    }
+
+    #[test]
+    fn aws_operations_query_form_body_is_signed() {
+        let body = b"Action=DescribeInstances&Version=2016-11-15";
+        let result = run_aws_case(allow_ops_policy(&["DescribeInstances"]), |port| {
+            let mut req = format!(
+                "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            vec![AwsStep::Send(req)]
+        });
+        assert!(result.client.starts_with(b"HTTP/1.1 200"));
+        let (head, forwarded) = split_capture(&result.upstream.expect("forwarded"));
+        assert_eq!(forwarded, body);
+        assert_signed_body(&head, body);
+    }
+
+    #[test]
+    fn aws_operations_query_gzip_body_is_unknown_and_denied() {
+        let result = run_aws_case(allow_ops_policy(&["DescribeInstances"]), |port| {
+            let body = b"Action=DescribeInstances";
+            let mut req = format!(
+                "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(body);
+            vec![AwsStep::Send(req)]
+        });
+        assert!(result.client.starts_with(b"HTTP/1.1 403"));
+        assert!(result.upstream.is_none());
+    }
+
+    #[test]
+    fn aws_operations_chunked_body_is_decoded_once_and_signed() {
+        let result = run_aws_case(allow_ops_policy(&["GetParameter"]), |port| {
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-amz-json-1.1\r\nX-Amz-Target: AmazonSSM.GetParameter\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+            );
+            vec![AwsStep::Send(req.into_bytes())]
+        });
+        let (head, forwarded) = split_capture(&result.upstream.expect("forwarded"));
+        assert_eq!(forwarded, b"hello world");
+        assert!(!head.contains("transfer-encoding"));
+        assert!(head.contains("content-length: 11"));
+        assert_signed_body(&head, b"hello world");
+    }
+
+    #[test]
+    fn aws_operations_expect_continue_is_answered_and_stripped() {
+        let body = br#"{"Name":"x"}"#;
+        let result = run_aws_case(allow_ops_policy(&["GetParameter"]), |port| {
+            let head = format!(
+                "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-amz-json-1.1\r\nX-Amz-Target: AmazonSSM.GetParameter\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            vec![
+                AwsStep::Send(head.into_bytes()),
+                AwsStep::ExpectRead(b"HTTP/1.1 100 Continue\r\n\r\n"),
+                AwsStep::Send(body.to_vec()),
+            ]
+        });
+        let (head, forwarded) = split_capture(&result.upstream.expect("forwarded"));
+        assert!(!head.contains("expect:"));
+        assert_eq!(forwarded, body);
+        assert_signed_body(&head, body);
+    }
+
+    #[test]
+    fn aws_operations_pipelined_bytes_are_not_forwarded() {
+        let body = br#"{"Name":"x"}"#;
+        let result = run_aws_case(allow_ops_policy(&["GetParameter"]), |port| {
+            let mut req = json_request(port, "AmazonSSM.GetParameter", body, "");
+            req.extend_from_slice(&json_request(port, "AmazonSSM.DeleteParameter", b"{}", ""));
+            vec![AwsStep::Send(req)]
+        });
+        let (head, forwarded) = split_capture(&result.upstream.expect("forwarded"));
+        assert_eq!(forwarded, body);
+        assert!(!head.contains("deleteparameter"));
+    }
+
+    /// A non-AWS route sharing the AWS host reuses the pre-read body and is
+    /// forwarded unsigned.
+    #[test]
+    fn aws_host_non_aws_route_forwards_pre_read_body() {
+        let body = b"plain-body";
+        let result = run_aws_case_with_routes(
+            // AWS route with a legacy allow-list that misses, so it steps aside.
+            serde_json::Value::Null,
+            |port, ca| {
+                vec![serde_json::json!({
+                    "prefix": "plain",
+                    "upstream": format!("https://localhost:{port}"),
+                    "tls_ca": ca,
+                    "endpoint_rules": [{"method": "POST", "path": "/public"}]
+                })]
+            },
+            |port| {
+                let mut req = format!(
+                    "POST /public HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                req.extend_from_slice(body);
+                vec![AwsStep::Send(req)]
+            },
+        );
+        assert!(result.client.starts_with(b"HTTP/1.1 200"));
+        let (head, forwarded) = split_capture(&result.upstream.expect("forwarded"));
+        assert_eq!(forwarded, body);
+        assert!(!head.contains("aws4-hmac-sha256"));
+    }
+
+    #[test]
+    fn aws_operations_oversized_body_gets_413() {
+        let result = run_aws_case(allow_ops_policy(&["GetParameter"]), |port| {
+            let head = format!(
+                "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: application/x-amz-json-1.1\r\nX-Amz-Target: AmazonSSM.GetParameter\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                16 * 1024 * 1024 + 1
+            );
+            vec![AwsStep::Send(head.into_bytes())]
+        });
+        assert!(result.client.starts_with(b"HTTP/1.1 413"));
+        assert!(result.upstream.is_none());
+    }
+
+    /// Run one intercepted POST through the proxy and return the status line,
+    /// handing the request headers the upstream received to `on_upstream`.
+    /// `None` from the upstream side means the proxy never forwarded.
+    async fn aws_intercept_round_trip(
+        route: crate::config::RouteConfig,
+        ca: Arc<EphemeralCa>,
+        listener: tokio::net::TcpListener,
+        dir: &std::path::Path,
+        agent_authorization: &str,
+    ) -> (String, Option<String>) {
+        use base64::Engine;
+        use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+
+        let upstream_port = listener.local_addr().unwrap().port();
+        let cache = Arc::new(CertCache::new(Arc::clone(&ca)));
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            tls_intercept::acceptor::build_server_config(cache, false).unwrap(),
+        );
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+        let upstream = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut tls = acceptor.accept(sock).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                tls.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+                assert!(request.len() < 16384);
+            }
+            let mut body = [0; 2];
+            tls.read_exact(&mut body).await.unwrap();
+            let _ = seen_tx.send(String::from_utf8(request).unwrap());
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let handle = start(ProxyConfig {
+            routes: vec![route],
+            intercept_ca_dir: Some(dir.to_path_buf()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("nono:{}", handle.token.as_str()));
+        sock.write_all(
+            format!(
+                "CONNECT localhost:{upstream_port} HTTP/1.1\r\nHost: localhost:{upstream_port}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            sock.read_exact(&mut byte).await.unwrap();
+            response.push(byte[0]);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+
+        let bundle = std::fs::read(handle.intercept_ca_path().unwrap()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&bundle) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("localhost").unwrap(), sock)
+            .await
+            .unwrap();
+        tls.write_all(
+            format!(
+                "POST / HTTP/1.1\r\nHost: localhost:{upstream_port}\r\nAuthorization: {agent_authorization}\r\nX-Amz-Date: 20261105T000000Z\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut status = Vec::new();
+        while !status.ends_with(b"\r\n") {
+            let mut byte = [0];
+            tls.read_exact(&mut byte).await.unwrap();
+            status.push(byte[0]);
+        }
+
+        handle.shutdown();
+        upstream.abort();
+        (
+            String::from_utf8(status).unwrap().trim_end().to_string(),
+            seen_rx.await.ok(),
+        )
+    }
+
+    /// `aws_auth.profiles`: each request signs as the host profile mapped to
+    /// the placeholder access key ID in its own Authorization header, and an
+    /// unlisted key is refused without reaching the upstream.
+    #[test]
+    fn aws_intercept_selects_profile_by_placeholder_access_key_id() {
+        let _lock = crate::test_env::ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("aws-config");
+        std::fs::write(
+            &config,
+            "[profile dev-ro]\nregion = us-east-1\n\n[profile staging-ro]\nregion = us-east-1\n",
+        )
+        .unwrap();
+        let credentials = dir.path().join("aws-credentials");
+        std::fs::write(
+            &credentials,
+            "[dev-ro]\naws_access_key_id = AKIAREALDEVRO000001\naws_secret_access_key = dev-secret\n\n\
+             [staging-ro]\naws_access_key_id = AKIAREALSTGRO000001\naws_secret_access_key = stg-secret\n",
+        )
+        .unwrap();
+        let _env = crate::test_env::EnvVarGuard::set_all(&[
+            ("AWS_CONFIG_FILE", config.to_str().unwrap()),
+            ("AWS_SHARED_CREDENTIALS_FILE", credentials.to_str().unwrap()),
+            // Host env credentials must not shadow the mapped profiles: the
+            // default chain would try them before the named profile.
+            ("AWS_ACCESS_KEY_ID", "AKIAHOSTENVIRON0001"),
+            ("AWS_SECRET_ACCESS_KEY", "host-env-secret"),
+            ("AWS_SESSION_TOKEN", "host-env-session"),
+            ("AWS_PROFILE", "staging-ro"),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+        ]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let ca = Arc::new(EphemeralCa::generate().unwrap());
+                let ca_file = dir.path().join("upstream-ca.pem");
+                std::fs::write(&ca_file, ca.cert_pem()).unwrap();
+                let agent = |akid: &str| {
+                    format!(
+                        "AWS4-HMAC-SHA256 Credential={akid}/20261105/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=agent-signature"
+                    )
+                };
+
+                for (placeholder, real) in [
+                    ("NONOPROFILE0DEVRO01", "AKIAREALDEVRO000001"),
+                    ("NONOPROFILE0STGRO01", "AKIAREALSTGRO000001"),
+                ] {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
+                    let route = serde_json::from_value(serde_json::json!({
+                        "prefix": "sts",
+                        "upstream": format!("https://localhost:{port}"),
+                        "aws_auth": {
+                            "region": "us-east-1",
+                            "service": "sts",
+                            "profiles": {
+                                "NONOPROFILE0DEVRO01": "dev-ro",
+                                "NONOPROFILE0STGRO01": "staging-ro"
+                            }
+                        },
+                        "tls_ca": ca_file,
+                    }))
+                    .unwrap();
+                    let (status, seen) = aws_intercept_round_trip(
+                        route,
+                        Arc::clone(&ca),
+                        listener,
+                        dir.path(),
+                        &agent(placeholder),
+                    )
+                    .await;
+                    assert!(status.starts_with("HTTP/1.1 200"), "{placeholder}: {status}");
+                    let headers = seen.unwrap();
+                    assert!(
+                        headers.contains(&format!("Credential={real}/")),
+                        "{placeholder} should sign as {real}: {headers}"
+                    );
+                    assert!(!headers.contains(placeholder), "{headers}");
+                    assert!(!headers.contains("AKIAHOSTENVIRON0001"), "{headers}");
+                    assert!(!headers.contains("host-env-session"), "{headers}");
+                    assert!(!headers.contains("agent-signature"), "{headers}");
+                }
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let route = serde_json::from_value(serde_json::json!({
+                    "prefix": "sts",
+                    "upstream": format!("https://localhost:{port}"),
+                    "aws_auth": {
+                        "region": "us-east-1",
+                        "service": "sts",
+                        "profiles": { "NONOPROFILE0DEVRO01": "dev-ro" }
+                    },
+                    "tls_ca": ca_file,
+                }))
+                .unwrap();
+                let (status, seen) = aws_intercept_round_trip(
+                    route,
+                    Arc::clone(&ca),
+                    listener,
+                    dir.path(),
+                    &agent("NONOPROFILE0STGRO01"),
+                )
+                .await;
+                assert!(status.starts_with("HTTP/1.1 403"), "{status}");
+                assert!(seen.is_none(), "unlisted key must not reach upstream");
+
+                // A non-SigV4 Authorization (no access key ID to select by) is
+                // refused the same way and never falls back to any profile.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let route = serde_json::from_value(serde_json::json!({
+                    "prefix": "sts",
+                    "upstream": format!("https://localhost:{port}"),
+                    "aws_auth": {
+                        "region": "us-east-1",
+                        "service": "sts",
+                        "profiles": { "NONOPROFILE0DEVRO01": "dev-ro" }
+                    },
+                    "tls_ca": ca_file,
+                }))
+                .unwrap();
+                let (status, seen) = aws_intercept_round_trip(
+                    route,
+                    Arc::clone(&ca),
+                    listener,
+                    dir.path(),
+                    "Bearer NONOPROFILE0DEVRO01",
+                )
+                .await;
+                assert!(status.starts_with("HTTP/1.1 403"), "{status}");
+                assert!(seen.is_none(), "unselectable request must not reach upstream");
+            })
+            .await
+            .unwrap();
+        });
     }
 
     #[test]
@@ -2139,6 +3961,7 @@ mod tests {
     #[tokio::test]
     async fn normalize_authority_matches_ipv6_route_upstreams() -> Result<()> {
         let routes = vec![crate::config::RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "local".to_string(),
             upstream: "http://[::1]:8080/v1".to_string(),
             credential_key: Some("local".to_string()),
@@ -2150,6 +3973,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: Vec::new(),
             endpoint_policy: None,
             tls_ca: None,
@@ -2199,6 +4023,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_add_listener_rejects_port_mismatch() {
+        let handle = start(ProxyConfig::default()).await.unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let error = handle.add_listener(other).expect_err("port must match");
+        assert!(error.to_string().contains("does not match proxy port"));
+        handle.shutdown();
+    }
+
+    /// An added listener is served with the proxy's own state: an
+    /// unauthenticated forward request gets the same 407 as on the primary
+    /// listener. Uses 127.0.0.2 to share the proxy's port number in one netns.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_add_listener_serves_with_proxy_state() {
+        let handle = start(ProxyConfig::default()).await.unwrap();
+        let extra = std::net::TcpListener::bind(("127.0.0.2", handle.port)).unwrap();
+        handle.add_listener(extra).unwrap();
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.2", handle.port))
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET http://denied.invalid/ HTTP/1.1\r\nHost: denied.invalid\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = vec![0_u8; 64];
+        let read = stream.read(&mut response).await.unwrap();
+        let status = String::from_utf8_lossy(&response[..read]);
+        assert!(status.starts_with("HTTP/1.1 407"), "got: {status:?}");
+        handle.shutdown();
+    }
+
+    #[tokio::test]
     async fn test_proxy_ignores_empty_session_token() {
         // An empty override must fall back to a random token, never an
         // effectively-absent credential.
@@ -2235,12 +4091,57 @@ mod tests {
         format!("127.0.0.1:{}", addr.port())
     }
 
+    /// A mock upstream (enterprise) proxy: answers any CONNECT with
+    /// `200 Connection Established`, then echoes tunnelled bytes back so a
+    /// chained CONNECT can be verified end-to-end.
+    async fn spawn_mock_external_proxy() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            // Consume the CONNECT head up to the blank line.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                match sock.read(&mut byte).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => head.push(byte[0]),
+                }
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            if sock
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut buf = [0u8; 1024];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        format!("127.0.0.1:{}", addr.port())
+    }
+
     /// A declarative (credential-less) reverse-proxy route whose upstream is a
     /// loopback `http://` server. With no credential, the auth path falls to
     /// the session-token fallback branch — the branch the `require_auth` fix
     /// moved back inside the guard.
     fn declarative_route(upstream: &str) -> crate::config::RouteConfig {
         crate::config::RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "svc".to_string(),
             upstream: upstream.to_string(),
             credential_key: None,
@@ -2252,6 +4153,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -2317,6 +4219,66 @@ mod tests {
             .to_string()
     }
 
+    /// The reverse path serves one request per inbound connection, so the
+    /// pooled-upstream response must tell the client `Connection: close` even
+    /// when the upstream advertised keep-alive, and the proxy must close the
+    /// inbound connection once the body is relayed.
+    #[tokio::test]
+    async fn reverse_pool_response_tells_client_connection_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=30\r\nContent-Length: 2\r\n\r\nok",
+                    )
+                    .await;
+                // Behave like a keep-alive server: hold the socket open.
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        let config = ProxyConfig {
+            routes: vec![declarative_route(&format!("http://{upstream}"))],
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: false,
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /svc/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut response),
+        )
+        .await
+        .expect("proxy must close the inbound connection after the response")
+        .unwrap();
+        let response = String::from_utf8_lossy(&response).to_lowercase();
+        assert!(response.starts_with("http/1.1 200"), "got: {response:?}");
+        assert_eq!(
+            response.matches("connection:").count(),
+            1,
+            "exactly one Connection header expected, got: {response:?}"
+        );
+        assert!(
+            response.contains("connection: close\r\n"),
+            "got: {response:?}"
+        );
+        assert!(!response.contains("keep-alive"), "got: {response:?}");
+        assert!(response.ends_with("\r\n\r\nok"), "got: {response:?}");
+        handle.shutdown();
+    }
+
     #[tokio::test]
     async fn test_no_auth_skips_reverse_proxy_authentication() {
         // Regression: `nono proxy --no-auth` (require_auth == false) must skip
@@ -2340,6 +4302,33 @@ mod tests {
             !status.contains("407") && !status.contains("401"),
             "auth must not be enforced when disabled, got: {status:?}"
         );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn reverse_route_authority_does_not_widen_forward_allowlist() {
+        let upstream = spawn_mock_upstream().await;
+        let config = ProxyConfig {
+            routes: vec![declarative_route(&format!("http://{upstream}"))],
+            allowed_hosts: vec!["allowed.invalid".to_string()],
+            strict_filter: true,
+            require_auth: false,
+            ..Default::default()
+        };
+        let handle = start(config.clone()).await.unwrap();
+
+        let reverse = unauthenticated_reverse_request(handle.port).await;
+        assert!(
+            reverse.contains("200"),
+            "an explicit reverse route must reach its configured upstream: {reverse:?}"
+        );
+
+        let forward = unauthenticated_forward_request(handle.port, &upstream).await;
+        assert!(
+            forward.contains("403"),
+            "the same upstream must remain unavailable as ordinary forward traffic: {forward:?}"
+        );
+        assert_eq!(handle.route_diagnostics(&config).len(), 1);
         handle.shutdown();
     }
 
@@ -2402,6 +4391,74 @@ mod tests {
         handle.shutdown();
     }
 
+    /// Send an absolute-form `GET http://{upstream}/` forward-proxy request
+    /// through the proxy at `port` with no `Proxy-Authorization` header, and
+    /// return the status line the proxy wrote back.
+    async fn unauthenticated_forward_request(port: u16, upstream: &str) -> String {
+        let request = format!(
+            "GET http://{upstream}/ HTTP/1.1\r\nHost: {upstream}\r\nUser-Agent: Debian APT-HTTP/1.3\r\n\r\n"
+        );
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 1024];
+        let n = client.read(&mut buf).await.unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_no_auth_skips_forward_http_authentication() {
+        // Regression (issue #1666): `nono proxy --no-auth` accepted CONNECT
+        // tunnels without credentials but still answered plain-HTTP forward
+        // requests with 407, because the forward path called
+        // `validate_proxy_auth` directly instead of honouring `require_auth`.
+        // That split behaviour by scheme and broke `apt-get` over `http://`.
+        // The opposite direction (auth required => 407) is locked by
+        // `forward_http_missing_proxy_auth_is_rejected_407`.
+        let upstream = spawn_mock_upstream().await;
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: false,
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+        let status = unauthenticated_forward_request(handle.port, &upstream).await;
+        assert!(
+            status.contains("200"),
+            "with --no-auth an unauthenticated forward request must reach the upstream, got: {status:?}"
+        );
+        assert!(
+            !status.contains("407"),
+            "auth must not be enforced on the forward path when disabled, got: {status:?}"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_no_auth_forward_http_still_enforces_host_filter() {
+        // With auth disabled the host filter remains the authoritative trust
+        // boundary: a forward request to a host outside the allowlist must
+        // still be denied (403), not forwarded.
+        let upstream = spawn_mock_upstream().await;
+        let config = ProxyConfig {
+            allowed_hosts: vec!["allowed.invalid".to_string()],
+            require_auth: false,
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+        let status = unauthenticated_forward_request(handle.port, &upstream).await;
+        assert!(
+            status.contains("403"),
+            "--no-auth must not bypass the host allowlist on the forward path, got: {status:?}"
+        );
+        handle.shutdown();
+    }
+
     /// Send a raw request through the proxy at `port` and return everything
     /// the proxy wrote back (status line, headers, body).
     async fn send_raw_request(port: u16, request: &[u8]) -> String {
@@ -2415,6 +4472,78 @@ mod tests {
             resp.extend_from_slice(&buf[..n]);
         }
         String::from_utf8_lossy(&resp).to_string()
+    }
+
+    /// The reverse proxy does not resolve AWS operations, so a request on a
+    /// route whose own policy, or whose host's `allow_domain` policy, has
+    /// `operations` rules gets 501 instead of being evaluated as `Unknown`.
+    #[tokio::test]
+    async fn test_reverse_proxy_returns_501_when_operation_rules_apply() {
+        let host = "ssm.us-east-1.amazonaws.com";
+        crate::filter::TEST_HOSTS
+            .lock()
+            .unwrap()
+            .push((host.to_string(), std::net::Ipv4Addr::LOCALHOST.into()));
+        let (upstream, heads) = spawn_recording_upstream().await;
+        let port = upstream.rsplit(':').next().unwrap();
+        let aws_upstream = format!("http://{host}:{port}");
+        let deny_delete: crate::config::EndpointPolicyConfig =
+            serde_json::from_value(serde_json::json!({
+                "default": {"decision": "allow"},
+                "deny": [{"method": "POST", "path": "/", "operations": ["DeleteParameter"]}]
+            }))
+            .unwrap();
+        let mut own_policy = declarative_route(&aws_upstream);
+        own_policy.endpoint_policy = Some(deny_delete.clone());
+        let mut host_policy = declarative_route(&aws_upstream);
+        host_policy.prefix = format!("_ep_{host}");
+        host_policy.endpoint_policy = Some(deny_delete);
+        let request = |prefix: &str| {
+            format!(
+                "POST /{prefix}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Amz-Target: AmazonSSM.DeleteParameter\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+        };
+
+        for (name, routes) in [
+            ("route policy", vec![own_policy]),
+            (
+                "host policy",
+                vec![declarative_route(&aws_upstream), host_policy],
+            ),
+        ] {
+            let handle = start(ProxyConfig {
+                routes,
+                allowed_hosts: vec![host.to_string()],
+                require_auth: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let response = send_raw_request(handle.port, request("svc").as_bytes()).await;
+            assert!(
+                response.starts_with("HTTP/1.1 501"),
+                "{name}: expected 501, got {response:?}"
+            );
+            handle.shutdown();
+        }
+        assert!(
+            heads.lock().unwrap().is_empty(),
+            "refused requests must not reach upstream"
+        );
+
+        // Without operation rules the same request is forwarded.
+        let handle = start(ProxyConfig {
+            routes: vec![declarative_route(&aws_upstream)],
+            allowed_hosts: vec![host.to_string()],
+            require_auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let response = send_raw_request(handle.port, request("svc").as_bytes()).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+        assert_eq!(heads.lock().unwrap().len(), 1);
+        handle.shutdown();
     }
 
     #[tokio::test]
@@ -2449,6 +4578,7 @@ mod tests {
             "501 upgrade response must close the connection, got: {response:?}"
         );
 
+        assert!(handle.network_audit_enabled());
         let events = handle.drain_audit_events();
         assert!(
             events.iter().any(|e| {
@@ -2456,6 +4586,179 @@ mod tests {
                     == Some(nono::undo::NetworkAuditDenialCategory::UnsupportedUpgrade)
             }),
             "expected an UnsupportedUpgrade audit event, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_disabled_network_audit_does_not_buffer_events() {
+        let upstream = spawn_mock_upstream().await;
+        let config = ProxyConfig {
+            routes: vec![declarative_route(&format!("http://{upstream}"))],
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: false,
+            enable_network_audit: false,
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+        assert!(
+            !handle.network_audit_enabled(),
+            "disabled network audit must not allocate the in-memory buffer"
+        );
+
+        let response = send_raw_request(
+            handle.port,
+            b"GET /svc/ HTTP/1.1\r\n\
+              Host: 127.0.0.1\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 501"),
+            "disabling audit must not change upgrade rejection, got: {response:?}"
+        );
+        assert!(
+            handle.drain_audit_events().is_empty(),
+            "disabled network audit must not accumulate events"
+        );
+
+        handle.shutdown();
+    }
+
+    /// Servlet-style mock origin: strips `;...` path parameters from each
+    /// segment and resolves dot-segments, the way Tomcat/Jetty/Spring route
+    /// requests. Records every raw request-target it receives.
+    async fn spawn_servlet_upstream() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hits_handle = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let hits_handle = std::sync::Arc::clone(&hits_handle);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let raw_target = head
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_string();
+                    hits_handle.lock().unwrap().push(raw_target);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("127.0.0.1:{}", addr.port()), hits)
+    }
+
+    /// Regression for GHSA-8r33-hr9m-69wh: the endpoint policy matched a
+    /// normalized path while the raw path was forwarded upstream. A segment
+    /// like `..;jsessionid=1` is an opaque literal to the normalizer but a
+    /// dot-segment to servlet upstreams (which strip `;` path parameters),
+    /// so a deny rule on `/v1/secrets/**` could be escaped via an allowed
+    /// sibling prefix. Ambiguous paths must now be denied at the proxy.
+    #[tokio::test]
+    async fn test_endpoint_policy_denies_path_parameter_traversal_end_to_end() {
+        use crate::config::{
+            EndpointPolicyConfig, EndpointPolicyDecision, EndpointPolicyDefault, EndpointPolicyRule,
+        };
+
+        let (upstream, hits) = spawn_servlet_upstream().await;
+        let mut route = declarative_route(&format!("http://{upstream}"));
+        route.endpoint_policy = Some(EndpointPolicyConfig {
+            default: EndpointPolicyDefault {
+                decision: EndpointPolicyDecision::Allow,
+                backend: None,
+                timeout_secs: None,
+            },
+            deny: vec![EndpointPolicyRule {
+                method: "*".to_string(),
+                path: "/v1/secrets/**".into(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+                operations: None,
+            }],
+            ..EndpointPolicyConfig::default()
+        });
+        let config = ProxyConfig {
+            routes: vec![route],
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: false,
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        // Control 1: the deny rule works on the direct path.
+        let response = send_raw_request(
+            handle.port,
+            b"GET /svc/v1/secrets/token HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "direct denied path must get 403, got: {response:?}"
+        );
+
+        // Control 2: a clean allowed path still reaches the upstream.
+        let response = send_raw_request(
+            handle.port,
+            b"GET /svc/v1/public/info HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "clean allowed path must reach the upstream, got: {response:?}"
+        );
+
+        // The advisory PoC path and encoded relatives: each must be refused
+        // by the proxy, not forwarded for the upstream to reinterpret.
+        for exploit in [
+            "/svc/v1/public/..;jsessionid=1/secrets/token".to_string(),
+            "/svc/v1/public/%2e%2e/secrets/token".to_string(),
+            "/svc/v1/public/%252e%252e/secrets/token".to_string(),
+        ] {
+            let request = format!("GET {exploit} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+            let response = send_raw_request(handle.port, request.as_bytes()).await;
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "ambiguous path {exploit} must get 403, got: {response:?}"
+            );
+        }
+
+        // The upstream must have seen only the clean allowed request.
+        let seen = hits.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec!["/v1/public/info".to_string()],
+            "no ambiguous path may reach the upstream"
+        );
+
+        // The audit log must record the ambiguity denials.
+        let events = handle.drain_audit_events();
+        assert!(
+            events.iter().any(|e| {
+                e.endpoint_policy_rule.as_deref() == Some("endpoint_policy.ambiguous_path")
+            }),
+            "expected an ambiguous_path policy denial in the audit log, got: {events:?}"
         );
 
         handle.shutdown();
@@ -2595,9 +4898,10 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         {
             let _handle = ProxyHandle {
+                listener_attach: None,
                 port: 12345,
                 token: Zeroizing::new("test_token".to_string()),
-                audit_log: audit::new_audit_log(),
+                audit_log: Some(audit::new_audit_log()),
                 shutdown_tx,
                 loaded_routes: std::collections::HashSet::new(),
                 no_proxy_hosts: Vec::new(),
@@ -2627,6 +4931,7 @@ mod tests {
         {
             let config = ProxyConfig {
                 routes: vec![crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "openai".to_string(),
                     upstream: "https://api.openai.com".to_string(),
                     credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
@@ -2638,6 +4943,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: None,
+                    phantom_format: None,
                     endpoint_rules: vec![],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -2706,6 +5012,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "alias".to_string(),
                 upstream: "https://aliased.example.com".to_string(),
                 credential_key: None,
@@ -2717,6 +5024,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -2757,14 +5065,18 @@ mod tests {
                         crate::config::OAuthTokenResponseFieldConfig {
                             path: "access_token".to_string(),
                             kind: crate::config::OAuthTokenResponseFieldKind::Opaque,
+                            format: None,
                         },
                         crate::config::OAuthTokenResponseFieldConfig {
                             path: "refresh_token".to_string(),
                             kind: crate::config::OAuthTokenResponseFieldKind::Opaque,
+                            format: None,
                         },
                     ],
                     request_body: crate::config::OAuthTokenRequestBodyFormat::Auto,
+                    response_body: crate::config::OAuthTokenRequestBodyFormat::Auto,
                     request_nonce_fields: vec!["refresh_token".to_string()],
+                    passthrough_paths: Vec::new(),
                 }],
                 admitted_consumers: vec!["proxy.openai_oauth".to_string()],
             }],
@@ -2792,6 +5104,7 @@ mod tests {
             .join("intercept");
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
@@ -2803,6 +5116,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -2843,6 +5157,7 @@ mod tests {
         let config = ProxyConfig {
             routes: vec![
                 crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "openai".to_string(),
                     upstream: "https://api.openai.com".to_string(),
                     credential_key: Some("env://NONO_TEST_MISSING".to_string()),
@@ -2854,6 +5169,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: None,
+                    phantom_format: None,
                     endpoint_rules: vec![],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -2866,6 +5182,7 @@ mod tests {
                     rate_limit: None,
                 },
                 crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "alias".to_string(),
                     upstream: "https://aliased.example.com".to_string(),
                     credential_key: None,
@@ -2877,6 +5194,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: None,
+                    phantom_format: None,
                     endpoint_rules: vec![],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -2923,12 +5241,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint_rule = crate::config::EndpointRule {
             method: "GET".to_string(),
-            path: "/repos/*".to_string(),
+            path: "/repos/*".into(),
         };
         let config = ProxyConfig {
             routes: vec![
                 // Credential catch-all route (no endpoint rules).
                 crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "github_api".to_string(),
                     upstream: "https://api.github.com".to_string(),
                     credential_key: Some("env://NONO_TEST_MISSING".to_string()),
@@ -2940,6 +5259,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: None,
+                    phantom_format: None,
                     endpoint_rules: vec![],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -2953,6 +5273,7 @@ mod tests {
                 },
                 // Synthetic endpoint-authorization route for the same upstream.
                 crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "_ep_api.github.com".to_string(),
                     upstream: "https://api.github.com".to_string(),
                     credential_key: None,
@@ -2964,6 +5285,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: None,
+                    phantom_format: None,
                     endpoint_rules: vec![endpoint_rule.clone(), endpoint_rule],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -3010,12 +5332,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let endpoint_rule = crate::config::EndpointRule {
             method: "GET".to_string(),
-            path: "/**".to_string(),
+            path: "/**".into(),
         };
         let config = ProxyConfig {
             routes: vec![
                 // Wildcard credential route.
                 crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "github_raw".to_string(),
                     upstream: "https://*.githubusercontent.com".to_string(),
                     credential_key: Some("env://NONO_TEST_MISSING".to_string()),
@@ -3027,6 +5350,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: None,
+                    phantom_format: None,
                     endpoint_rules: vec![],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -3040,6 +5364,7 @@ mod tests {
                 },
                 // `_ep_` route on a concrete subdomain covered by the wildcard.
                 crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "_ep_raw.githubusercontent.com".to_string(),
                     upstream: "https://raw.githubusercontent.com".to_string(),
                     credential_key: None,
@@ -3051,6 +5376,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: None,
+                    phantom_format: None,
                     endpoint_rules: vec![endpoint_rule],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -3086,13 +5412,13 @@ mod tests {
         handle.shutdown();
     }
 
-    /// A credential route whose upstream is not in the host allowlist is dead
-    /// config — traffic to it would be denied by the filter regardless of the
-    /// injected credential — so it is omitted from the diagnostics entirely.
+    /// Explicit reverse routes are independent from the general forward
+    /// allowlist, so diagnostics include both configured upstreams.
     #[tokio::test]
-    async fn test_route_diagnostics_omits_unreachable_upstream() {
+    async fn test_route_diagnostics_ignore_forward_allowlist() {
         let dir = tempfile::tempdir().unwrap();
         let route = |prefix: &str, upstream: &str| crate::config::RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: prefix.to_string(),
             upstream: upstream.to_string(),
             credential_key: Some("env://NONO_TEST_MISSING".to_string()),
@@ -3104,6 +5430,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -3120,7 +5447,7 @@ mod tests {
                 route("github_api", "https://api.github.com"),
                 route("datadog", "https://api.datadoghq.com"),
             ],
-            // Only github is allow-listed; datadog's upstream is unreachable.
+            // This allowlist controls only ordinary forward traffic.
             allowed_hosts: vec!["api.github.com".to_string()],
             intercept_ca_dir: Some(dir.path().to_path_buf()),
             ..Default::default()
@@ -3128,22 +5455,20 @@ mod tests {
         let handle = start(config.clone()).await.unwrap();
         let rows = handle.route_diagnostics(&config);
 
-        assert_eq!(rows.len(), 1, "unreachable upstream must be omitted");
-        assert!(rows[0].contains("api.github.com"));
-        assert!(
-            !rows.iter().any(|s| s.contains("datadoghq.com")),
-            "non-allow-listed upstream must not be listed, got: {rows:?}"
-        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.contains("api.github.com")));
+        assert!(rows.iter().any(|row| row.contains("datadoghq.com")));
 
         handle.shutdown();
     }
 
-    /// Strict mode with a non-empty allowlist behaves the same: a route to a
-    /// non-allow-listed upstream is omitted, an allow-listed one is shown.
+    /// Strict forward filtering does not hide explicit routes, but the shared
+    /// deny list still makes a route unreachable and omits its diagnostic.
     #[tokio::test]
-    async fn test_route_diagnostics_respects_wildcard_allowlist() {
+    async fn test_route_diagnostics_respect_route_denies() {
         let dir = tempfile::tempdir().unwrap();
         let route = |prefix: &str, upstream: &str| crate::config::RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: prefix.to_string(),
             upstream: upstream.to_string(),
             credential_key: Some("env://NONO_TEST_MISSING".to_string()),
@@ -3155,6 +5480,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![],
             endpoint_policy: None,
             tls_ca: None,
@@ -3173,6 +5499,7 @@ mod tests {
             ],
             // Wildcard covers the githubusercontent subdomain but not evil.
             allowed_hosts: vec!["*.githubusercontent.com".to_string()],
+            denied_hosts: vec!["evil.example.com".to_string()],
             strict_filter: true,
             intercept_ca_dir: Some(dir.path().to_path_buf()),
             ..Default::default()
@@ -3180,12 +5507,12 @@ mod tests {
         let handle = start(config.clone()).await.unwrap();
         let rows = handle.route_diagnostics(&config);
 
-        assert_eq!(rows.len(), 1, "only the wildcard-covered upstream remains");
-        assert!(rows[0].contains("raw.githubusercontent.com"));
+        assert_eq!(rows.len(), 1);
         assert!(
-            !rows.iter().any(|s| s.contains("evil.example.com")),
-            "upstream outside the wildcard must be omitted, got: {rows:?}"
+            rows.iter()
+                .any(|row| row.contains("raw.githubusercontent.com"))
         );
+        assert!(!rows.iter().any(|row| row.contains("evil.example.com")));
 
         handle.shutdown();
     }
@@ -3222,9 +5549,10 @@ mod tests {
     fn test_proxy_env_vars_include_canonical_nono_no_proxy() -> Result<()> {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("a".repeat(64)),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: vec![
@@ -3260,6 +5588,7 @@ mod tests {
     async fn test_proxy_credential_env_vars() {
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 credential_key: None,
@@ -3271,6 +5600,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -3301,9 +5631,10 @@ mod tests {
         // backward-compatible path for keyring-backed credentials.
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: ["openai".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -3315,6 +5646,7 @@ mod tests {
         };
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 credential_key: Some("openai_api_key".to_string()),
@@ -3327,6 +5659,7 @@ mod tests {
                 proxy: None,
                 env_var: None, // No explicit env_var — should fall back to uppercase
                 endpoint_rules: vec![],
+                phantom_format: None,
                 endpoint_policy: None,
                 tls_ca: None,
                 tls_client_cert: None,
@@ -3365,9 +5698,10 @@ mod tests {
         // without starting a real proxy (which would try to load credentials).
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: ["openai".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -3379,6 +5713,7 @@ mod tests {
         };
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 credential_key: Some("op://Development/OpenAI/credential".to_string()),
@@ -3390,6 +5725,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: Some("OPENAI_API_KEY".to_string()),
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -3426,6 +5762,99 @@ mod tests {
     }
 
     #[test]
+    fn test_proxy_credential_env_vars_skips_synthetic_endpoint_routes() {
+        // Synthetic `_ep_<domain>` routes (created by `partition_allow_domain`
+        // for `allow_domain` entries with `endpoints`) must not export a
+        // `{PREFIX}_BASE_URL` var: agents find it with `env` and try a dead
+        // end instead of the real host. See #2286.
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let handle = ProxyHandle {
+            listener_attach: None,
+            port: 12345,
+            token: Zeroizing::new("test_token".to_string()),
+            audit_log: Some(audit::new_audit_log()),
+            shutdown_tx,
+            loaded_routes: ["openai".to_string()].into_iter().collect(),
+            no_proxy_hosts: Vec::new(),
+            managed_loopback_upstream: false,
+            canonical_no_proxy_hosts: Vec::new(),
+            intercept_ca_path: None,
+            intercept_ca_env_vars: crate::config::default_intercept_ca_env_vars(),
+            diagnostics: vec![],
+        };
+        let config = ProxyConfig {
+            routes: vec![
+                crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
+                    prefix: "openai".to_string(),
+                    upstream: "https://api.openai.com".to_string(),
+                    credential_key: Some("openai_api_key".to_string()),
+                    inject_mode: crate::config::InjectMode::Header,
+                    inject_header: "Authorization".to_string(),
+                    credential_format: Some("Bearer {}".to_string()),
+                    path_pattern: None,
+                    path_replacement: None,
+                    query_param_name: None,
+                    proxy: None,
+                    env_var: None,
+                    phantom_format: None,
+                    endpoint_rules: vec![],
+                    endpoint_policy: None,
+                    tls_ca: None,
+                    tls_client_cert: None,
+                    tls_client_key: None,
+                    oauth2: None,
+                    aws_auth: None,
+                    spiffe: None,
+                    upgrades: vec![],
+                    rate_limit: None,
+                },
+                crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
+                    prefix: format!("{}example.com", crate::config::ENDPOINT_ROUTE_PREFIX),
+                    upstream: "https://example.com".to_string(),
+                    credential_key: None,
+                    inject_mode: crate::config::InjectMode::Header,
+                    inject_header: "Authorization".to_string(),
+                    credential_format: None,
+                    path_pattern: None,
+                    path_replacement: None,
+                    query_param_name: None,
+                    proxy: None,
+                    env_var: None,
+                    phantom_format: None,
+                    endpoint_rules: vec![crate::config::EndpointRule {
+                        method: "GET".to_string(),
+                        path: "/**".into(),
+                    }],
+                    endpoint_policy: None,
+                    tls_ca: None,
+                    tls_client_cert: None,
+                    tls_client_key: None,
+                    oauth2: None,
+                    aws_auth: None,
+                    spiffe: None,
+                    upgrades: vec![],
+                    rate_limit: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let vars = handle.credential_env_vars(&config);
+
+        // The credential route keeps its vars; the synthetic endpoint route
+        // contributes none.
+        assert_eq!(vars.len(), 2); // OPENAI_BASE_URL + OPENAI_API_KEY
+        assert!(vars.iter().any(|(k, _)| k == "OPENAI_BASE_URL"));
+        assert!(vars.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
+        assert!(
+            vars.iter().all(|(k, _)| !k.starts_with("_EP_")),
+            "synthetic endpoint routes must not export _EP_*_BASE_URL vars: {vars:?}"
+        );
+    }
+
+    #[test]
     fn test_proxy_credential_env_vars_skips_unloaded_routes() {
         // When a credential is unavailable (e.g., GITHUB_TOKEN not set),
         // the route should NOT inject a phantom token env var. Otherwise
@@ -3433,9 +5862,10 @@ mod tests {
         // like the system keyring. See: #234
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             // Only "openai" was loaded; "github" credential was unavailable
             loaded_routes: ["openai".to_string()].into_iter().collect(),
@@ -3449,6 +5879,7 @@ mod tests {
         let config = ProxyConfig {
             routes: vec![
                 crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "openai".to_string(),
                     upstream: "https://api.openai.com".to_string(),
                     credential_key: Some("openai_api_key".to_string()),
@@ -3460,6 +5891,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: None,
+                    phantom_format: None,
                     endpoint_rules: vec![],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -3472,6 +5904,7 @@ mod tests {
                     rate_limit: None,
                 },
                 crate::config::RouteConfig {
+                    redeem_phantoms: Vec::new(),
                     prefix: "github".to_string(),
                     upstream: "https://api.github.com".to_string(),
                     credential_key: Some("env://GITHUB_TOKEN".to_string()),
@@ -3483,6 +5916,7 @@ mod tests {
                     query_param_name: None,
                     proxy: None,
                     env_var: Some("GITHUB_TOKEN".to_string()),
+                    phantom_format: None,
                     endpoint_rules: vec![],
                     endpoint_policy: None,
                     tls_ca: None,
@@ -3524,9 +5958,10 @@ mod tests {
     fn test_proxy_credential_env_vars_injects_spiffe_phantom_token() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("session_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: ["myapi".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -3538,6 +5973,7 @@ mod tests {
         };
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "myapi".to_string(),
                 upstream: "https://api.internal.corp".to_string(),
                 credential_key: None,
@@ -3549,6 +5985,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -3586,9 +6023,10 @@ mod tests {
         // "/ANTHROPIC_BASE_URL=http://127.0.0.1:PORT//anthropic".
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 58406,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: Vec::new(),
@@ -3602,6 +6040,7 @@ mod tests {
         // Test leading slash
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "/anthropic".to_string(),
                 upstream: "https://api.anthropic.com".to_string(),
                 credential_key: None,
@@ -3613,6 +6052,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -3641,6 +6081,7 @@ mod tests {
         // Test trailing slash
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai/".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 credential_key: None,
@@ -3652,6 +6093,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -3688,9 +6130,10 @@ mod tests {
         // => ANTHROPIC_API_KEY must NOT appear (demonstrates the bug).
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle_no_env_var = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("phantom".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx: shutdown_tx.clone(),
             loaded_routes: ["anthropic".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -3702,6 +6145,7 @@ mod tests {
         };
         let config_no_env_var = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "anthropic".to_string(),
                 upstream: "https://api.anthropic.com".to_string(),
                 credential_key: None,
@@ -3713,6 +6157,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -3738,9 +6183,10 @@ mod tests {
         // => ANTHROPIC_API_KEY must be set to the phantom token.
         let (shutdown_tx2, _) = tokio::sync::watch::channel(false);
         let handle_fixed = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("phantom".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx: shutdown_tx2,
             loaded_routes: ["anthropic".to_string()].into_iter().collect(),
             no_proxy_hosts: Vec::new(),
@@ -3752,6 +6198,7 @@ mod tests {
         };
         let config_fixed = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "anthropic".to_string(),
                 upstream: "https://api.anthropic.com".to_string(),
                 credential_key: Some("ANTHROPIC_API_KEY".to_string()),
@@ -3763,6 +6210,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: Some("ANTHROPIC_API_KEY".to_string()),
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -3789,9 +6237,10 @@ mod tests {
     fn test_no_proxy_excludes_credential_upstreams() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: vec![
@@ -3828,9 +6277,10 @@ mod tests {
     fn test_no_proxy_empty_when_no_non_credential_hosts() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: Vec::new(),
@@ -3853,9 +6303,10 @@ mod tests {
     fn test_no_proxy_omits_loopback_for_managed_loopback_upstream() {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let handle = ProxyHandle {
+            listener_attach: None,
             port: 12345,
             token: Zeroizing::new("test_token".to_string()),
-            audit_log: audit::new_audit_log(),
+            audit_log: Some(audit::new_audit_log()),
             shutdown_tx,
             loaded_routes: std::collections::HashSet::new(),
             no_proxy_hosts: Vec::new(),
@@ -4028,6 +6479,7 @@ mod tests {
             allowed_hosts: vec!["api.openai.com".to_string()],
             direct_connect_ports: vec![443],
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com/v1".to_string(),
                 credential_key: Some("openai".to_string()),
@@ -4039,6 +6491,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: Vec::new(),
                 endpoint_policy: None,
                 tls_ca: None,
@@ -4074,6 +6527,7 @@ mod tests {
             allowed_hosts: vec!["openai.com".to_string()],
             direct_connect_ports: vec![443],
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com/v1".to_string(),
                 credential_key: Some("openai".to_string()),
@@ -4085,6 +6539,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: Vec::new(),
                 endpoint_policy: None,
                 tls_ca: None,
@@ -4144,6 +6599,7 @@ mod tests {
                 "redis".to_string(),
             ],
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com/v1".to_string(),
                 credential_key: Some("openai".to_string()),
@@ -4155,6 +6611,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: Vec::new(),
                 endpoint_policy: None,
                 tls_ca: None,
@@ -4184,6 +6641,7 @@ mod tests {
                 "redis".to_string(),
             ],
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "local".to_string(),
                 upstream: "http://[::1]:8080/v1".to_string(),
                 credential_key: Some("local".to_string()),
@@ -4195,6 +6653,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: Vec::new(),
                 endpoint_policy: None,
                 tls_ca: None,
@@ -4226,6 +6685,7 @@ mod tests {
                 "redis".to_string(),
             ],
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "internal".to_string(),
                 upstream: "https://*.dev.example.net".to_string(),
                 credential_key: Some("internal".to_string()),
@@ -4237,6 +6697,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: Vec::new(),
                 endpoint_policy: None,
                 tls_ca: None,
@@ -4425,6 +6886,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
@@ -4436,6 +6898,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -4498,6 +6961,345 @@ mod tests {
             Ok(Ok(_)) => {} // answered -> reactive auth handled
             Ok(Err(e)) => panic!("retry read errored: {e}"),
             Err(_) => panic!("retry read timed out — proxy did not answer the retry"),
+        }
+
+        handle.shutdown();
+    }
+
+    /// Read one HTTP response head from `sock` (up to the blank line),
+    /// returning whatever arrived if the peer closes the connection first.
+    /// Bounded by a timeout so a hung proxy fails the test instead of
+    /// hanging it.
+    async fn read_response_head(sock: &mut tokio::net::TcpStream) -> String {
+        let read = async {
+            let mut response = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                match sock.read(&mut byte).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => response.push(byte[0]),
+                }
+                if response.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            response
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .unwrap_or_default();
+        String::from_utf8_lossy(&response).to_string()
+    }
+
+    /// Issue #2079: with an upstream proxy configured, a CONNECT without
+    /// Proxy-Authorization must be answered with a 407 challenge instead of
+    /// a dropped connection, so reactive proxy-auth clients (RFC 9110
+    /// section 15.5.8) can retry with credentials.
+    #[tokio::test]
+    async fn upstream_proxy_connect_missing_auth_answers_407() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: true,
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: spawn_mock_external_proxy().await,
+                auth: None,
+                bypass_hosts: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .await
+            .unwrap();
+
+        let response = read_response_head(&mut sock).await;
+        assert!(
+            response.starts_with("HTTP/1.1 407 "),
+            "expected a 407 challenge, got: {response:?}"
+        );
+        assert!(
+            response.contains("Proxy-Authenticate: Basic realm=\"nono\""),
+            "the 407 must carry a Proxy-Authenticate challenge, got: {response:?}"
+        );
+
+        let events = handle.drain_audit_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.decision == nono::undo::NetworkAuditDecision::Deny
+                    && e.target == "127.0.0.1"
+                    && e.auth_outcome == Some(nono::undo::NetworkAuditAuthOutcome::Failed)
+                    && e.denial_category
+                        == Some(nono::undo::NetworkAuditDenialCategory::AuthenticationFailed)),
+            "expected an AuthenticationFailed deny audit event, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    /// Issue #2079, bypass variant: a CONNECT to an `upstream_bypass` host
+    /// without Proxy-Authorization must also be answered with a 407 instead
+    /// of a dropped connection.
+    #[tokio::test]
+    async fn upstream_bypass_connect_missing_auth_answers_407() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+
+        let direct = spawn_mock_upstream().await;
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: true,
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: "127.0.0.1:1".to_string(),
+                auth: None,
+                bypass_hosts: vec!["127.0.0.1".to_string()],
+            }),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(format!("CONNECT {direct} HTTP/1.1\r\nHost: {direct}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+
+        let response = read_response_head(&mut sock).await;
+        assert!(
+            response.starts_with("HTTP/1.1 407 "),
+            "expected a 407 challenge, got: {response:?}"
+        );
+        assert!(
+            response.contains("Proxy-Authenticate: Basic realm=\"nono\""),
+            "the 407 must carry a Proxy-Authenticate challenge, got: {response:?}"
+        );
+
+        let events = handle.drain_audit_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.decision == nono::undo::NetworkAuditDecision::Deny
+                    && e.target == "127.0.0.1"
+                    && e.auth_outcome == Some(nono::undo::NetworkAuditAuthOutcome::Failed)
+                    && e.denial_category
+                        == Some(nono::undo::NetworkAuditDenialCategory::AuthenticationFailed)),
+            "expected an AuthenticationFailed deny audit event, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    /// A credentialed CONNECT must still chain through the upstream proxy:
+    /// 200 Connection Established, with tunnelled bytes relayed both ways.
+    #[tokio::test]
+    async fn upstream_proxy_connect_with_auth_tunnels_through() {
+        use base64::Engine;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: true,
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: spawn_mock_external_proxy().await,
+                auth: None,
+                bypass_hosts: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+        let creds = base64::engine::general_purpose::STANDARD
+            .encode(format!("nono:{}", handle.token.as_str()));
+
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(
+            format!(
+                "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let response = read_response_head(&mut sock).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "expected the chained CONNECT to be tunnelled, got: {response:?}"
+        );
+
+        sock.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        match tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut buf)).await {
+            Ok(Ok(_)) => assert_eq!(buf, *b"ping"),
+            _ => panic!("tunnelled write was not echoed back through the upstream proxy"),
+        }
+
+        handle.shutdown();
+    }
+
+    /// A credentialed CONNECT to an `upstream_bypass` host must still tunnel
+    /// directly to the target, not through the upstream proxy.
+    #[tokio::test]
+    async fn upstream_bypass_connect_with_auth_tunnels_direct() {
+        use base64::Engine;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let direct = spawn_mock_upstream().await;
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: true,
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: "127.0.0.1:1".to_string(),
+                auth: None,
+                bypass_hosts: vec!["127.0.0.1".to_string()],
+            }),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+        let creds = base64::engine::general_purpose::STANDARD
+            .encode(format!("nono:{}", handle.token.as_str()));
+
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(
+            format!(
+                "CONNECT {direct} HTTP/1.1\r\nHost: {direct}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let response = read_response_head(&mut sock).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "expected the bypassed CONNECT to be tunnelled, got: {response:?}"
+        );
+
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        match tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf)).await {
+            Ok(Ok(n)) => assert!(
+                String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK"),
+                "the direct tunnel must reach the bypassed target"
+            ),
+            _ => panic!("the direct tunnel did not relay the request"),
+        }
+
+        handle.shutdown();
+    }
+
+    /// With auth disabled, an unauthenticated CONNECT must still chain through
+    /// the upstream proxy without being challenged.
+    #[tokio::test]
+    async fn upstream_proxy_no_auth_connect_tunnels_without_challenge() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: false,
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: spawn_mock_external_proxy().await,
+                auth: None,
+                bypass_hosts: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n")
+            .await
+            .unwrap();
+
+        let response = read_response_head(&mut sock).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "with --no-auth the CONNECT must tunnel without a challenge, got: {response:?}"
+        );
+        assert!(
+            !response.contains("407"),
+            "auth must not be enforced on the chained path when disabled, got: {response:?}"
+        );
+
+        sock.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        match tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut buf)).await {
+            Ok(Ok(_)) => assert_eq!(buf, *b"ping"),
+            _ => panic!("tunnelled write was not echoed back through the upstream proxy"),
+        }
+
+        handle.shutdown();
+    }
+
+    /// With auth disabled, an unauthenticated CONNECT to an `upstream_bypass`
+    /// host must still tunnel directly without being challenged.
+    #[tokio::test]
+    async fn upstream_bypass_no_auth_connect_tunnels_without_challenge() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let direct = spawn_mock_upstream().await;
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: false,
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: "127.0.0.1:1".to_string(),
+                auth: None,
+                bypass_hosts: vec!["127.0.0.1".to_string()],
+            }),
+            ..Default::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let mut sock = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        sock.write_all(format!("CONNECT {direct} HTTP/1.1\r\nHost: {direct}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+
+        let response = read_response_head(&mut sock).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "with --no-auth the CONNECT must tunnel without a challenge, got: {response:?}"
+        );
+        assert!(
+            !response.contains("407"),
+            "auth must not be enforced on the bypass path when disabled, got: {response:?}"
+        );
+
+        sock.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        match tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf)).await {
+            Ok(Ok(n)) => assert!(
+                String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK"),
+                "the direct tunnel must reach the bypassed target"
+            ),
+            _ => panic!("the direct tunnel did not relay the request"),
         }
 
         handle.shutdown();
@@ -4647,11 +7449,24 @@ mod tests {
         nonce: String,
         real: Vec<u8>,
         admitted_consumer: String,
+        credential_name: String,
     }
 
     impl crate::token::NonceResolver for TestResolver {
         fn resolve(&self, nonce: &str, consumer: &str) -> Option<Zeroizing<Vec<u8>>> {
             if nonce == self.nonce && consumer == self.admitted_consumer {
+                Some(Zeroizing::new(self.real.clone()))
+            } else {
+                None
+            }
+        }
+
+        fn resolve_for_credentials(
+            &self,
+            nonce: &str,
+            allowed: &[String],
+        ) -> Option<Zeroizing<Vec<u8>>> {
+            if nonce == self.nonce && allowed.iter().any(|a| a == &self.credential_name) {
                 Some(Zeroizing::new(self.real.clone()))
             } else {
                 None
@@ -4670,12 +7485,13 @@ mod tests {
             nonce: nonce.clone(),
             real: b"real-secret".to_vec(),
             admitted_consumer: "proxy.headroom".to_string(),
+            credential_name: "partner-token".to_string(),
         };
         let headers = format!(
             "Host: 127.0.0.1:8787\r\nAuthorization: Bearer {nonce}\r\nProxy-Authorization: Basic abc\r\n"
         );
         let (redeemed, swapped) =
-            strip_and_redeem_proxy_headers(headers.as_bytes(), "proxy.headroom", &resolver);
+            strip_and_redeem_proxy_headers(headers.as_bytes(), "proxy.headroom", &[], &resolver);
         assert!(swapped, "a real credential was swapped in");
         let s = String::from_utf8(redeemed).unwrap();
         assert!(
@@ -4700,10 +7516,11 @@ mod tests {
             nonce: nonce.clone(),
             real: b"real-secret".to_vec(),
             admitted_consumer: "proxy.other-route".to_string(),
+            credential_name: "partner-token".to_string(),
         };
         let headers = format!("Authorization: Bearer {nonce}\r\n");
         let (redeemed, swapped) =
-            strip_and_redeem_proxy_headers(headers.as_bytes(), "proxy.headroom", &resolver);
+            strip_and_redeem_proxy_headers(headers.as_bytes(), "proxy.headroom", &[], &resolver);
         assert!(
             !swapped,
             "no credential was swapped in for an unadmitted nonce"
@@ -4715,33 +7532,224 @@ mod tests {
         );
     }
 
+    /// Two routes sharing an upstream are indistinguishable on the absolute-form
+    /// path, so only credentials both routes redeem may be honored.
+    #[tokio::test]
+    async fn shared_redeem_phantoms_intersects_routes_on_one_upstream() {
+        let mut a = declarative_route("https://api.example.com");
+        a.prefix = "svc-a".to_string();
+        a.redeem_phantoms = vec!["shared-token".to_string(), "a-only".to_string()];
+        let mut b = declarative_route("https://api.example.com");
+        b.prefix = "svc-b".to_string();
+        b.redeem_phantoms = vec!["shared-token".to_string(), "b-only".to_string()];
+        let mut solo = declarative_route("https://other.example.com");
+        solo.prefix = "svc-solo".to_string();
+        solo.redeem_phantoms = vec!["solo-token".to_string()];
+
+        let store = crate::route::RouteStore::load(&[a, b, solo]).await.unwrap();
+        assert_eq!(
+            shared_redeem_phantoms(&store, "api.example.com:443"),
+            Some(vec!["shared-token".to_string()])
+        );
+        assert_eq!(
+            shared_redeem_phantoms(&store, "other.example.com:443"),
+            Some(vec!["solo-token".to_string()])
+        );
+        assert_eq!(
+            shared_redeem_phantoms(&store, "unrelated.example.com:443"),
+            None
+        );
+    }
+
+    /// Disjoint lists must deny outright, not fall back to grant-set auth — an
+    /// empty allow-list is the grant-set sentinel, so it cannot mean "deny".
+    #[tokio::test]
+    async fn shared_redeem_phantoms_denies_when_routes_agree_on_nothing() {
+        let mut a = declarative_route("https://api.example.com");
+        a.prefix = "svc-a".to_string();
+        a.redeem_phantoms = vec!["a-only".to_string()];
+        let mut b = declarative_route("https://api.example.com");
+        b.prefix = "svc-b".to_string();
+        b.redeem_phantoms = vec!["b-only".to_string()];
+
+        let store = crate::route::RouteStore::load(&[a, b]).await.unwrap();
+        assert_eq!(shared_redeem_phantoms(&store, "api.example.com:443"), None);
+    }
+
+    /// Routes that declare nothing keep the pre-existing grant-set path.
+    #[tokio::test]
+    async fn shared_redeem_phantoms_empty_when_no_route_declares_any() {
+        let mut a = declarative_route("https://api.example.com");
+        a.prefix = "svc-a".to_string();
+        let mut b = declarative_route("https://api.example.com");
+        b.prefix = "svc-b".to_string();
+
+        let store = crate::route::RouteStore::load(&[a, b]).await.unwrap();
+        assert_eq!(
+            shared_redeem_phantoms(&store, "api.example.com:443"),
+            Some(Vec::new())
+        );
+    }
+
     #[test]
     fn strip_and_redeem_proxy_headers_leaves_headers_without_nonce_unchanged() {
         let resolver = TestResolver {
             nonce: make_nonce(),
             real: b"real-secret".to_vec(),
             admitted_consumer: "proxy.headroom".to_string(),
+            credential_name: "partner-token".to_string(),
         };
         let headers = b"Host: 127.0.0.1:8787\r\nAccept: */*\r\n";
         let (redeemed, swapped) =
-            strip_and_redeem_proxy_headers(headers, "proxy.headroom", &resolver);
+            strip_and_redeem_proxy_headers(headers, "proxy.headroom", &[], &resolver);
         assert!(!swapped);
         assert_eq!(redeemed, headers);
+    }
+
+    /// A route declaring `redeem_phantoms` redeems by credential name, so the
+    /// absolute-form path must admit a phantom the consumer grant set would not.
+    #[test]
+    fn strip_and_redeem_proxy_headers_redeems_by_value_for_declared_route() {
+        let nonce = make_nonce();
+        let resolver = TestResolver {
+            nonce: nonce.clone(),
+            real: b"real-secret".to_vec(),
+            admitted_consumer: "proxy.other-route".to_string(),
+            credential_name: "partner-token".to_string(),
+        };
+        let headers = format!("Authorization: Bearer {nonce}\r\n");
+        let allowed = vec!["partner-token".to_string()];
+        let (redeemed, swapped) = strip_and_redeem_proxy_headers(
+            headers.as_bytes(),
+            "proxy.headroom",
+            &allowed,
+            &resolver,
+        );
+        assert!(
+            swapped,
+            "declared redeem_phantoms admits the phantom by value"
+        );
+        let s = String::from_utf8(redeemed).unwrap();
+        assert!(
+            s.contains("Authorization: Bearer real-secret"),
+            "got: {s:?}"
+        );
+        assert!(
+            !s.contains(&nonce),
+            "phantom nonce must not reach upstream: {s:?}"
+        );
+    }
+
+    /// Resolver minting a templated phantom, as an OAuth-capture store does.
+    /// Keyed on the whole rendered phantom, which carries no `nono_` marker.
+    struct TemplatedResolver {
+        phantom: String,
+        template: crate::token::PhantomTemplate,
+        real: Vec<u8>,
+    }
+
+    impl crate::token::NonceResolver for TemplatedResolver {
+        fn resolve(&self, nonce: &str, _consumer: &str) -> Option<Zeroizing<Vec<u8>>> {
+            (nonce == self.phantom).then(|| Zeroizing::new(self.real.clone()))
+        }
+
+        fn rewrite_header_value(&self, value: &str, consumer: &str) -> Option<String> {
+            crate::token::rewrite_first_phantom(
+                value,
+                std::slice::from_ref(&self.template),
+                |nonce| self.resolve(nonce, consumer),
+            )
+        }
+    }
+
+    /// The whole templated span must be replaced, or the prefix reaches
+    /// upstream glued to the real credential and the request 401s.
+    #[test]
+    fn strip_and_redeem_proxy_headers_redeems_templated_phantom() {
+        let template = crate::token::PhantomTemplate::parse("sk-ant-oat01-{}").unwrap();
+        let phantom = template.render(&"b".repeat(64));
+        let resolver = TemplatedResolver {
+            phantom: phantom.clone(),
+            template,
+            real: b"sk-ant-real".to_vec(),
+        };
+        let headers = format!("Authorization: Bearer {phantom}\r\n");
+        let (redeemed, swapped) =
+            strip_and_redeem_proxy_headers(headers.as_bytes(), "proxy.headroom", &[], &resolver);
+        assert!(
+            swapped,
+            "templated phantom must redeem on absolute-form path"
+        );
+        let s = String::from_utf8(redeemed).unwrap();
+        assert!(
+            s.contains("Authorization: Bearer sk-ant-real"),
+            "got: {s:?}"
+        );
+        assert!(
+            !s.contains("sk-ant-oat01-"),
+            "template prefix must not reach upstream: {s:?}"
+        );
+    }
+
+    /// Wait for the fixture's headers and Content-Length body before replying.
+    /// A TCP read can contain just part of either, even over loopback.
+    async fn read_origin_request(stream: impl tokio::io::AsyncRead + Unpin) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                request.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).await.unwrap();
+            request.push_str(&String::from_utf8_lossy(&body));
+            request
+        })
+        .await
+        .expect("origin must receive a complete request")
+    }
+
+    #[tokio::test]
+    async fn origin_fixture_reads_fragmented_request_without_waiting_for_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut sender, receiver) = tokio::io::duplex(16);
+        let reader = tokio::spawn(read_origin_request(receiver));
+        let body = "fragmented request body";
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-LeNgTh: {}\r\n\r\n",
+            body.len()
+        );
+        sender.write_all(head.as_bytes()).await.unwrap();
+        tokio::task::yield_now().await;
+        sender.write_all(body.as_bytes()).await.unwrap();
+        assert_eq!(reader.await.unwrap(), format!("{head}{body}"));
     }
 
     /// Spawn a one-shot local HTTP/1.1 origin server that echoes the received
     /// request line back in the body and returns 200. Returns its address and
     /// a receiver that yields the raw request bytes it saw.
     async fn spawn_echo_origin() -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<String>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let received = String::from_utf8_lossy(&buf[..n]).to_string();
+                let received = read_origin_request(&mut sock).await;
                 let body = "ok";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -4754,6 +7762,83 @@ mod tests {
             }
         });
         (addr, rx)
+    }
+
+    /// Regression: a keep-alive upstream (e.g. uvicorn serving an MCP
+    /// Streamable HTTP endpoint) must not leave the forward path waiting for
+    /// EOF, and the client must be told not to reuse the connection.
+    ///
+    /// The origin behaves like a keep-alive server: it closes after the
+    /// response only when the request says `Connection: close`, otherwise it
+    /// holds the socket open well past the test timeout.
+    #[tokio::test]
+    async fn forward_http_keep_alive_upstream_does_not_stall() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = listener.local_addr().unwrap();
+        let (tx, origin_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let received = read_origin_request(&mut sock).await;
+            let body = "event: message\r\ndata: {}\r\n\r\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nmcp-session-id: s1\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes()).await;
+            let close_requested = received
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("connection: close"));
+            let _ = tx.send(received);
+            if !close_requested {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            require_auth: false,
+            ..ProxyConfig::default()
+        };
+        let handle = start(config).await.unwrap();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+        let request = format!(
+            "POST http://127.0.0.1:{port}/mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=30\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+            port = origin_addr.port(),
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .expect("proxy must close the inbound connection once the response ends")
+        .unwrap();
+        let response = String::from_utf8_lossy(&response).to_lowercase();
+        assert!(response.starts_with("http/1.1 200"), "got: {response}");
+        assert!(response.contains("mcp-session-id: s1"), "got: {response}");
+        assert!(response.contains("connection: close"), "got: {response}");
+        assert!(!response.contains("keep-alive"), "got: {response}");
+        assert!(
+            response.ends_with("0\r\n\r\n"),
+            "body truncated: {response}"
+        );
+
+        let received = origin_rx.await.unwrap().to_lowercase();
+        assert!(received.contains("connection: close"), "got: {received}");
+        assert!(!received.contains("keep-alive"), "got: {received}");
+        assert!(received.ends_with(body), "body not forwarded: {received}");
     }
 
     /// Absolute-form http:// to an ALLOWED host is forwarded and returns the
@@ -4854,6 +7939,7 @@ mod tests {
         let config = ProxyConfig {
             allowed_hosts: vec!["127.0.0.1".to_string()],
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "svc".to_string(),
                 upstream: "https://api.example.com".to_string(),
                 credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
@@ -4865,6 +7951,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -4954,6 +8041,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -4963,6 +8051,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                redeem_phantoms: Vec::new(),
                 upgrades: vec![],
             }],
             ..ProxyConfig::default()
@@ -4971,6 +8060,7 @@ mod tests {
             nonce: nonce.clone(),
             real: b"real-secret".to_vec(),
             admitted_consumer: "proxy.local".to_string(),
+            credential_name: "partner-token".to_string(),
         };
         let handle = start_with_nonce_resolver(config, None, None, Some(Arc::new(resolver)))
             .await
@@ -5051,6 +8141,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -5060,6 +8151,7 @@ mod tests {
                 aws_auth: None,
                 spiffe: None,
                 rate_limit: None,
+                redeem_phantoms: Vec::new(),
                 upgrades: vec![],
             }],
             ..ProxyConfig::default()
@@ -5068,6 +8160,7 @@ mod tests {
             nonce: make_nonce(),
             real: b"real-secret".to_vec(),
             admitted_consumer: "proxy.local".to_string(),
+            credential_name: "partner-token".to_string(),
         };
         let handle = start_with_nonce_resolver(config, None, None, Some(Arc::new(resolver)))
             .await
@@ -5151,6 +8244,247 @@ mod tests {
                     && e.denial_category
                         == Some(nono::undo::NetworkAuditDenialCategory::HostDenied)),
             "expected a HostDenied audit event, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    // ========================================================================
+    // Forward-proxy endpoint-rule enforcement — issue #2174
+    // ========================================================================
+
+    /// A route whose legacy `endpoint_rules` allow only `GET /get`, as
+    /// produced by `allow_domain` entries with `endpoints` (or URL-form
+    /// `--allow-domain 'https://host/get'`).
+    fn get_only_route_config(upstream: String) -> crate::config::RouteConfig {
+        crate::config::RouteConfig {
+            redeem_phantoms: Vec::new(),
+            prefix: "get-only".to_string(),
+            upstream,
+            credential_key: None,
+            inject_mode: Default::default(),
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy: None,
+            env_var: None,
+            phantom_format: None,
+            endpoint_rules: vec![crate::config::EndpointRule {
+                method: "GET".to_string(),
+                path: "/get".into(),
+            }],
+            endpoint_policy: None,
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            oauth2: None,
+            aws_auth: None,
+            spiffe: None,
+            upgrades: vec![],
+            rate_limit: None,
+        }
+    }
+
+    /// Wrong METHOD on an allowed host must be denied by the route's
+    /// endpoint rules: plain-HTTP forward requests are the cleartext twin of
+    /// intercepted CONNECT traffic and must obey the same L7 policy.
+    #[tokio::test]
+    async fn forward_http_wrong_method_denied_by_endpoint_rules() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (origin_addr, _origin_rx) = spawn_echo_origin().await;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            routes: vec![get_only_route_config(format!(
+                "http://127.0.0.1:{}",
+                origin_addr.port()
+            ))],
+            ..ProxyConfig::default()
+        };
+        let handle = start(config).await.unwrap();
+        let token = handle.token.to_string();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let creds = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(format!("nono:{}", token))
+        };
+        let request = format!(
+            "DELETE http://127.0.0.1:{}/get HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port(),
+            creds
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let response_str = String::from_utf8_lossy(&response);
+        assert!(
+            response_str.starts_with("HTTP/1.1 403"),
+            "expected 403 for DELETE against a GET-only endpoint rule, got: {}",
+            response_str
+        );
+
+        let events = handle.drain_audit_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.decision == nono::undo::NetworkAuditDecision::Deny
+                    && e.target == "127.0.0.1"
+                    && e.denial_category
+                        == Some(nono::undo::NetworkAuditDenialCategory::EndpointPolicy)),
+            "expected an EndpointPolicy deny audit event, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    /// Wrong PATH on an allowed host must be denied by the route's endpoint
+    /// rules.
+    #[tokio::test]
+    async fn forward_http_wrong_path_denied_by_endpoint_rules() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (origin_addr, _origin_rx) = spawn_echo_origin().await;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            routes: vec![get_only_route_config(format!(
+                "http://127.0.0.1:{}",
+                origin_addr.port()
+            ))],
+            ..ProxyConfig::default()
+        };
+        let handle = start(config).await.unwrap();
+        let token = handle.token.to_string();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let creds = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(format!("nono:{}", token))
+        };
+        let request = format!(
+            "GET http://127.0.0.1:{}/headers HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port(),
+            creds
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let response_str = String::from_utf8_lossy(&response);
+        assert!(
+            response_str.starts_with("HTTP/1.1 403"),
+            "expected 403 for /headers against a GET-only /get rule, got: {}",
+            response_str
+        );
+
+        handle.shutdown();
+    }
+
+    /// A request matching the endpoint rules is still forwarded: the gate
+    /// must not over-block.
+    #[tokio::test]
+    async fn forward_http_matching_endpoint_rule_is_forwarded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (origin_addr, origin_rx) = spawn_echo_origin().await;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            routes: vec![get_only_route_config(format!(
+                "http://127.0.0.1:{}",
+                origin_addr.port()
+            ))],
+            ..ProxyConfig::default()
+        };
+        let handle = start(config).await.unwrap();
+        let token = handle.token.to_string();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let creds = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(format!("nono:{}", token))
+        };
+        let request = format!(
+            "GET http://127.0.0.1:{}/get HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port(),
+            creds
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let response_str = String::from_utf8_lossy(&response);
+        assert!(
+            response_str.starts_with("HTTP/1.1 200"),
+            "expected upstream 200 for GET /get matching the rule, got: {}",
+            response_str
+        );
+
+        let received = origin_rx.await.unwrap();
+        assert!(
+            received.starts_with("GET /get HTTP/1.1"),
+            "upstream should see origin-form request line, got: {received:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    /// The exact issue #2174 scenario: `allow_domain` endpoint rules compile
+    /// to `https://` upstreams (port 443) while HTTP_PROXY sends plain
+    /// `http://` requests to the default port 80. The rules must still gate
+    /// the plain-HTTP request.
+    #[tokio::test]
+    async fn forward_http_enforces_https_route_rules_on_default_port() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            routes: vec![get_only_route_config("https://127.0.0.1".to_string())],
+            ..ProxyConfig::default()
+        };
+        let handle = start(config).await.unwrap();
+        let token = handle.token.to_string();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let creds = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(format!("nono:{}", token))
+        };
+        // Port 80 (plain-HTTP default) against a route registered at port
+        // 443 — previously bypassed the rules entirely.
+        let request = format!(
+            "DELETE http://127.0.0.1:80/get HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            creds
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let response_str = String::from_utf8_lossy(&response);
+        assert!(
+            response_str.starts_with("HTTP/1.1 403"),
+            "expected 403 for DELETE http://host:80/get against a GET-only https route, got: {}",
+            response_str
         );
 
         handle.shutdown();
@@ -5245,6 +8579,7 @@ mod tests {
         // reverse handler at all, not the forward path.
         let config = ProxyConfig {
             routes: vec![crate::config::RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "openai".to_string(),
                 upstream: "https://api.openai.com".to_string(),
                 credential_key: Some("env://NONO_TEST_TOTALLY_MISSING".to_string()),
@@ -5256,6 +8591,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 endpoint_policy: None,
                 tls_ca: None,
@@ -5297,6 +8633,299 @@ mod tests {
                 .any(|e| e.mode == nono::undo::NetworkAuditMode::Reverse),
             "expected a Reverse-mode audit event, got: {events:?}"
         );
+
+        handle.shutdown();
+    }
+
+    // --- Network approval on the plain-HTTP forward path (issue #2261) ---
+
+    /// Start a proxy whose allowlist excludes `127.0.0.1`, with a network
+    /// approval backend that always answers `decision`.
+    async fn start_forward_approval_proxy(
+        config: ProxyConfig,
+        decision: nono::ApprovalDecision,
+    ) -> (ProxyHandle, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend: Arc<dyn nono::ApprovalBackend> = Arc::new(crate::test_env::CountingBackend {
+            decision,
+            calls: Arc::clone(&calls),
+        });
+        let handle = start_with_network_approval(
+            config,
+            None,
+            None,
+            None,
+            Some(backend),
+            "test-session".to_string(),
+        )
+        .await
+        .unwrap();
+        (handle, calls)
+    }
+
+    /// Send one absolute-form `GET` for `target` through the proxy and return
+    /// the full response.
+    async fn send_forward_get(handle: &ProxyHandle, target: &str, host_header: &str) -> String {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let creds = base64::engine::general_purpose::STANDARD
+            .encode(format!("nono:{}", handle.token.as_str()));
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).to_string()
+    }
+
+    fn not_allowlisted_config() -> ProxyConfig {
+        ProxyConfig {
+            allowed_hosts: vec!["example.com".to_string()],
+            ..ProxyConfig::default()
+        }
+    }
+
+    /// An allowlist miss over plain HTTP asks the approval backend, and an
+    /// approved host is forwarded and audited as `ApproveGranted`.
+    #[tokio::test]
+    async fn forward_http_allowlist_miss_is_forwarded_when_approved() {
+        let (origin_addr, origin_rx) = spawn_echo_origin().await;
+        let (handle, calls) =
+            start_forward_approval_proxy(not_allowlisted_config(), nono::ApprovalDecision::Granted)
+                .await;
+
+        let authority = format!("127.0.0.1:{}", origin_addr.port());
+        let response =
+            send_forward_get(&handle, &format!("http://{authority}/hello"), &authority).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "approved host should be forwarded, got: {response}"
+        );
+        let received = origin_rx.await.unwrap();
+        assert!(
+            received.starts_with("GET /hello HTTP/1.1"),
+            "upstream should see origin-form request, got: {received:?}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let events = handle.drain_audit_events();
+        assert!(
+            events.iter().any(
+                |e| e.decision == nono::undo::NetworkAuditDecision::ApproveGranted
+                    && e.target == "127.0.0.1"
+                    && e.approval_backend.as_deref() == Some("counting")
+            ),
+            "expected an ApproveGranted audit event, got: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.decision == nono::undo::NetworkAuditDecision::Allow
+                    && e.status == Some(200)
+                    && e.approval_backend.as_deref() == Some("counting")),
+            "expected the L7 event to carry the approving backend, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    /// A refused plain-HTTP allowlist miss returns 403 and audits
+    /// `ApproveDenied`.
+    #[tokio::test]
+    async fn forward_http_allowlist_miss_is_403_when_approval_denied() {
+        let (handle, calls) = start_forward_approval_proxy(
+            not_allowlisted_config(),
+            nono::ApprovalDecision::Denied {
+                reason: "operator said no".to_string(),
+            },
+        )
+        .await;
+
+        let response = send_forward_get(&handle, "http://127.0.0.1:9/secret", "127.0.0.1:9").await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "denied approval should 403, got: {response}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let events = handle.drain_audit_events();
+        assert!(
+            events.iter().any(
+                |e| e.decision == nono::undo::NetworkAuditDecision::ApproveDenied
+                    && e.target == "127.0.0.1"
+                    && e.approval_backend.as_deref() == Some("counting")
+                    && e.denial_category
+                        == Some(nono::undo::NetworkAuditDenialCategory::HostDenied)
+            ),
+            "expected an ApproveDenied audit event, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    /// A cloud-metadata target is a hard denial: the backend is never asked,
+    /// even though it would grant.
+    #[tokio::test]
+    async fn forward_http_metadata_target_is_never_prompted() {
+        let (handle, calls) =
+            start_forward_approval_proxy(not_allowlisted_config(), nono::ApprovalDecision::Granted)
+                .await;
+
+        let response = send_forward_get(
+            &handle,
+            "http://169.254.169.254/latest/meta-data/",
+            "169.254.169.254",
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "metadata target must be denied, got: {response}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let events = handle.drain_audit_events();
+        assert!(
+            events
+                .iter()
+                .all(|e| e.decision != nono::undo::NetworkAuditDecision::ApproveGranted),
+            "metadata target must not be approved, got: {events:?}"
+        );
+
+        handle.shutdown();
+    }
+
+    /// When the request would be chained through the external proxy, approval
+    /// is not offered, matching the CONNECT external-proxy path.
+    #[tokio::test]
+    async fn forward_http_external_proxy_chain_is_never_prompted() {
+        let config = ProxyConfig {
+            external_proxy: Some(crate::config::ExternalProxyConfig {
+                address: "127.0.0.1:9".to_string(),
+                auth: None,
+                bypass_hosts: Vec::new(),
+            }),
+            ..not_allowlisted_config()
+        };
+        let (handle, calls) =
+            start_forward_approval_proxy(config, nono::ApprovalDecision::Granted).await;
+
+        let response = send_forward_get(&handle, "http://127.0.0.1:9/secret", "127.0.0.1:9").await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "chained allowlist miss must be denied, got: {response}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        handle.shutdown();
+    }
+
+    /// Origin that accepts any number of connections and answers each with
+    /// `200 OK`, so one test can open a CONNECT tunnel and send a forward
+    /// request to the same `host:port`.
+    async fn spawn_multi_origin() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if sock.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Send a CONNECT for `authority` through the proxy and return the status
+    /// line of the proxy's reply.
+    async fn send_connect(handle: &ProxyHandle, authority: &str) -> String {
+        use base64::Engine;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+            .await
+            .unwrap();
+        let creds = base64::engine::general_purpose::STANDARD
+            .encode(format!("nono:{}", handle.token.as_str()));
+        let request = format!(
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic {creds}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        tokio::io::BufReader::new(stream)
+            .read_line(&mut status)
+            .await
+            .unwrap();
+        status
+    }
+
+    /// An "Always allow" given on a CONNECT tunnel also covers plain-HTTP
+    /// forward requests to the same `host:port`: both paths share the session
+    /// cache, so the backend is consulted only once.
+    #[tokio::test]
+    async fn forward_http_reuses_connect_session_grant() {
+        let origin_addr = spawn_multi_origin().await;
+        let (handle, calls) = start_forward_approval_proxy(
+            not_allowlisted_config(),
+            nono::ApprovalDecision::GrantedForSession,
+        )
+        .await;
+
+        let authority = format!("127.0.0.1:{}", origin_addr.port());
+        let status = send_connect(&handle, &authority).await;
+        assert!(
+            status.starts_with("HTTP/1.1 200"),
+            "approved CONNECT should be established, got: {status}"
+        );
+
+        let response =
+            send_forward_get(&handle, &format!("http://{authority}/hello"), &authority).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "session-granted host should be forwarded, got: {response}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        handle.shutdown();
+    }
+
+    /// An "Always deny" given on a plain-HTTP forward request also blocks a
+    /// CONNECT tunnel to the same `host:port` without re-prompting.
+    #[tokio::test]
+    async fn connect_reuses_forward_http_session_denial() {
+        let origin_addr = spawn_multi_origin().await;
+        let (handle, calls) = start_forward_approval_proxy(
+            not_allowlisted_config(),
+            nono::ApprovalDecision::DeniedForSession,
+        )
+        .await;
+
+        let authority = format!("127.0.0.1:{}", origin_addr.port());
+        let response =
+            send_forward_get(&handle, &format!("http://{authority}/hello"), &authority).await;
+        assert!(
+            response.starts_with("HTTP/1.1 403"),
+            "session-denied host should 403, got: {response}"
+        );
+
+        let status = send_connect(&handle, &authority).await;
+        assert!(
+            status.starts_with("HTTP/1.1 403"),
+            "session-denied CONNECT should 403, got: {status}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         handle.shutdown();
     }

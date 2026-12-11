@@ -7,98 +7,6 @@ use std::sync::{Arc, Mutex};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::writer::MakeWriter;
 
-pub(crate) fn normalize_legacy_flag_env_vars() {
-    copy_legacy_env_var("NONO_NET_BLOCK", "NONO_BLOCK_NET");
-    copy_legacy_env_var("NONO_NET_ALLOW", "NONO_ALLOW_NET");
-    copy_legacy_env_var("NONO_ALLOW_PROXY", "NONO_ALLOW_DOMAIN");
-    copy_legacy_env_var("NONO_PROXY_ALLOW", "NONO_ALLOW_DOMAIN");
-    copy_legacy_env_var("NONO_PROXY_CREDENTIAL", "NONO_CREDENTIAL");
-    copy_legacy_env_var("NONO_EXTERNAL_PROXY", "NONO_UPSTREAM_PROXY");
-    copy_legacy_env_var("NONO_EXTERNAL_PROXY_BYPASS", "NONO_UPSTREAM_BYPASS");
-}
-
-/// Collect deprecation warnings for legacy network flags and env vars.
-///
-/// Every legacy flag below is ASCII, so comparing lossily can only fail to
-/// match an argument that was never a legacy flag to begin with.
-pub(crate) fn collect_legacy_network_warnings(args: &[std::ffi::OsString]) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let args: Vec<std::borrow::Cow<'_, str>> = args
-        .iter()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy())
-        .collect();
-
-    // (legacy, replacement, remove_by)
-    for (legacy, replacement, remove_by) in [
-        (
-            "--allow-net",
-            Some("network is unrestricted by default"),
-            None,
-        ),
-        (
-            "--net-allow",
-            Some("network is unrestricted by default"),
-            None,
-        ),
-        ("--allow-proxy", Some("--allow-domain"), None),
-        ("--proxy-allow", Some("--allow-domain"), None),
-        ("--proxy-credential", Some("--credential"), Some("v1.0.0")),
-        ("--allow-bind", Some("--listen-port"), None),
-        ("--allow-port", Some("--open-port"), None),
-        ("--external-proxy", Some("--upstream-proxy"), None),
-        ("--external-proxy-bypass", Some("--upstream-bypass"), None),
-        ("--net-block", Some("--block-net"), None),
-    ] {
-        if args
-            .iter()
-            .any(|arg| arg.as_ref() == legacy || arg.starts_with(&format!("{legacy}=")))
-        {
-            let mut message = if let Some(replacement) = replacement {
-                format!("Warning: `{legacy}` is deprecated; use `{replacement}` instead.")
-            } else {
-                format!("Warning: `{legacy}` is deprecated.")
-            };
-            if let Some(v) = remove_by {
-                message.push_str(&format!(" Will be removed in {v}."));
-            }
-            warnings.push(message);
-        }
-    }
-
-    // (legacy, replacement, remove_by)
-    for (legacy, replacement, remove_by) in [
-        ("NONO_NET_BLOCK", "NONO_BLOCK_NET", None),
-        ("NONO_NET_ALLOW", "NONO_ALLOW_NET", None),
-        ("NONO_ALLOW_PROXY", "NONO_ALLOW_DOMAIN", None),
-        ("NONO_PROXY_ALLOW", "NONO_ALLOW_DOMAIN", None),
-        ("NONO_PROXY_CREDENTIAL", "NONO_CREDENTIAL", Some("v1.0.0")),
-        ("NONO_EXTERNAL_PROXY", "NONO_UPSTREAM_PROXY", None),
-        ("NONO_EXTERNAL_PROXY_BYPASS", "NONO_UPSTREAM_BYPASS", None),
-    ] {
-        if std::env::var_os(legacy).is_some() {
-            let mut message =
-                format!("Warning: `{legacy}` is deprecated; use `{replacement}` instead.");
-            if let Some(v) = remove_by {
-                message.push_str(&format!(" Will be removed in {v}."));
-            }
-            warnings.push(message);
-        }
-    }
-
-    warnings
-}
-
-pub(crate) fn print_legacy_network_warnings(warnings: &[String], silent: bool) {
-    if silent {
-        return;
-    }
-
-    for warning in warnings {
-        eprintln!("  [nono] {warning}");
-    }
-}
-
 pub(crate) fn init_theme(cli: &Cli) {
     let config_theme = config::user::load_user_config()
         .ok()
@@ -108,7 +16,7 @@ pub(crate) fn init_theme(cli: &Cli) {
     theme::init(cli.theme.as_deref(), config_theme.as_deref());
 }
 
-/// Initialize tracing for an internal re-exec entrypoint (e.g. the tool-sandbox
+/// Initialize tracing for an internal re-exec entrypoint (e.g. the command-mediation
 /// child launcher), which returns from `main()` before [`init_tracing`] runs and
 /// therefore has no subscriber of its own.
 ///
@@ -118,6 +26,7 @@ pub(crate) fn init_theme(cli: &Cli) {
 /// `RUST_LOG=debug`. It is a no-op when `RUST_LOG` is unset or empty, so normal
 /// runs stay silent. Errors from a double-init are swallowed: the launcher only
 /// ever calls this once, but `try_init` keeps it defensive.
+#[cfg(target_os = "macos")]
 pub(crate) fn init_internal_entrypoint_tracing() {
     let Some(filter) = std::env::var_os("RUST_LOG") else {
         return;
@@ -135,8 +44,12 @@ pub(crate) fn init_internal_entrypoint_tracing() {
 }
 
 pub(crate) fn init_tracing(cli: &Cli) {
+    // Resolve the log file filter before RUST_LOG is exported below. Under
+    // `--silent` the export is "off", which must not reach the log file.
+    let file_filter = tracing_filter(cli, true);
+
     // Export the resolved CLI verbosity into RUST_LOG (unless already set) so it
-    // propagates to internal re-exec subprocesses — notably the tool-sandbox
+    // propagates to internal re-exec subprocesses — notably the command-mediation
     // child launcher, which forwards RUST_LOG and inits its own subscriber. This
     // makes `-vv` surface the brokered child's generated Seatbelt profile too,
     // not just the parent's logs.
@@ -154,7 +67,7 @@ pub(crate) fn init_tracing(cli: &Cli) {
         Some(path) => match SharedFileMakeWriter::new(path) {
             Ok(writer) => {
                 tracing_subscriber::fmt()
-                    .with_env_filter(tracing_filter(cli))
+                    .with_env_filter(file_filter)
                     .with_target(false)
                     .with_ansi(false)
                     .with_writer(writer)
@@ -167,46 +80,43 @@ pub(crate) fn init_tracing(cli: &Cli) {
                     err
                 );
                 tracing_subscriber::fmt()
-                    .with_env_filter(tracing_filter(cli))
+                    .with_env_filter(tracing_filter(cli, false))
                     .with_target(false)
+                    .with_writer(io::stderr)
                     .init();
             }
         },
         None => {
             tracing_subscriber::fmt()
-                .with_env_filter(tracing_filter(cli))
+                .with_env_filter(tracing_filter(cli, false))
                 .with_target(false)
+                .with_writer(io::stderr)
                 .init();
         }
     }
 }
 
-#[allow(clippy::disallowed_methods)] // Single-threaded at process startup, before any threads.
-fn copy_legacy_env_var(old: &str, new: &str) {
-    if std::env::var_os(new).is_some() {
-        return;
-    }
-
-    if let Some(value) = std::env::var_os(old) {
-        // SAFETY: called during single-threaded CLI bootstrap, before any
-        // threads are spawned.
-        unsafe { std::env::set_var(new, value) };
-    }
-}
-
-fn tracing_filter(cli: &Cli) -> EnvFilter {
-    cli_log_override(cli)
-        .map(EnvFilter::new)
-        .unwrap_or_else(|| {
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"))
-        })
+// `--silent` only mutes terminal output. An explicit log file keeps the
+// verbosity / RUST_LOG filter.
+fn tracing_filter(cli: &Cli, to_file: bool) -> EnvFilter {
+    let level = if to_file {
+        cli_verbosity_level(cli)
+    } else {
+        cli_log_override(cli)
+    };
+    level.map(EnvFilter::new).unwrap_or_else(|| {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"))
+    })
 }
 
 fn cli_log_override(cli: &Cli) -> Option<&'static str> {
     if cli.silent {
         return Some("off");
     }
+    cli_verbosity_level(cli)
+}
 
+fn cli_verbosity_level(cli: &Cli) -> Option<&'static str> {
     match cli_verbosity(cli) {
         0 => None,
         1 => Some("info"),
@@ -226,8 +136,8 @@ fn cli_verbosity(cli: &Cli) -> u8 {
         | Commands::Rollback(_)
         | Commands::Trust(_)
         | Commands::Audit(_)
+        | Commands::Remote(_)
         | Commands::Platform(_)
-        | Commands::Connect(_)
         | Commands::Pull(_)
         | Commands::Remove(_)
         | Commands::Update(_)
@@ -239,9 +149,9 @@ fn cli_verbosity(cli: &Cli) -> u8 {
         | Commands::Attach(_)
         | Commands::Logs(_)
         | Commands::Inspect(_)
+        | Commands::Replay(_)
+        | Commands::Transcript(_)
         | Commands::Session(_)
-        | Commands::Prune(_)
-        | Commands::Policy(_)
         | Commands::Profile(_)
         | Commands::Pin(_)
         | Commands::Unpin(_)
@@ -300,57 +210,53 @@ impl Write for SharedFileWriter {
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedFileMakeWriter, collect_legacy_network_warnings};
-    use std::ffi::{OsStr, OsString};
+    use super::{SharedFileMakeWriter, tracing_filter};
+    use crate::cli::Cli;
+    use crate::test_env::{ENV_LOCK, EnvVarGuard};
+    use clap::Parser;
     use std::io::{Read, Write};
-    use std::os::unix::ffi::OsStrExt;
     use tracing_subscriber::fmt::writer::MakeWriter;
 
-    /// Issue #1504: this scan runs before clap, so reading argv as `String`
-    /// aborted the process before any diagnostic could be printed.
     #[test]
-    fn legacy_network_warnings_tolerate_non_utf8_args() {
-        let args = vec![
-            OsString::from("nono"),
-            OsString::from("run"),
-            OsStr::from_bytes(b"\xff").to_os_string(),
-        ];
+    fn silent_mutes_stderr_filter_but_not_log_file_filter() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = EnvVarGuard::set_all(&[("RUST_LOG", "nono_proxy::audit=info")]);
 
-        assert!(collect_legacy_network_warnings(&args).is_empty());
-    }
-
-    /// A non-UTF-8 element elsewhere in argv must not stop the scan from
-    /// recognising a legacy flag that really is present.
-    #[test]
-    fn legacy_network_warnings_still_match_alongside_non_utf8_args() {
-        let args = vec![
-            OsString::from("nono"),
-            OsString::from("run"),
-            OsString::from("--allow-net"),
-            OsStr::from_bytes(b"\xff").to_os_string(),
-        ];
-
-        let warnings = collect_legacy_network_warnings(&args);
-
-        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
-        assert!(
-            warnings[0].contains("`--allow-net` is deprecated"),
-            "warnings: {warnings:?}"
+        let cli = Cli::parse_from([
+            "nono",
+            "--silent",
+            "--log-file",
+            "/tmp/nono.log",
+            "run",
+            "--allow",
+            ".",
+            "echo",
+            "hi",
+        ]);
+        assert_eq!(tracing_filter(&cli, false).to_string(), "off");
+        assert_eq!(
+            tracing_filter(&cli, true).to_string(),
+            "nono_proxy::audit=info"
         );
-    }
 
-    /// The scan starts at argv[1] because argv[0] holds the program, which a
-    /// caller may set to anything. The same string warns when passed as a flag
-    /// and must not warn when it is the program.
-    #[test]
-    fn legacy_network_warnings_ignore_the_program_slot() {
-        let flag = OsString::from("--allow-net");
+        env.remove("RUST_LOG");
+        assert_eq!(tracing_filter(&cli, false).to_string(), "off");
+        assert_eq!(tracing_filter(&cli, true).to_string(), "warn");
 
-        let as_program = vec![flag.clone()];
-        assert!(collect_legacy_network_warnings(&as_program).is_empty());
-
-        let as_flag = vec![OsString::from("/usr/local/bin/nono"), flag];
-        assert_eq!(collect_legacy_network_warnings(&as_flag).len(), 1);
+        let cli = Cli::parse_from([
+            "nono",
+            "--silent",
+            "--log-file",
+            "/tmp/nono.log",
+            "run",
+            "-vv",
+            "--allow",
+            ".",
+            "echo",
+            "hi",
+        ]);
+        assert_eq!(tracing_filter(&cli, false).to_string(), "off");
+        assert_eq!(tracing_filter(&cli, true).to_string(), "debug");
     }
 
     #[test]

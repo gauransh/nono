@@ -17,7 +17,9 @@ use crate::launch_runtime::{
     TlsInterceptIntent, UpstreamProxyIntent,
 };
 use crate::profile;
-use crate::proxy_runtime::{apply_tls_intercept_config, build_proxy_config_from_flags};
+use crate::proxy_runtime::{
+    apply_tls_intercept_config, build_proxy_config_from_flags, resolve_tls_intercept_options,
+};
 use colored::Colorize;
 use nono::{NonoError, Result};
 use tracing::info;
@@ -36,6 +38,11 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
 
     let proxy = build_launch_options(&args)?;
     let mut proxy_config = build_proxy_config_from_flags(&proxy)?;
+    crate::proxy_runtime::oauth_store::configure(
+        &mut proxy_config,
+        &proxy,
+        &nono::CapabilitySet::default(),
+    )?;
 
     // Bind + auth settings come from the standalone flags, not the profile.
     proxy_config.bind_addr = args.listen;
@@ -51,6 +58,11 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
     // the caller points their own (possibly highly parallel) tooling at it.
     // The sandboxed paths keep the built-in default.
     proxy_config.max_connections = args.max_connections;
+
+    // Standalone mode has no rollback consumer for audit events, so disable
+    // the audit buffer entirely. Without this, the 4096-event buffer fills up
+    // and logs "audit buffer full" on every request.
+    proxy_config.enable_network_audit = false;
 
     // An explicit `--pass` pins the proxy credential to a caller-chosen value
     // instead of a random per-session token. Reject a blank password so it
@@ -90,12 +102,53 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
     // approval registry from the profile, mirroring `start_proxy_runtime`. Without
     // these, `cmd://` routes fail with "managed credential unavailable" because the
     // proxy has no backend to invoke the capture command.
+    // Standalone mode has no sandboxed child (see module doc comment above),
+    // so there is nothing untrusted that could have written to PATH; pass an
+    // empty capability set so the credential-capture browser helper's PATH
+    // is left untouched beyond dropping empty/relative entries.
     let credential_capture_backend = crate::proxy_runtime::build_credential_capture_backend(
         &proxy.credential_capture,
         proxy.session_id.clone(),
+        nono::CapabilitySet::default(),
+        proxy.session_socket_auth,
     )?;
-    let approval_registry =
-        crate::approval_runtime::build_proxy_approval_registry(proxy.command_policies.as_ref())?;
+    let approval_registry = crate::approval_runtime::build_proxy_approval_registry(
+        proxy.command_policies.as_ref(),
+        Some((
+            &proxy.network_approval_backends,
+            proxy
+                .network_approval_defaults
+                .as_ref()
+                .and_then(|defaults| defaults.backend.as_deref()),
+        )),
+        &proxy.session_id,
+    )?;
+    // Host approvals for allowlist misses, resolved exactly as on `run`. A
+    // configured backend that can't be built is an error, never a silent
+    // fallback to the static allowlist.
+    let network_approval_backend = crate::approval_runtime::resolve_supervised_approval_backend(
+        &proxy.network_approval_backends,
+        proxy
+            .network_approval_defaults
+            .as_ref()
+            .and_then(|defaults| defaults.backend.clone()),
+    )?;
+    if let Some(backend) = network_approval_backend.as_ref()
+        && crate::approval_runtime::backend_reaches_terminal(
+            &proxy.network_approval_backends,
+            backend.backend_name(),
+        )
+        && !crate::terminal_prompt::consent_prompt_available()
+    {
+        tracing::warn!(
+            "network approval backend '{}' prompts on the terminal, but no terminal is \
+             available; every host outside the allowlist will be denied",
+            backend.backend_name()
+        );
+    }
+    let network_approval_name = network_approval_backend
+        .as_ref()
+        .map(|backend| backend.backend_name().to_string());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -105,41 +158,30 @@ pub(crate) fn run_proxy(args: ProxyArgs, silent: bool) -> Result<()> {
 
     let handle = rt
         .block_on(async {
-            nono_proxy::server::start_with_approval_and_capture_registry(
+            nono_proxy::server::start_with_network_approval(
                 proxy_config.clone(),
                 approval_registry,
                 credential_capture_backend,
+                None,
+                network_approval_backend,
+                proxy.session_id.clone(),
             )
             .await
         })
         .map_err(|e| NonoError::SandboxInit(format!("Failed to start proxy: {}", e)))?;
 
-    print_connection_info(&handle, &proxy_config, args.no_auth, silent);
+    print_connection_info(
+        &handle,
+        &proxy_config,
+        args.no_auth,
+        network_approval_name.as_deref(),
+        silent,
+    );
 
     // Block the foreground until the user interrupts, then shut down cleanly.
-    //
-    // Nothing consumes the in-memory network audit buffer on the standalone
-    // path (only the sandboxed rollback path drains it), so it would fill to
-    // its 4096-event cap and then log "audit buffer full" on every subsequent
-    // request. Periodically drain it to void to keep the buffer bounded and
-    // silent. The events carry no value here — they're collected only for
-    // rollback audit recording, which this command does not perform.
     rt.block_on(async {
-        let mut drain = tokio::time::interval(std::time::Duration::from_secs(30));
-        // The first tick fires immediately; we only care about subsequent ones.
-        drain.tick().await;
-        loop {
-            tokio::select! {
-                signal = tokio::signal::ctrl_c() => {
-                    if let Err(e) = signal {
-                        tracing::warn!("failed to listen for Ctrl-C: {}; shutting down", e);
-                    }
-                    break;
-                }
-                _ = drain.tick() => {
-                    let _ = handle.drain_audit_events();
-                }
-            }
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!("failed to listen for Ctrl-C: {}; shutting down", e);
         }
     });
 
@@ -195,23 +237,40 @@ fn load_preloaded_ca(
 /// proxy) — matching `proxy_runtime::resolve_effective_proxy_settings`.
 fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
     let loaded = match args.profile {
-        Some(ref name) => Some(profile::load_profile(name)?),
+        Some(ref name) => Some(profile::load_profile_with_extends(name, &args.extends)?),
         None => None,
     };
     let network = loaded.as_ref().map(|p| &p.network);
+
+    let network_approval_backends = network
+        .map(|n| n.approval_backends.clone())
+        .unwrap_or_default();
+    // Same rule as `run`: approvals cannot lift a hard block, so a profile
+    // that asks for both is ambiguous and refused.
+    if network.is_some_and(|n| n.block) && !network_approval_backends.is_empty() {
+        return Err(NonoError::ConfigParse(
+            "network.block: true cannot be combined with network.approval_backends: a hard \
+             network block cannot be approved. For approval-only networking, set \
+             network.block to false (or omit it); otherwise remove the approval backends."
+                .to_string(),
+        ));
+    }
 
     let network_profile = args
         .network_profile
         .clone()
         .or_else(|| network.and_then(|n| n.resolved_network_profile().map(String::from)));
 
-    let mut allow_domain: Vec<profile::AllowDomainEntry> =
+    let profile_allow_domain: Vec<profile::AllowDomainEntry> =
         network.map(|n| n.allow_domain.clone()).unwrap_or_default();
-    allow_domain.extend(
-        args.allow_proxy
-            .iter()
-            .map(|s| crate::proxy_runtime::parse_allow_domain_arg(s)),
-    );
+    let cli_allow_domain: Vec<profile::AllowDomainEntry> = args
+        .allow_proxy
+        .iter()
+        .map(|s| crate::proxy_runtime::parse_allow_domain_arg(s))
+        .collect();
+    // Merge so a CLI entry for a profile domain adds to its rules instead of
+    // producing a second route that replaces them.
+    let allow_domain = profile::merge_allow_domain(&profile_allow_domain, &cli_allow_domain);
 
     let mut deny_domain: Vec<String> = network.map(|n| n.deny_domain.clone()).unwrap_or_default();
     deny_domain.extend(args.deny_proxy.iter().cloned());
@@ -239,6 +298,14 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
         .map(|p| p.credential_capture.clone())
         .unwrap_or_default();
     let command_policies = loaded.as_ref().and_then(|p| p.command_policies.clone());
+    let credential_providers = loaded
+        .as_ref()
+        .map(|p| p.credential_providers.clone())
+        .unwrap_or_default();
+    let credential_routes = loaded
+        .as_ref()
+        .map(|p| p.credential_routes.clone())
+        .unwrap_or_default();
 
     let upstream_proxy_addr = args
         .external_proxy
@@ -268,7 +335,7 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
     // `prepare_proxy_launch_options` on the sandboxed path.
     let (plain_entries, endpoint_entries): (Vec<_>, Vec<_>) = allow_domain
         .into_iter()
-        .partition(|e| !matches!(e, profile::AllowDomainEntry::WithEndpoints { endpoints, .. } if !endpoints.is_empty()));
+        .partition(|e| !e.has_endpoint_restrictions());
 
     let domain_filter =
         if network_profile.is_some() || !plain_entries.is_empty() || !deny_domain.is_empty() {
@@ -317,25 +384,38 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
         bypass: upstream_bypass,
     });
 
-    let ca_validity = args
-        .proxy_ca_validity
-        .map(|days| std::time::Duration::from_secs(u64::from(days) * 24 * 60 * 60));
+    // Merge the profile's `network.tls_intercept` with the CLI flags, mirroring
+    // the sandboxed `run`/`shell`/`wrap` path (`resolve_tls_intercept_options`)
+    // so `nono proxy` honors the same settings.
+    #[cfg(target_os = "macos")]
+    let trust_proxy_ca = args.trust_proxy_ca;
+    #[cfg(not(target_os = "macos"))]
+    let trust_proxy_ca = false;
+    let tls_options = resolve_tls_intercept_options(
+        trust_proxy_ca,
+        args.proxy_ca_validity,
+        network.and_then(|n| n.tls_intercept.as_ref()),
+    )?;
 
     #[cfg(target_os = "macos")]
-    let tls_intercept = if args.trust_proxy_ca || ca_validity.is_some() {
+    let tls_intercept = if tls_options.trust_proxy_ca
+        || tls_options.ca_validity.is_some()
+        || !tls_options.ca_env_vars.is_empty()
+    {
         Some(TlsInterceptIntent {
-            trust_proxy_ca: args.trust_proxy_ca,
-            ca_validity,
-            ca_env_vars: Vec::new(),
+            trust_proxy_ca: tls_options.trust_proxy_ca,
+            ca_validity: tls_options.ca_validity,
+            ca_env_vars: tls_options.ca_env_vars,
         })
     } else {
         None
     };
     #[cfg(not(target_os = "macos"))]
-    let tls_intercept = if ca_validity.is_some() {
+    let tls_intercept = if tls_options.ca_validity.is_some() || !tls_options.ca_env_vars.is_empty()
+    {
         Some(TlsInterceptIntent {
-            ca_validity,
-            ca_env_vars: Vec::new(),
+            ca_validity: tls_options.ca_validity,
+            ca_env_vars: tls_options.ca_env_vars,
         })
     } else {
         None
@@ -346,15 +426,26 @@ fn build_launch_options(args: &ProxyArgs) -> Result<ProxyLaunchOptions> {
     let enable_h2 = args.allow_http2 || network.map(|n| n.allow_http2).unwrap_or(false);
 
     Ok(ProxyLaunchOptions {
+        session_socket_auth: loaded
+            .as_ref()
+            .and_then(|profile| profile.security.session_socket_auth)
+            .unwrap_or(false),
         domain_filter,
         endpoint_filter,
         credentials: credentials_intent,
         upstream_proxy,
         tls_intercept,
+        proxy_leaf_validity: tls_options.leaf_validity,
         command_policies,
         credential_capture,
+        credential_providers,
+        credential_routes,
         session_id: crate::session::generate_session_id(),
         enable_h2,
+        // A non-empty map makes the filter strict: an empty allowlist then
+        // prompts for every host instead of allowing all of them.
+        network_approval_backends,
+        network_approval_defaults: network.and_then(|n| n.approval_defaults.clone()),
         ..ProxyLaunchOptions::default()
     })
 }
@@ -364,6 +455,7 @@ fn print_connection_info(
     handle: &nono_proxy::server::ProxyHandle,
     config: &nono_proxy::config::ProxyConfig,
     no_auth: bool,
+    network_approval: Option<&str>,
     silent: bool,
 ) {
     let addr = config.bind_addr;
@@ -398,6 +490,18 @@ fn print_connection_info(
         println!(
             "  export HTTP_PROXY=http://nono:{}@{}:{}",
             *handle.token, addr, port
+        );
+    }
+
+    if let Some(backend) = network_approval {
+        println!();
+        println!(
+            "  network approvals: hosts outside the allowlist are sent to backend '{}'",
+            backend
+        );
+        println!(
+            "  {}",
+            "\"always allow/deny\" answers apply to every client until the proxy stops".dimmed()
         );
     }
 
@@ -525,6 +629,8 @@ mod tests {
         let args = parse_args(&[]);
         let opts = build_launch_options(&args).expect("empty args are valid");
         assert!(opts.credential_capture.is_empty());
+        assert!(opts.credential_providers.is_empty());
+        assert!(opts.credential_routes.is_empty());
         assert!(opts.command_policies.is_none());
         // A session id is always minted so the capture backend can scope caches.
         assert!(!opts.session_id.is_empty());
@@ -569,6 +675,139 @@ mod tests {
     }
 
     #[test]
+    fn profile_extends_merges_allow_domain() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        std::fs::write(
+            dir.path().join("extra-domains.json"),
+            r#"{
+                "meta": { "name": "extra-domains" },
+                "network": { "allow_domain": ["extra.example.com"] }
+            }"#,
+        )
+        .expect("write extra profile");
+        let child_path = dir.path().join("child.json");
+        std::fs::write(
+            &child_path,
+            r#"{
+                "meta": { "name": "child" },
+                "network": { "allow_domain": ["child.example.com"] }
+            }"#,
+        )
+        .expect("write child profile");
+
+        let args = parse_args(&[
+            "--profile",
+            child_path.to_str().expect("valid utf8"),
+            "--extends",
+            "extra-domains",
+        ]);
+        let opts = build_launch_options(&args).expect("profile with --extends is valid");
+        let filter = opts
+            .domain_filter
+            .expect("merged allow_domain produces domain filter");
+        let domains: Vec<&str> = filter
+            .allow_domain
+            .iter()
+            .map(crate::profile::AllowDomainEntry::domain)
+            .collect();
+        assert_eq!(
+            domains,
+            vec!["extra.example.com", "child.example.com"],
+            "CLI --extends base must merge before selected profile overrides"
+        );
+    }
+
+    #[test]
+    fn profile_without_extends_is_unchanged() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("solo.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "solo" },
+                "network": { "allow_domain": ["solo.example.com"] }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        let opts = build_launch_options(&args).expect("profile without --extends is valid");
+        let filter = opts
+            .domain_filter
+            .expect("allow_domain produces domain filter");
+        let domains: Vec<&str> = filter
+            .allow_domain
+            .iter()
+            .map(crate::profile::AllowDomainEntry::domain)
+            .collect();
+        assert_eq!(domains, vec!["solo.example.com"]);
+    }
+
+    #[test]
+    fn profile_network_approval_backends_carry_through_and_make_filter_strict() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("approvals.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "approval-test" },
+                "network": {
+                    "approval_backends": {
+                        "dialog": { "type": "webhook", "url": "unix:///run/helper/approval.sock" }
+                    },
+                    "approval_defaults": { "backend": "dialog" }
+                }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        let opts = build_launch_options(&args).expect("approval-only profile is valid");
+        assert!(opts.network_approval_backends.contains_key("dialog"));
+        assert_eq!(
+            opts.network_approval_defaults
+                .as_ref()
+                .and_then(|defaults| defaults.backend.as_deref()),
+            Some("dialog")
+        );
+        // An empty allowlist must ask for every host, not allow all of them.
+        let config = build_proxy_config_from_flags(&opts).expect("proxy config");
+        assert!(config.strict_filter);
+    }
+
+    #[test]
+    fn profile_network_block_with_approval_backends_is_rejected() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("block.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "block-test" },
+                "network": {
+                    "block": true,
+                    "approval_backends": { "prompt": { "type": "terminal" } },
+                    "approval_defaults": { "backend": "prompt" }
+                }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        match build_launch_options(&args) {
+            Ok(_) => panic!("network.block with approval backends must be rejected"),
+            Err(err) => assert!(err.to_string().contains("cannot be approved"), "{err}"),
+        }
+    }
+
+    #[test]
     fn profile_credential_capture_carries_through() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = cleared_env();
@@ -596,6 +835,120 @@ mod tests {
             .get("github")
             .expect("github capture entry carried through");
         assert_eq!(entry.command, vec!["true", "auth", "github"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn profile_credential_provider_and_route_carry_through()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _lock = ENV_LOCK
+            .lock()
+            .map_err(|_| std::io::Error::other("env lock poisoned"))?;
+        let _env = cleared_env();
+        let dir = tempfile::tempdir()?;
+        let profile_path = dir.path().join("provider.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "provider-test" },
+                "credential_capture": {
+                    "oauth_vault": { "provider": { "command": ["/usr/bin/true"] } }
+                },
+                "credential_providers": {
+                    "example": {
+                        "type": "oauth_capture",
+                        "token_endpoints": [{
+                            "host": "https://auth.example.com",
+                            "path": "/oauth/token",
+                            "response_fields": [{ "path": "access_token" }]
+                        }],
+                        "api_hosts": ["https://api.example.com"],
+                        "store": "cmd://oauth_vault"
+                    }
+                },
+                "credential_routes": [{
+                    "name": "example",
+                    "provider": "example",
+                    "env_var": "EXAMPLE_TOKEN",
+                    "base_url_env_var": "EXAMPLE_BASE_URL"
+                }]
+            }"#,
+        )?;
+
+        let profile_path_arg = profile_path.to_string_lossy();
+        let args = parse_args(&["--profile", profile_path_arg.as_ref()]);
+        let opts = build_launch_options(&args)?;
+
+        assert!(opts.credential_providers.contains_key("example"));
+        assert_eq!(opts.credential_routes.len(), 1);
+        assert_eq!(opts.credential_routes[0].name, "example");
+        assert_eq!(opts.credential_routes[0].provider, "example");
+
+        let mut config = build_proxy_config_from_flags(&opts)?;
+        crate::proxy_runtime::oauth_store::configure(
+            &mut config,
+            &opts,
+            &nono::CapabilitySet::default(),
+        )?;
+        assert!(config.oauth_capture_command_stores.contains_key("example"));
+        assert_eq!(config.oauth_capture.len(), 1);
+        assert_eq!(config.oauth_capture[0].provider, "example");
+        assert_eq!(config.routes.len(), 1);
+        assert_eq!(config.routes[0].prefix, "example");
+        assert_eq!(config.routes[0].upstream, "https://api.example.com");
+        Ok(())
+    }
+
+    #[test]
+    fn profile_extends_carries_credential_provider_and_route_through()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let _lock = ENV_LOCK
+            .lock()
+            .map_err(|_| std::io::Error::other("env lock poisoned"))?;
+        let _env = cleared_env();
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("oauth-base.json"),
+            r#"{
+                "meta": { "name": "oauth-base" },
+                "credential_providers": {
+                    "example": {
+                        "type": "oauth_capture",
+                        "token_endpoints": [{
+                            "host": "https://auth.example.com",
+                            "path": "/oauth/token",
+                            "response_fields": [{ "path": "access_token" }]
+                        }],
+                        "api_hosts": ["https://api.example.com"]
+                    }
+                },
+                "credential_routes": [{
+                    "name": "example",
+                    "provider": "example"
+                }]
+            }"#,
+        )?;
+        let child_path = dir.path().join("oauth-child.json");
+        std::fs::write(
+            &child_path,
+            r#"{
+                "meta": { "name": "oauth-child" }
+            }"#,
+        )?;
+
+        let child_path_arg = child_path.to_string_lossy();
+        let args = parse_args(&[
+            "--profile",
+            child_path_arg.as_ref(),
+            "--extends",
+            "oauth-base",
+        ]);
+        let opts = build_launch_options(&args)?;
+
+        assert!(opts.credential_providers.contains_key("example"));
+        assert_eq!(opts.credential_routes.len(), 1);
+        assert_eq!(opts.credential_routes[0].provider, "example");
+        Ok(())
     }
 
     #[test]
@@ -635,6 +988,188 @@ mod tests {
         let args = parse_args(&["--allow-endpoint", "github:GET"]);
         let err = build_launch_options(&args).expect_err("missing path must fail");
         assert!(matches!(err, NonoError::ConfigParse(_)), "got {err:?}");
+    }
+
+    /// A profile requesting `ca_lifecycle: "trusted"` must set `trust_proxy_ca`
+    /// on the standalone `nono proxy` path exactly as it does for `nono run`.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn profile_tls_intercept_trusted_sets_trust_proxy_ca() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("trusted.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "trusted-test" },
+                "network": { "tls_intercept": { "ca_lifecycle": "trusted" } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        let opts = build_launch_options(&args).expect("trusted profile is valid");
+        let tls = opts
+            .tls_intercept
+            .expect("trusted lifecycle must produce a tls_intercept intent");
+        assert!(
+            tls.trust_proxy_ca,
+            "profile's trusted lifecycle was ignored"
+        );
+    }
+
+    #[test]
+    fn profile_tls_intercept_session_default_leaves_trust_off() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("session.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "session-test" },
+                "network": { "tls_intercept": { "ca_lifecycle": "session" } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        let opts = build_launch_options(&args).expect("session profile is valid");
+        assert!(opts.tls_intercept.is_none());
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn profile_tls_intercept_trusted_rejected_off_macos() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("trusted.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "trusted-test" },
+                "network": { "tls_intercept": { "ca_lifecycle": "trusted" } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        let err = build_launch_options(&args).expect_err("trusted is macOS-only");
+        assert!(matches!(err, NonoError::ConfigParse(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn profile_ca_validity_carries_through() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("validity.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "validity-test" },
+                "network": { "tls_intercept": { "ca_validity": "365d" } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        let opts = build_launch_options(&args).expect("ca_validity profile is valid");
+        let tls = opts
+            .tls_intercept
+            .expect("ca_validity must produce a tls_intercept intent");
+        assert_eq!(
+            tls.ca_validity,
+            Some(std::time::Duration::from_secs(365 * 24 * 60 * 60))
+        );
+    }
+
+    #[test]
+    fn cli_ca_validity_flag_overrides_profile() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("validity.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "validity-test" },
+                "network": { "tls_intercept": { "ca_validity": "365d" } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&[
+            "--profile",
+            profile_path.to_str().expect("valid utf8"),
+            "--proxy-ca-validity",
+            "10",
+        ]);
+        let opts = build_launch_options(&args).expect("flag + profile is valid");
+        let tls = opts.tls_intercept.expect("tls_intercept intent present");
+        assert_eq!(
+            tls.ca_validity,
+            Some(std::time::Duration::from_secs(10 * 24 * 60 * 60)),
+            "explicit --proxy-ca-validity must win over the profile value"
+        );
+    }
+
+    #[test]
+    fn profile_leaf_validity_carries_through() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("leaf.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "leaf-test" },
+                "network": { "tls_intercept": { "leaf_validity": "15m" } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        let opts = build_launch_options(&args).expect("leaf_validity profile is valid");
+        assert_eq!(
+            opts.proxy_leaf_validity,
+            Some(std::time::Duration::from_secs(15 * 60))
+        );
+    }
+
+    #[test]
+    fn profile_ca_env_vars_carries_through() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let profile_path = dir.path().join("env.json");
+        std::fs::write(
+            &profile_path,
+            r#"{
+                "meta": { "name": "env-test" },
+                "network": { "tls_intercept": { "ca_env_vars": ["NODE_EXTRA_CA_CERTS"] } }
+            }"#,
+        )
+        .expect("write profile");
+
+        let args = parse_args(&["--profile", profile_path.to_str().expect("valid utf8")]);
+        let opts = build_launch_options(&args).expect("ca_env_vars profile is valid");
+        let tls = opts
+            .tls_intercept
+            .expect("ca_env_vars must produce a tls_intercept intent");
+        assert_eq!(tls.ca_env_vars, vec!["NODE_EXTRA_CA_CERTS".to_string()]);
+    }
+
+    #[test]
+    fn no_profile_yields_no_tls_intercept() {
+        let _lock = ENV_LOCK.lock().expect("env lock");
+        let _env = cleared_env();
+        let args = parse_args(&[]);
+        let opts = build_launch_options(&args).expect("empty args are valid");
+        assert!(opts.tls_intercept.is_none());
+        assert!(opts.proxy_leaf_validity.is_none());
     }
 
     /// Write a fresh, self-consistent CA key+cert pair to two temp files and

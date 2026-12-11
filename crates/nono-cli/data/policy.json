@@ -151,6 +151,7 @@
           "/sbin",
           "/usr/bin",
           "/usr/sbin",
+          "/usr/libexec",
           "/usr/local/bin",
           "/usr/lib",
           "/usr/local/lib",
@@ -179,7 +180,6 @@
           "/Applications",
           "/cores",
           "/opt",
-          "/Volumes",
           "/run",
           "/nix"
         ]
@@ -215,10 +215,13 @@
           "/etc/hosts",
           "/etc/nsswitch.conf",
           "/etc/gai.conf",
+          "/etc/group",
           "/etc/ssl",
           "/etc/pki",
           "/etc/ca-certificates",
+          "/var/lib/ca-certificates",
           "/etc/crypto-policies",
+          "/etc/fonts",
           "/etc/ld.so.cache",
           "/etc/ld.so.conf",
           "/etc/ld.so.conf.d",
@@ -228,7 +231,14 @@
           "/etc/locale.gen",
           "/etc/alternatives",
           "/etc/os-release",
+          "/etc/debian_version",
+          "/etc/passwd",
           "/etc/services",
+          "/etc/mime.types",
+          "/etc/manpath.config",
+          "/etc/man_db.conf",
+          "/var/cache/man",
+          "/run/systemd/userdb",
           "/usr/share",
           "/usr/share/locale",
           "/usr/share/locale-langpack",
@@ -396,6 +406,14 @@
         ]
       }
     },
+    "rtk_state": {
+      "description": "rtk - history database and persisted state",
+      "allow": {
+        "readwrite": [
+          "~/.local/share/rtk"
+        ]
+      }
+    },
     "mise_manager": {
       "description": "Mise - dev tools, env vars, task runner",
       "allow": {
@@ -403,7 +421,9 @@
           "/etc/mise",
           "~/.local/bin/mise",
           "~/.config/mise",
-          "~/.local/share/mise"
+          "~/.local/share/mise",
+          "~/.local/state/mise",
+          "~/.tool-versions"
         ]
       }
     },
@@ -486,6 +506,16 @@
         ]
       }
     },
+    "snap_linux": {
+      "description": "Installed Snap package contents on Linux",
+      "platform": "linux",
+      "allow": {
+        "read": [
+          "/snap",
+          "/var/lib/snapd/snap"
+        ]
+      }
+    },
     "claude_code_macos": {
       "description": "Claude Code macOS-specific state and credential paths",
       "platform": "macos",
@@ -549,10 +579,19 @@
           "~/.local/state/nix/profiles",
           "~/.nix-defexpr",
           "~/.local/state/nix/defexpr",
+          "~/.local/share/nix",
           "/run/current-system/sw",
           "/etc/profiles/per-user",
           "/nix/var/nix/profiles",
           "/nix/store"
+        ]
+      }
+    },
+    "nix_profile_state_write": {
+      "description": "Nix profile mutation - write access to the user profiles state directory",
+      "allow": {
+        "write": [
+          "~/.local/state/nix/profiles"
         ]
       }
     },
@@ -681,10 +720,16 @@
       "security": {
         "signal_mode": "isolated"
       },
-      "filesystem": {},
+      "filesystem": {
+        "unix_socket_dir": [
+          {
+            "path": "/run/systemd/userdb",
+            "when": "linux"
+          }
+        ]
+      },
       "network": { "block": false },
-      "workdir": { "access": "none" },
-      "interactive": false
+      "workdir": { "access": "none" }
     },
     "linux-host-compat": {
       "extends": "default",
@@ -706,8 +751,7 @@
       },
       "filesystem": {},
       "network": { "block": false },
-      "workdir": { "access": "none" },
-      "interactive": false
+      "workdir": { "access": "none" }
     },
     "mise-dev": {
       "extends": "default",
@@ -725,8 +769,7 @@
       },
       "filesystem": {},
       "network": { "block": false, "network_profile": "developer" },
-      "workdir": { "access": "readwrite" },
-      "interactive": false
+      "workdir": { "access": "readwrite" }
     },
     "python-dev": {
       "extends": "default",
@@ -745,8 +788,7 @@
       },
       "filesystem": {},
       "network": { "block": false, "network_profile": "developer" },
-      "workdir": { "access": "readwrite" },
-      "interactive": false
+      "workdir": { "access": "readwrite" }
     },
     "node-dev": {
       "extends": "default",
@@ -764,8 +806,7 @@
       },
       "filesystem": {},
       "network": { "block": false, "network_profile": "developer" },
-      "workdir": { "access": "readwrite" },
-      "interactive": false
+      "workdir": { "access": "readwrite" }
     },
     "bun-dev": {
       "extends": "default",
@@ -783,8 +824,7 @@
       },
       "filesystem": {},
       "network": { "block": false, "network_profile": "developer" },
-      "workdir": { "access": "readwrite" },
-      "interactive": false
+      "workdir": { "access": "readwrite" }
     },
     "go-dev": {
       "extends": "default",
@@ -802,8 +842,7 @@
       },
       "filesystem": {},
       "network": { "block": false, "network_profile": "developer" },
-      "workdir": { "access": "readwrite" },
-      "interactive": false
+      "workdir": { "access": "readwrite" }
     },
     "java-dev": {
       "extends": "default",
@@ -824,8 +863,7 @@
       ],
       "filesystem": {},
       "network": { "block": false, "network_profile": "developer" },
-      "workdir": { "access": "readwrite" },
-      "interactive": false
+      "workdir": { "access": "readwrite" }
     },
     "rust-dev": {
       "extends": "default",
@@ -843,8 +881,7 @@
       },
       "filesystem": {},
       "network": { "block": false, "network_profile": "developer" },
-      "workdir": { "access": "readwrite" },
-      "interactive": false
+      "workdir": { "access": "readwrite" }
     }
   }
 }

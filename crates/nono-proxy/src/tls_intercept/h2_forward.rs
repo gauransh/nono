@@ -290,6 +290,7 @@ async fn handle_h2_stream(
             method: &method_str,
             path: &path,
             websocket_path: None,
+            operation: None,
         },
         ctx.audit_log.as_ref(),
         ctx.approval_backends.as_ref(),
@@ -324,6 +325,22 @@ async fn handle_h2_stream(
     {
         handle::CredentialResolution::Rejected(status) => {
             send_h2_error(&mut respond, status)?;
+            return Ok(());
+        }
+        handle::CredentialResolution::CaptureFailed => {
+            send_h2_credential_error(
+                &mut respond,
+                crate::capture::CAPTURE_FAILED_BODY,
+                method == http::Method::HEAD,
+            )?;
+            return Ok(());
+        }
+        handle::CredentialResolution::Unavailable => {
+            send_h2_credential_error(
+                &mut respond,
+                crate::credential::CREDENTIAL_UNAVAILABLE_BODY,
+                method == http::Method::HEAD,
+            )?;
             return Ok(());
         }
         handle::CredentialResolution::Forward { credential } => credential,
@@ -371,11 +388,12 @@ async fn handle_h2_stream(
         ctx.managed_auth.as_ref().map(|auth| match auth.as_ref() {
             crate::auth::ManagedUpstreamAuth::SpiffeJwt(src) => src.inject_header.to_lowercase(),
         });
-    // Resolve tool-sandbox broker nonces (`nono_<64hex>`) in forwarded header
+    // Resolve command-mediation broker nonces (`nono_<64hex>`) in forwarded header
     // values, mirroring the HTTP/1.1 path. Without this, an h2/gRPC request that
     // carries a broker nonce in a header would forward the raw nonce upstream
     // instead of the resolved credential.
     let nonce_consumer = service.map(|s| format!("proxy.{s}"));
+    let redeem_phantoms: &[String] = route.map_or(&[], |r| r.redeem_phantoms.as_slice());
     let mut upstream_headers = HeaderMap::new();
     for (name, value) in request.headers() {
         let name_lower = name.as_str().to_lowercase();
@@ -420,7 +438,12 @@ async fn handle_h2_stream(
             .and_then(|v| {
                 nonce_consumer.as_deref().and_then(|consumer| {
                     ctx.nonce_resolver.as_deref().and_then(|resolver| {
-                        handle::resolve_nonce_in_header_value(v, consumer, resolver)
+                        handle::resolve_nonce_in_header_value(
+                            v,
+                            consumer,
+                            redeem_phantoms,
+                            resolver,
+                        )
                     })
                 })
             })
@@ -672,6 +695,30 @@ async fn stream_body_to_client(mut recv: RecvStream, send: &mut SendStream<Bytes
     Ok(())
 }
 
+/// Send the same safe credential diagnostic as the HTTP/1.1 paths.
+fn send_h2_credential_error(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    body: &'static str,
+    is_head: bool,
+) -> Result<()> {
+    let body = Bytes::from_static(body.as_bytes());
+    let response = Response::builder()
+        .status(http::StatusCode::SERVICE_UNAVAILABLE)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CONTENT_LENGTH, body.len())
+        .body(())
+        .map_err(|e| ProxyError::HttpParse(format!("h2 error response build: {e}")))?;
+    let mut stream = respond
+        .send_response(response, is_head)
+        .map_err(|e| ProxyError::HttpParse(format!("h2 send error response: {e}")))?;
+    if !is_head {
+        stream
+            .send_data(body, true)
+            .map_err(|e| ProxyError::HttpParse(format!("h2 send error body: {e}")))?;
+    }
+    Ok(())
+}
+
 /// Send a simple h2 error response (no body).
 fn send_h2_error(respond: &mut h2::server::SendResponse<Bytes>, status_code: u16) -> Result<()> {
     let status =
@@ -690,6 +737,7 @@ fn send_h2_error(respond: &mut h2::server::SendResponse<Bytes>, status_code: u16
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::capture::tests::FailureKind;
     use crate::config::{EndpointRule, InjectMode, RouteConfig};
     use crate::credential::{CredentialStore, LoadedCredential};
     use crate::filter::ProxyFilter;
@@ -761,6 +809,7 @@ mod tests {
         tls_connector: &tokio_rustls::TlsConnector,
     ) -> (RouteStore, CredentialStore) {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "cmd-svc".to_string(),
             upstream: format!("https://{}:{}", host, port),
             credential_key: Some("cmd://my-cmd-cred".to_string()),
@@ -772,9 +821,10 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![EndpointRule {
                 method: "*".to_string(),
-                path: "/**".to_string(),
+                path: "/**".into(),
             }],
             tls_ca: None,
             tls_client_cert: None,
@@ -787,7 +837,7 @@ mod tests {
             rate_limit: None,
         }];
         let route_store = RouteStore::load(&routes).await.unwrap();
-        let credential_store = CredentialStore::load_with_diagnostics(&routes, tls_connector)
+        let credential_store = CredentialStore::load_with_diagnostics(&routes, tls_connector, None)
             .await
             .unwrap()
             .store;
@@ -843,6 +893,7 @@ mod tests {
     /// Build a RouteStore with a single route pointing at `host:port`.
     async fn make_route_store(host: &str, port: u16, rules: Vec<EndpointRule>) -> RouteStore {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "test-svc".to_string(),
             upstream: format!("https://{}:{}", host, port),
             credential_key: None,
@@ -854,6 +905,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: rules,
             tls_ca: None,
             tls_client_cert: None,
@@ -956,10 +1008,10 @@ mod tests {
                     );
                     let headers = request.headers().clone();
 
+                    // Record receipt before responding so a send failure cannot hide a request.
+                    let _ = tx.send((method_path, headers));
                     let response = http::Response::builder().status(200).body(()).unwrap();
                     respond.send_response(response, true).unwrap();
-
-                    let _ = tx.send((method_path, headers));
                 }
             }
         });
@@ -1104,7 +1156,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "*".to_string(),
-                path: "/**".to_string(),
+                path: "/**".into(),
             }],
         )
         .await;
@@ -1192,7 +1244,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "POST".to_string(),
-                path: "/v1/chat/completions".to_string(),
+                path: "/v1/chat/completions".into(),
             }],
         )
         .await;
@@ -1448,6 +1500,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn h2_intercept_reports_credential_capture_failure() {
+        assert_h2_credential_failure("POST", FailureKind::Capture).await;
+    }
+
+    #[tokio::test]
+    async fn h2_head_reports_credential_capture_failure_without_body() {
+        assert_h2_credential_failure("HEAD", FailureKind::Capture).await;
+    }
+
+    #[tokio::test]
+    async fn h2_intercept_reports_credential_unavailable() {
+        assert_h2_credential_failure("POST", FailureKind::Unavailable).await;
+    }
+
+    #[tokio::test]
+    async fn h2_head_reports_credential_unavailable_without_body() {
+        assert_h2_credential_failure("HEAD", FailureKind::Unavailable).await;
+    }
+
+    async fn assert_h2_credential_failure(method: &str, failure: FailureKind) {
+        use crate::capture::tests::FailingCaptureBackend;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let ca = Arc::new(EphemeralCa::generate().unwrap());
+            let (port, upstream_requests) = spawn_mock_h2_upstream(&ca).await;
+            let connector = h2_tls_connector_trusting(ca.cert_pem());
+            let (route_store, credential_store) =
+                make_cmd_route_stores("localhost", port, &connector).await;
+            let credential_store = match failure {
+                FailureKind::Capture => credential_store,
+                FailureKind::Unavailable => CredentialStore::empty(),
+            };
+            let session_token = Zeroizing::new("session-token".to_string());
+            let filter = ProxyFilter::allow_all();
+            let ctx = InterceptCtx {
+                route_id: Some("cmd-svc"),
+                host: "localhost",
+                port,
+                route_store: Arc::new(route_store),
+                credential_store: Arc::new(credential_store),
+                oauth_capture_store: Arc::new(crate::oauth_capture::OAuthCaptureStore::empty()),
+                session_token: &session_token,
+                cert_cache: Arc::new(CertCache::new(ca)),
+                tls_connector: &connector,
+                tls_connector_h2: &connector,
+                filter: &filter,
+                audit_log: None,
+                upstream_proxy: None,
+                approval_backends: None,
+                credential_capture_backend: Some(Arc::new(FailingCaptureBackend)),
+                nonce_resolver: None,
+                enable_h2: true,
+            };
+            let (client_io, server_io) = tokio::io::duplex(65536);
+            tokio::join!(
+                async {
+                    let _ = forward_h2_connection(server_io, &ctx).await;
+                },
+                async {
+                    let (mut client, connection) = h2::client::handshake(client_io).await.unwrap();
+                    let driver = tokio::spawn(connection);
+                    let request = http::Request::builder()
+                        .method(method)
+                        .uri(format!("https://localhost:{port}/mcp"))
+                        .header("authorization", "Bearer session-token")
+                        .body(())
+                        .unwrap();
+                    let (response, _) = client.send_request(request, true).unwrap();
+                    let response = response.await.unwrap();
+                    assert_eq!(response.status(), 503);
+                    assert_eq!(response.headers()["content-type"], "application/json");
+                    assert!(!response.headers().contains_key("www-authenticate"));
+                    let content_length: usize = response.headers()["content-length"]
+                        .to_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let mut body = response.into_body();
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        bytes.extend_from_slice(&chunk.unwrap());
+                    }
+                    assert_eq!(content_length, failure.expected_body().len());
+                    if method == "HEAD" {
+                        assert!(bytes.is_empty());
+                    } else {
+                        assert_eq!(content_length, bytes.len());
+                        failure.assert_body(&bytes);
+                    }
+                    drop(client);
+                    driver.abort();
+                    let _ = driver.await;
+                }
+            );
+            // h2 connects eagerly. Await upstream shutdown, not just an empty queue,
+            // to prove that no request was forwarded before the connection closed.
+            assert!(upstream_requests.await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn h2_forward_denies_command_credential_without_backend() {
         use std::time::Duration;
 
@@ -1533,7 +1688,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "POST".to_string(),
-                path: "/v1/chat/completions".to_string(),
+                path: "/v1/chat/completions".into(),
             }],
         )
         .await;
@@ -1647,6 +1802,7 @@ mod tests {
 
         // Route configured for AWS SigV4 (h2 signing not yet implemented).
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "aws-svc".to_string(),
             upstream: format!("https://localhost:{}", upstream_port),
             credential_key: None,
@@ -1658,9 +1814,10 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: vec![EndpointRule {
                 method: "*".to_string(),
-                path: "/**".to_string(),
+                path: "/**".into(),
             }],
             tls_ca: None,
             tls_client_cert: None,
@@ -1668,6 +1825,7 @@ mod tests {
             oauth2: None,
             aws_auth: Some(crate::config::AwsAuthConfig {
                 profile: None,
+                profiles: None,
                 region: Some("us-east-1".to_string()),
                 service: Some("bedrock".to_string()),
             }),
@@ -1694,10 +1852,11 @@ mod tests {
                 ),
             ])
         };
-        let credential_store = CredentialStore::load_with_diagnostics(&routes, &tls_connector)
-            .await
-            .unwrap()
-            .store;
+        let credential_store =
+            CredentialStore::load_with_diagnostics(&routes, &tls_connector, None)
+                .await
+                .unwrap()
+                .store;
         let cert_cache = Arc::new(CertCache::new(Arc::clone(&ca)));
         let filter = ProxyFilter::allow_all();
         let session_token = Zeroizing::new("session-tok".to_string());
@@ -1953,14 +2112,18 @@ mod tests {
                         crate::config::OAuthTokenResponseFieldConfig {
                             path: "access_token".to_string(),
                             kind: crate::config::OAuthTokenResponseFieldKind::Opaque,
+                            format: None,
                         },
                         crate::config::OAuthTokenResponseFieldConfig {
                             path: "refresh_token".to_string(),
                             kind: crate::config::OAuthTokenResponseFieldKind::Opaque,
+                            format: None,
                         },
                     ],
                     request_body: crate::config::OAuthTokenRequestBodyFormat::Auto,
+                    response_body: crate::config::OAuthTokenRequestBodyFormat::Auto,
                     request_nonce_fields: vec!["refresh_token".to_string()],
+                    passthrough_paths: Vec::new(),
                 }],
                 admitted_consumers: vec!["proxy.test".to_string()],
             }])
@@ -2038,6 +2201,7 @@ mod tests {
 
         let routes = vec![
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "svc-a".to_string(),
                 upstream: format!("https://localhost:{}", upstream_port),
                 credential_key: None,
@@ -2049,9 +2213,10 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![EndpointRule {
                     method: "*".to_string(),
-                    path: "/v1/*".to_string(),
+                    path: "/v1/**".into(),
                 }],
                 tls_ca: None,
                 tls_client_cert: None,
@@ -2064,6 +2229,7 @@ mod tests {
                 rate_limit: None,
             },
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "svc-b".to_string(),
                 upstream: format!("https://localhost:{}", upstream_port),
                 credential_key: None,
@@ -2075,9 +2241,10 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![EndpointRule {
                     method: "*".to_string(),
-                    path: "/v1/*".to_string(),
+                    path: "/v1/**".into(),
                 }],
                 tls_ca: None,
                 tls_client_cert: None,
@@ -2166,7 +2333,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "POST".to_string(),
-                path: "/v1/chat/completions".to_string(),
+                path: "/v1/chat/completions".into(),
             }],
         )
         .await;
@@ -2245,6 +2412,7 @@ mod tests {
         rules: Vec<EndpointRule>,
     ) -> RouteStore {
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "_ep_test".to_string(),
             upstream: format!("https://{}:{}", host, port),
             credential_key: None,
@@ -2256,6 +2424,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: rules,
             tls_ca: None,
             tls_client_cert: None,
@@ -2282,7 +2451,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "GET".to_string(),
-                path: "/repos/my-org/**".to_string(),
+                path: "/repos/my-org/**".into(),
             }],
         )
         .await;
@@ -2373,6 +2542,7 @@ mod tests {
         // No legacy endpoint_rules — so the legacy path would treat this as a
         // catch-all and forward the request.
         let routes = vec![RouteConfig {
+            redeem_phantoms: Vec::new(),
             prefix: "_ep_policy".to_string(),
             upstream: format!("https://localhost:{}", upstream_port),
             credential_key: None,
@@ -2384,6 +2554,7 @@ mod tests {
             query_param_name: None,
             proxy: None,
             env_var: None,
+            phantom_format: None,
             endpoint_rules: Vec::new(),
             tls_ca: None,
             tls_client_cert: None,
@@ -2400,10 +2571,11 @@ mod tests {
                 approve: Vec::new(),
                 allow: vec![EndpointPolicyRule {
                     method: "GET".to_string(),
-                    path: "/repos/my-org/**".to_string(),
+                    path: "/repos/my-org/**".into(),
                     backend: None,
                     reason: None,
                     timeout_secs: None,
+                    operations: None,
                 }],
             }),
             spiffe: None,
@@ -2491,7 +2663,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "GET".to_string(),
-                path: "/repos/my-org/**".to_string(),
+                path: "/repos/my-org/**".into(),
             }],
         )
         .await;
@@ -2580,6 +2752,7 @@ mod tests {
         let routes = vec![
             // Credential catch-all (no endpoint_rules)
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "github-cred".to_string(),
                 upstream: format!("https://localhost:{}", upstream_port),
                 credential_key: Some("gh-token".to_string()),
@@ -2591,6 +2764,7 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![],
                 tls_ca: None,
                 tls_client_cert: None,
@@ -2604,6 +2778,7 @@ mod tests {
             },
             // Endpoint-only restriction (_ep_ route)
             RouteConfig {
+                redeem_phantoms: Vec::new(),
                 prefix: "_ep_localhost".to_string(),
                 upstream: format!("https://localhost:{}", upstream_port),
                 credential_key: None,
@@ -2615,14 +2790,15 @@ mod tests {
                 query_param_name: None,
                 proxy: None,
                 env_var: None,
+                phantom_format: None,
                 endpoint_rules: vec![
                     EndpointRule {
                         method: "*".to_string(),
-                        path: "/repos/my-org/**".to_string(),
+                        path: "/repos/my-org/**".into(),
                     },
                     EndpointRule {
                         method: "*".to_string(),
-                        path: "/graphql".to_string(),
+                        path: "/graphql".into(),
                     },
                 ],
                 tls_ca: None,
@@ -2721,7 +2897,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "POST".to_string(),
-                path: "/v1/chat/completions".to_string(),
+                path: "/v1/chat/completions".into(),
             }],
         )
         .await;
@@ -2822,7 +2998,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "POST".to_string(),
-                path: "/v1/chat/completions".to_string(),
+                path: "/v1/chat/completions".into(),
             }],
         )
         .await;
@@ -2925,7 +3101,7 @@ mod tests {
             upstream_port,
             vec![EndpointRule {
                 method: "POST".to_string(),
-                path: "/pkg.Svc/BidiStream".to_string(),
+                path: "/pkg.Svc/BidiStream".into(),
             }],
         )
         .await;

@@ -5,7 +5,24 @@
 //! for `nono run`.
 
 use nono::{AccessMode, ApprovalBackend, ApprovalDecision, ApprovalRequest, NonoError, Result};
-use std::io::{BufRead, IsTerminal, Write};
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
+
+/// Print one prompt line without a bare `\n`, so it renders even if the
+/// terminal is still in raw mode (for example, when the relay ends mid-prompt).
+macro_rules! prompt_line {
+    () => {
+        crate::startup_prompt::print_terminal_safe_stderr("")
+    };
+    ($($arg:tt)*) => {
+        crate::startup_prompt::print_terminal_safe_stderr(&format!($($arg)*))
+    };
+}
+
+/// Bound the complete attempt, including waiting for another prompt and the
+/// anti-type-ahead delay, before the proxy's timeout-plus-grace backstop.
+pub(crate) const TERMINAL_APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
+static APPROVAL_PROMPT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Interactive terminal approval backend.
 ///
@@ -17,14 +34,72 @@ pub struct TerminalApproval;
 
 impl ApprovalBackend for TerminalApproval {
     fn request_approval(&self, request: &ApprovalRequest) -> Result<ApprovalDecision> {
-        let stderr = std::io::stderr();
-        if !stderr.is_terminal() {
+        self.request_approval_with_timeout(request, TERMINAL_APPROVAL_TIMEOUT, None)
+    }
+
+    fn request_approval_with_deadline(
+        &self,
+        request: &ApprovalRequest,
+        deadline: Instant,
+    ) -> Result<ApprovalDecision> {
+        self.request_approval_with_timeout(request, TERMINAL_APPROVAL_TIMEOUT, Some(deadline))
+    }
+
+    fn backend_name(&self) -> &str {
+        "terminal"
+    }
+
+    fn approval_timeout(&self) -> Option<Duration> {
+        Some(TERMINAL_APPROVAL_TIMEOUT)
+    }
+}
+
+impl TerminalApproval {
+    pub(crate) fn request_approval_with_timeout(
+        &self,
+        request: &ApprovalRequest,
+        timeout: Duration,
+        caller_deadline: Option<Instant>,
+    ) -> Result<ApprovalDecision> {
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            NonoError::ConfigParse("Terminal approval timeout is too large".to_string())
+        })?;
+        let deadline = caller_deadline.map_or(deadline, |caller| deadline.min(caller));
+        if Instant::now() >= deadline {
+            return Ok(ApprovalDecision::Timeout);
+        }
+        // Check the controlling terminal itself, in the same read/write mode
+        // used to prompt, so we don't print a prompt we cannot safely answer.
+        if !crate::terminal_prompt::consent_prompt_available() {
             return Ok(ApprovalDecision::Denied {
                 reason: "No terminal available for interactive approval".to_string(),
             });
         }
 
-        eprintln!();
+        // Off the supervisor thread (network and proxy endpoint approvals),
+        // the PTY relay may still own the terminal. Prompt only once the
+        // supervisor has paused it, and fail closed if that never happens.
+        crate::relay_prompt_gate::run_with_relay_paused(deadline, || {
+            Self::prompt(
+                request,
+                deadline,
+                crate::terminal_prompt::read_consent_line_until,
+            )
+        })
+        .unwrap_or(Ok(ApprovalDecision::Timeout))
+    }
+
+    fn prompt(
+        request: &ApprovalRequest,
+        deadline: Instant,
+        read_line: impl FnOnce(&str, Instant) -> Result<Option<String>>,
+    ) -> Result<ApprovalDecision> {
+        // Serialize the request text as well as the read, so concurrent hosts
+        // cannot print one request's context over another request's answer.
+        let Some(_prompt_guard) = acquire_prompt_slot(&APPROVAL_PROMPT_LOCK, deadline)? else {
+            return Ok(ApprovalDecision::Timeout);
+        };
+        prompt_line!();
         match request {
             ApprovalRequest::Capability {
                 path,
@@ -32,14 +107,14 @@ impl ApprovalBackend for TerminalApproval {
                 reason,
                 ..
             } => {
-                eprintln!("[nono] The sandboxed process is requesting additional access:");
-                eprintln!(
+                prompt_line!("[nono] The sandboxed process is requesting additional access:");
+                prompt_line!(
                     "[nono]   Path:   {}",
                     sanitize_for_terminal(&path.display().to_string())
                 );
-                eprintln!("[nono]   Access: {}", format_access_mode(access));
+                prompt_line!("[nono]   Access: {}", format_access_mode(access));
                 if let Some(r) = reason {
-                    eprintln!("[nono]   Reason: {}", sanitize_for_terminal(r));
+                    prompt_line!("[nono]   Reason: {}", sanitize_for_terminal(r));
                 }
             }
             ApprovalRequest::Network {
@@ -49,12 +124,12 @@ impl ApprovalBackend for TerminalApproval {
                 reason,
                 ..
             } => {
-                eprintln!("[nono] The sandboxed process is requesting network access:");
-                eprintln!("[nono]   Host:     {}", sanitize_for_terminal(host));
-                eprintln!("[nono]   Port:     {port}");
-                eprintln!("[nono]   Protocol: {protocol}");
+                prompt_line!("[nono] A connection through the nono proxy needs approval:");
+                prompt_line!("[nono]   Host:     {}", sanitize_for_terminal(host));
+                prompt_line!("[nono]   Port:     {port}");
+                prompt_line!("[nono]   Protocol: {protocol}");
                 if let Some(r) = reason {
-                    eprintln!("[nono]   Reason: {}", sanitize_for_terminal(r));
+                    prompt_line!("[nono]   Reason: {}", sanitize_for_terminal(r));
                 }
             }
             ApprovalRequest::Command {
@@ -65,74 +140,254 @@ impl ApprovalBackend for TerminalApproval {
                 reason,
                 ..
             } => {
-                eprintln!("[nono] tool-sandbox command launch requires approval:");
-                eprintln!("[nono]   Command: {}", sanitize_for_terminal(command));
+                prompt_line!("[nono] command-policy launch requires approval:");
+                prompt_line!("[nono]   Command: {}", sanitize_for_terminal(command));
                 let display_args: Vec<String> = args
                     .iter()
                     .skip(1)
                     .map(|a| sanitize_for_terminal(a))
                     .collect();
                 if !display_args.is_empty() {
-                    eprintln!("[nono]   Args:    {}", display_args.join(" "));
+                    prompt_line!("[nono]   Args:    {}", display_args.join(" "));
                 }
-                eprintln!("[nono]   Caller:  {}", sanitize_for_terminal(caller));
-                eprintln!(
+                prompt_line!("[nono]   Caller:  {}", sanitize_for_terminal(caller));
+                prompt_line!(
                     "[nono]   Rule:    {}",
                     sanitize_for_terminal(intercept_rule)
                 );
                 if let Some(r) = reason {
-                    eprintln!("[nono]   Reason: {}", sanitize_for_terminal(r));
+                    prompt_line!("[nono]   Reason: {}", sanitize_for_terminal(r));
+                }
+            }
+            ApprovalRequest::UnixSocket {
+                path, op, reason, ..
+            } => {
+                prompt_line!("[nono] The sandboxed process is requesting unix socket access:");
+                prompt_line!(
+                    "[nono]   Socket: {}",
+                    sanitize_for_terminal(&path.display().to_string())
+                );
+                prompt_line!("[nono]   Op:     {op}");
+                if let Some(r) = reason {
+                    prompt_line!("[nono]   Reason: {}", sanitize_for_terminal(r));
                 }
             }
             ApprovalRequest::Endpoint {
                 route_id,
+                credential_route,
                 upstream,
                 method,
                 path,
                 rule_label,
+                operation,
                 reason,
                 ..
             } => {
-                eprintln!("[nono] Proxy endpoint access requires approval:");
-                eprintln!("[nono]   Route:   {}", sanitize_for_terminal(route_id));
-                eprintln!("[nono]   Method:  {}", sanitize_for_terminal(method));
-                eprintln!("[nono]   Path:    {}", sanitize_for_terminal(path));
-                eprintln!("[nono]   Upstream: {}", sanitize_for_terminal(upstream));
-                eprintln!("[nono]   Rule:    {}", sanitize_for_terminal(rule_label));
+                prompt_line!("[nono] Proxy endpoint access requires approval:");
+                prompt_line!("[nono]   Route:   {}", sanitize_for_terminal(route_id));
+                prompt_line!(
+                    "[nono]   Credential: {}",
+                    credential_route
+                        .as_deref()
+                        .map(sanitize_for_terminal)
+                        .unwrap_or_else(|| "none".to_string())
+                );
+                prompt_line!("[nono]   Method:  {}", sanitize_for_terminal(method));
+                prompt_line!("[nono]   Path:    {}", sanitize_for_terminal(path));
+                for line in endpoint_operation_lines(operation.as_deref()) {
+                    prompt_line!("{line}");
+                }
+                prompt_line!("[nono]   Upstream: {}", sanitize_for_terminal(upstream));
+                prompt_line!("[nono]   Rule:    {}", sanitize_for_terminal(rule_label));
                 if let Some(r) = reason {
-                    eprintln!("[nono]   Reason: {}", sanitize_for_terminal(r));
+                    prompt_line!("[nono]   Reason: {}", sanitize_for_terminal(r));
                 }
             }
         }
-        eprintln!("[nono]");
-        eprint!("[nono] Grant access? [y/N] ");
-        let _ = std::io::stderr().flush();
+        prompt_line!("[nono]");
 
-        // Read from /dev/tty, not stdin (which belongs to the sandboxed child)
-        let tty = std::fs::File::open("/dev/tty").map_err(|e| {
-            NonoError::SandboxInit(format!("Failed to open /dev/tty for approval prompt: {e}"))
-        })?;
-        let mut reader = std::io::BufReader::new(tty);
-        let mut input = String::new();
-        reader.read_line(&mut input).map_err(|e| {
-            NonoError::SandboxInit(format!("Failed to read approval response: {e}"))
-        })?;
+        // Network, unix socket, and endpoint prompts offer session-scoped
+        // choices so an "always" answer suppresses re-prompting for the rest
+        // of the session (for endpoints, within the rule scope shown). Every
+        // other request type keeps the one-shot [y/N] prompt.
+        let is_network = matches!(
+            request,
+            ApprovalRequest::Network { .. }
+                | ApprovalRequest::UnixSocket { .. }
+                | ApprovalRequest::Endpoint { .. }
+        );
+        let prompt = if is_network {
+            prompt_line!("[nono]   1) Allow once");
+            prompt_line!("[nono]   2) Always allow (this session)");
+            prompt_line!("[nono]   3) Deny once");
+            prompt_line!("[nono]   4) Always deny (this session)");
+            "[nono] Choose [1-4, default 3]: "
+        } else {
+            "[nono] Grant access? [y/N] "
+        };
+        let Some(input) = read_line(prompt, deadline)? else {
+            prompt_line!();
+            prompt_line!("[nono] Approval timed out; access denied.");
+            return Ok(ApprovalDecision::Timeout);
+        };
+        if Instant::now() >= deadline {
+            return Ok(ApprovalDecision::Timeout);
+        }
 
-        let input = input.trim().to_lowercase();
-        if input == "y" || input == "yes" {
-            eprintln!("[nono] Access granted.");
+        if is_network {
+            // Fail secure: an empty line (EOF), whitespace, or any unrecognized
+            // answer denies this one request without persisting the decision.
+            match input.trim().to_ascii_lowercase().as_str() {
+                "1" | "y" | "yes" => {
+                    prompt_line!("[nono] Access granted.");
+                    Ok(ApprovalDecision::Granted)
+                }
+                "2" => {
+                    prompt_line!("[nono] Access granted for this session.");
+                    Ok(ApprovalDecision::GrantedForSession)
+                }
+                "4" => {
+                    prompt_line!("[nono] Access denied for this session.");
+                    Ok(ApprovalDecision::DeniedForSession)
+                }
+                _ => {
+                    prompt_line!("[nono] Access denied.");
+                    Ok(ApprovalDecision::Denied {
+                        reason: "User denied the request".to_string(),
+                    })
+                }
+            }
+        } else if is_affirmative_response(&input) {
+            prompt_line!("[nono] Access granted.");
             Ok(ApprovalDecision::Granted)
         } else {
-            eprintln!("[nono] Access denied.");
+            prompt_line!("[nono] Access denied.");
             Ok(ApprovalDecision::Denied {
                 reason: "User denied the request".to_string(),
             })
         }
     }
+}
 
-    fn backend_name(&self) -> &str {
-        "terminal"
+/// Tell the user that a non-interactive approval backend (a webhook or the
+/// platform) is deciding `request`, so a stalled agent is not a mystery.
+///
+/// Best effort: returns false without printing when an interactive prompt
+/// currently holds the terminal, so the notice never lands inside another
+/// request's prompt. The caller pairs a true return with
+/// [`announce_backend_decision`].
+pub(crate) fn announce_backend_query(
+    backend: &str,
+    request: &ApprovalRequest,
+    timeout: Duration,
+) -> bool {
+    let Ok(_guard) = APPROVAL_PROMPT_LOCK.try_lock() else {
+        return false;
+    };
+    prompt_line!();
+    for line in backend_query_lines(backend, request, timeout) {
+        prompt_line!("{line}");
     }
+    true
+}
+
+/// Report the outcome of a query announced with [`announce_backend_query`].
+pub(crate) fn announce_backend_decision(backend: &str, decision: &Result<ApprovalDecision>) {
+    let Ok(_guard) = APPROVAL_PROMPT_LOCK.try_lock() else {
+        return;
+    };
+    prompt_line!("{}", backend_decision_line(backend, decision));
+}
+
+fn backend_query_lines(backend: &str, request: &ApprovalRequest, timeout: Duration) -> [String; 2] {
+    [
+        format!(
+            "[nono] Waiting for approval backend '{}' (up to {}s)...",
+            sanitize_for_terminal(backend),
+            timeout.as_secs()
+        ),
+        format!("[nono]   Request: {}", request_summary(request)),
+    ]
+}
+
+fn backend_decision_line(backend: &str, decision: &Result<ApprovalDecision>) -> String {
+    let backend = sanitize_for_terminal(backend);
+    match decision {
+        Ok(ApprovalDecision::Granted) => {
+            format!("[nono] Approval backend '{backend}' granted the request.")
+        }
+        Ok(ApprovalDecision::GrantedForSession) => {
+            format!("[nono] Approval backend '{backend}' granted the request for this session.")
+        }
+        Ok(ApprovalDecision::Denied { reason }) => format!(
+            "[nono] Approval backend '{backend}' denied the request: {}",
+            sanitize_for_terminal(reason)
+        ),
+        Ok(ApprovalDecision::DeniedForSession) => {
+            format!("[nono] Approval backend '{backend}' denied the request for this session.")
+        }
+        Ok(ApprovalDecision::Timeout) => {
+            format!("[nono] Approval backend '{backend}' timed out; access denied.")
+        }
+        Err(_) => format!("[nono] Approval backend '{backend}' failed; access denied."),
+    }
+}
+
+/// One-line, terminal-safe description of what `request` asks for. Omits
+/// free-text reasons and endpoint paths (which may carry query strings).
+pub(crate) fn request_summary(request: &ApprovalRequest) -> String {
+    match request {
+        ApprovalRequest::Capability { path, access, .. } => format!(
+            "{} access to {}",
+            format_access_mode(access),
+            sanitize_for_terminal(&path.display().to_string())
+        ),
+        ApprovalRequest::Network { host, port, .. } => {
+            format!("connection to {}:{port}", sanitize_for_terminal(host))
+        }
+        ApprovalRequest::Command { command, .. } => {
+            format!("launch of {}", sanitize_for_terminal(command))
+        }
+        ApprovalRequest::UnixSocket { path, op, .. } => format!(
+            "unix socket {op} on {}",
+            sanitize_for_terminal(&path.display().to_string())
+        ),
+        ApprovalRequest::Endpoint {
+            method,
+            upstream,
+            route_id,
+            ..
+        } => format!(
+            "{} {} (route {})",
+            sanitize_for_terminal(method),
+            sanitize_for_terminal(upstream),
+            sanitize_for_terminal(route_id)
+        ),
+    }
+}
+
+fn acquire_prompt_slot(lock: &Mutex<()>, deadline: Instant) -> Result<Option<MutexGuard<'_, ()>>> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        match lock.try_lock() {
+            Ok(guard) => return Ok(Some(guard)),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(NonoError::SandboxInit(
+                    "Terminal approval lock poisoned".to_string(),
+                ));
+            }
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+    }
+}
+
+fn is_affirmative_response(response: &str) -> bool {
+    matches!(response.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Strip control characters and ANSI escape sequences from untrusted input
@@ -144,6 +399,21 @@ impl ApprovalBackend for TerminalApproval {
 /// - DCS (ESC P), APC (ESC _), PM (ESC ^), SOS (ESC X): all consume through ST
 ///
 /// All control characters (0x00-0x1F, 0x7F) are replaced with space.
+/// Prompt lines for the AWS operation of an endpoint approval request.
+fn endpoint_operation_lines(operation: Option<&str>) -> Vec<String> {
+    let Some(op) = operation else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!("[nono]   Operation: {}", sanitize_for_terminal(op))];
+    if op == nono_proxy::config::UNKNOWN_OPERATION {
+        lines.push(
+            "[nono]   (could not be determined; approving allows an unidentified AWS call)"
+                .to_string(),
+        );
+    }
+    lines
+}
+
 pub(crate) fn sanitize_for_terminal(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -197,8 +467,116 @@ fn format_access_mode(access: &AccessMode) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn operation_lines_cover_absent_named_unknown_and_hostile() {
+        assert!(endpoint_operation_lines(None).is_empty());
+        assert_eq!(
+            endpoint_operation_lines(Some("TerminateInstances")),
+            vec!["[nono]   Operation: TerminateInstances".to_string()]
+        );
+        let unknown = endpoint_operation_lines(Some("Unknown"));
+        assert_eq!(unknown.len(), 2);
+        assert!(unknown[1].contains("could not be determined"));
+        let hostile = endpoint_operation_lines(Some("Op\x1b[31m\nFake"));
+        assert!(
+            hostile
+                .iter()
+                .all(|l| !l.contains('\x1b') && l.lines().count() == 1)
+        );
+    }
+
     use super::*;
     use nono::{AccessMode, ApprovalRequest};
+    use std::io::IsTerminal;
+
+    /// Serializes tests that reach `TerminalApproval::prompt`: they share the
+    /// process-wide `APPROVAL_PROMPT_LOCK`, and one test asserts it is free.
+    static PROMPT_TESTS: Mutex<()> = Mutex::new(());
+
+    fn prompt_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        PROMPT_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn backend_query_notice_names_backend_timeout_and_request() {
+        let lines = backend_query_lines("platform", &network_request(), Duration::from_secs(60));
+        assert_eq!(
+            lines[0],
+            "[nono] Waiting for approval backend 'platform' (up to 60s)..."
+        );
+        assert_eq!(
+            lines[1],
+            "[nono]   Request: connection to api.example.com:443"
+        );
+
+        let cases = [
+            (capability_request(), "read+write access to /tmp/test"),
+            (command_request(), "launch of git"),
+            (
+                unix_socket_request(),
+                "unix socket connect on /tmp/test.sock",
+            ),
+            (
+                endpoint_request(),
+                "POST https://api.internal.example (route internal-api)",
+            ),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(request_summary(&request), expected);
+        }
+    }
+
+    #[test]
+    fn backend_notices_strip_terminal_escapes() {
+        let hostile = ApprovalRequest::Network {
+            request_id: "net-002".to_string(),
+            host: "evil\x1b]0;pwned\x07.example\n[nono] Access granted.".to_string(),
+            port: 443,
+            protocol: "tcp".to_string(),
+            resolved_ips: Vec::new(),
+            reason: None,
+            child_pid: 42,
+            session_id: "sess-001".to_string(),
+        };
+        let lines = backend_query_lines("hook\x1b[2J", &hostile, Duration::from_secs(5));
+        let denied = backend_decision_line(
+            "hook",
+            &Ok(ApprovalDecision::Denied {
+                reason: "no\x1b[31m\nway".to_string(),
+            }),
+        );
+        for line in lines.iter().chain(std::iter::once(&denied)) {
+            assert!(!line.contains('\x1b') && !line.contains('\x07') && !line.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn backend_decision_line_covers_every_outcome() {
+        let line = |d| backend_decision_line("b", &d);
+        assert!(line(Ok(ApprovalDecision::Granted)).ends_with("granted the request."));
+        assert!(line(Ok(ApprovalDecision::GrantedForSession)).contains("for this session"));
+        assert!(line(Ok(ApprovalDecision::DeniedForSession)).contains("denied"));
+        assert!(line(Ok(ApprovalDecision::Timeout)).contains("timed out"));
+        assert!(
+            line(Err(NonoError::SandboxInit("secret detail".to_string())))
+                .ends_with("failed; access denied."),
+            "errors are summarized, not echoed"
+        );
+    }
+
+    #[test]
+    fn backend_query_notice_yields_to_an_active_prompt() {
+        let _guard = prompt_test_guard();
+        let held = APPROVAL_PROMPT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!announce_backend_query(
+            "platform",
+            &network_request(),
+            Duration::from_secs(1)
+        ));
+        drop(held);
+    }
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
@@ -243,11 +621,24 @@ mod tests {
         ApprovalRequest::Endpoint {
             request_id: "endpoint-001".to_string(),
             route_id: "internal-api".to_string(),
+            credential_route: None,
             upstream: "https://api.internal.example".to_string(),
             method: "POST".to_string(),
             path: "/v1/tasks/1/comments".to_string(),
             rule_label: "endpoint_policy.approve[POST /v1/tasks/*/comments]".to_string(),
+            operation: None,
             reason: Some("comment write".to_string()),
+            child_pid: 42,
+            session_id: "sess-001".to_string(),
+        }
+    }
+
+    fn unix_socket_request() -> ApprovalRequest {
+        ApprovalRequest::UnixSocket {
+            request_id: "unix-001".to_string(),
+            path: "/tmp/test.sock".into(),
+            op: nono::UnixSocketOp::Connect,
+            reason: None,
             child_pid: 42,
             session_id: "sess-001".to_string(),
         }
@@ -261,7 +652,90 @@ mod tests {
         assert_eq!(backend.backend_name(), "terminal");
     }
 
-    // ── non-TTY auto-deny (all three variants) ────────────────────────────────
+    #[test]
+    fn terminal_approval_requires_explicit_yes() {
+        assert!(is_affirmative_response("y"));
+        assert!(is_affirmative_response(" YES \n"));
+        assert!(!is_affirmative_response(""));
+        assert!(!is_affirmative_response("n"));
+        assert!(!is_affirmative_response("anything else"));
+    }
+
+    #[test]
+    fn terminal_timeout_includes_waiting_for_the_prompt_slot() {
+        let lock = Mutex::new(());
+        let _held = lock.lock().expect("hold prompt slot");
+        let start = Instant::now();
+        assert!(
+            acquire_prompt_slot(&lock, start + Duration::from_millis(20))
+                .expect("wait for prompt slot")
+                .is_none()
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn timed_out_terminal_attempt_finishes_before_another_prompt_starts() {
+        let _serial = prompt_test_guard();
+        use crate::terminal_prompt::read_consent_line_from;
+        use nix::pty::{OpenptyResult, openpty};
+        use std::sync::mpsc;
+
+        let OpenptyResult { master, slave } = openpty(None, None).expect("openpty");
+        let observer = nix::unistd::dup(&slave).expect("observe terminal");
+        let saved = nix::sys::termios::tcgetattr(&observer).expect("save terminal state");
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = TerminalApproval::prompt(
+                &network_request(),
+                Instant::now() + Duration::from_millis(50),
+                |prompt, deadline| {
+                    read_consent_line_from(
+                        std::fs::File::from(slave),
+                        prompt,
+                        Duration::ZERO,
+                        Some(deadline),
+                    )
+                },
+            );
+            finished_tx.send(result).expect("report completed prompt");
+        });
+        let decision = finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("terminal reader must finish without input")
+            .expect("prompt result");
+        assert!(matches!(decision, ApprovalDecision::Timeout));
+        worker.join().expect("no active prompt worker remains");
+        assert_eq!(
+            nix::sys::termios::tcgetattr(&observer).expect("restored terminal"),
+            saved
+        );
+        assert!(
+            APPROVAL_PROMPT_LOCK.try_lock().is_ok(),
+            "prompt slot released"
+        );
+
+        // A late affirmative answer must not authorize the next attempt. The
+        // next reader discards it, times out without fresh input, and releases
+        // the same prompt slot rather than competing with an abandoned reader.
+        nix::unistd::write(&master, b"1\n").expect("late answer");
+        let second = TerminalApproval::prompt(
+            &network_request(),
+            Instant::now() + Duration::from_millis(50),
+            |prompt, deadline| {
+                read_consent_line_from(
+                    std::fs::File::from(observer),
+                    prompt,
+                    Duration::ZERO,
+                    Some(deadline),
+                )
+            },
+        )
+        .expect("second prompt");
+        assert!(matches!(second, ApprovalDecision::Timeout));
+    }
+
+    // ── non-TTY auto-deny ────────────────────────────────────────────────────
     //
     // When stderr is not a terminal (e.g. in CI or when redirected), the
     // backend must return Denied for every request type without attempting to
@@ -270,6 +744,7 @@ mod tests {
 
     #[test]
     fn non_tty_auto_denies_capability_request() {
+        let _serial = prompt_test_guard();
         if std::io::stderr().is_terminal() {
             return;
         }
@@ -285,6 +760,7 @@ mod tests {
 
     #[test]
     fn non_tty_auto_denies_network_request() {
+        let _serial = prompt_test_guard();
         if std::io::stderr().is_terminal() {
             return;
         }
@@ -297,6 +773,7 @@ mod tests {
 
     #[test]
     fn non_tty_auto_denies_command_request() {
+        let _serial = prompt_test_guard();
         if std::io::stderr().is_terminal() {
             return;
         }
@@ -309,6 +786,7 @@ mod tests {
 
     #[test]
     fn non_tty_auto_denies_endpoint_request() {
+        let _serial = prompt_test_guard();
         if std::io::stderr().is_terminal() {
             return;
         }
@@ -319,10 +797,93 @@ mod tests {
         assert!(decision.is_denied());
     }
 
+    #[test]
+    fn non_tty_auto_denies_unix_socket_request() {
+        let _serial = prompt_test_guard();
+        if std::io::stderr().is_terminal() {
+            return;
+        }
+        assert!(
+            TerminalApproval
+                .request_approval(&unix_socket_request())
+                .expect("no error")
+                .is_denied()
+        );
+    }
+
+    #[test]
+    fn endpoint_prompt_supports_session_answers() {
+        let _serial = prompt_test_guard();
+        for (input, expected) in [
+            ("1", ApprovalDecision::Granted),
+            ("2", ApprovalDecision::GrantedForSession),
+            ("4", ApprovalDecision::DeniedForSession),
+        ] {
+            let decision = TerminalApproval::prompt(
+                &endpoint_request(),
+                Instant::now() + Duration::from_secs(5),
+                |prompt, _| {
+                    assert!(prompt.contains("1-4"));
+                    Ok(Some(input.to_string()))
+                },
+            )
+            .expect("prompt");
+            assert_eq!(
+                std::mem::discriminant(&decision),
+                std::mem::discriminant(&expected)
+            );
+        }
+        assert!(
+            TerminalApproval::prompt(
+                &endpoint_request(),
+                Instant::now() + Duration::from_secs(5),
+                |_, _| Ok(Some(String::new())),
+            )
+            .expect("prompt")
+            .is_denied()
+        );
+    }
+
+    #[test]
+    fn unix_socket_prompt_supports_once_session_and_default_denial() {
+        let _serial = prompt_test_guard();
+        for (input, expected) in [
+            ("1", ApprovalDecision::Granted),
+            ("2", ApprovalDecision::GrantedForSession),
+            ("4", ApprovalDecision::DeniedForSession),
+        ] {
+            let decision = TerminalApproval::prompt(
+                &unix_socket_request(),
+                Instant::now() + Duration::from_secs(5),
+                |prompt, _| {
+                    assert!(prompt.contains("1-4"));
+                    Ok(Some(input.to_string()))
+                },
+            )
+            .expect("prompt");
+            assert_eq!(
+                std::mem::discriminant(&decision),
+                std::mem::discriminant(&expected)
+            );
+        }
+        for input in ["", "3", "invalid"] {
+            assert!(
+                TerminalApproval::prompt(
+                    &unix_socket_request(),
+                    Instant::now() + Duration::from_secs(5),
+                    |_, _| Ok(Some(input.to_string())),
+                )
+                .expect("prompt")
+                .is_denied()
+            );
+        }
+    }
+
     // ── auto-deny reason is populated ─────────────────────────────────────────
 
     #[test]
     fn non_tty_denial_carries_reason() {
+        let _serial = prompt_test_guard();
         if std::io::stderr().is_terminal() {
             return;
         }
@@ -387,7 +948,7 @@ mod tests {
 
     #[test]
     fn sanitize_caller_strips_control_chars() {
-        // Caller name from tool-sandbox IPC — must not contain control characters
+        // Caller name from command-mediation IPC — must not contain control characters
         let malicious_caller = "session\x01\x02\x03injected";
         let sanitized = sanitize_for_terminal(malicious_caller);
         assert!(!sanitized.chars().any(|c| c.is_control()));

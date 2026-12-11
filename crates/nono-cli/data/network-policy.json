@@ -17,6 +17,7 @@
         "api.mistral.ai",
         "api.cohere.com",
         "api.together.xyz",
+        "api.typesafe.ai",
         "api.fireworks.ai",
         "api.deepseek.com",
         "api.perplexity.ai",
@@ -42,7 +43,10 @@
         "registry.yarnpkg.com",
         "cdn.jsdelivr.net",
         "unpkg.com",
-        "esm.sh"
+        "esm.sh",
+        "cache.nixos.org",
+        "channels.nixos.org",
+        "releases.nixos.org"
       ]
     },
     "github": {

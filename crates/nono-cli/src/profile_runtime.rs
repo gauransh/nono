@@ -9,6 +9,13 @@ pub(crate) struct PreparedProfile {
     pub(crate) loaded_profile: Option<profile::Profile>,
     pub(crate) command_policies: Option<crate::command_policy::CommandPoliciesConfig>,
     pub(crate) capability_elevation: bool,
+    /// Named approval backends from the profile `security` section (decoupled
+    /// from `command_policies`). Drives the supervised-mode approval backend.
+    pub(crate) approval_backends:
+        std::collections::BTreeMap<String, crate::command_policy::ApprovalBackendConfig>,
+    /// Default routing for `approval_backends` (the backend name for supervised
+    /// approvals).
+    pub(crate) approval_defaults: Option<crate::command_policy::ApprovalDefaultsConfig>,
     #[cfg(target_os = "linux")]
     pub(crate) wsl2_proxy_policy: profile::Wsl2ProxyPolicy,
     #[cfg(target_os = "linux")]
@@ -17,9 +24,12 @@ pub(crate) struct PreparedProfile {
     pub(crate) sandbox_policy: profile::LinuxSandboxPolicy,
     #[cfg(target_os = "linux")]
     pub(crate) explicit_sandbox_policy: Option<profile::LinuxSandboxPolicy>,
+    #[cfg(target_os = "linux")]
+    pub(crate) isolate: profile::LinuxIsolateConfig,
     pub(crate) workdir_access: Option<profile::WorkdirAccess>,
     pub(crate) rollback_exclude_patterns: Vec<String>,
     pub(crate) rollback_exclude_globs: Vec<String>,
+    pub(crate) session_recording: Option<profile::SessionRecordingConfig>,
     pub(crate) network_profile: Option<String>,
     pub(crate) allow_domain: Vec<profile::AllowDomainEntry>,
     pub(crate) deny_domain: Vec<String>,
@@ -31,23 +41,42 @@ pub(crate) struct PreparedProfile {
     pub(crate) no_proxy: Vec<String>,
     pub(crate) upstream_proxy: Option<String>,
     pub(crate) upstream_bypass: Vec<String>,
+    /// Named approval backends from the profile `network` section. When
+    /// non-empty, a CONNECT host not on the allowlist triggers a runtime
+    /// approval prompt (instead of an immediate 403).
+    pub(crate) network_approval_backends:
+        std::collections::BTreeMap<String, crate::command_policy::ApprovalBackendConfig>,
+    /// Default routing for `network_approval_backends`.
+    pub(crate) network_approval_defaults: Option<crate::command_policy::ApprovalDefaultsConfig>,
     pub(crate) listen_ports: Vec<u16>,
     pub(crate) open_url_origins: Vec<String>,
     pub(crate) open_url_allow_localhost: bool,
     pub(crate) allow_launch_services: bool,
     pub(crate) allow_gpu: bool,
     pub(crate) allow_parent_of_protected: bool,
-    pub(crate) bypass_protection_paths: Vec<PathBuf>,
     pub(crate) ignored_denial_paths: Vec<PathBuf>,
     pub(crate) suppressed_system_service_operations: Vec<String>,
+    /// `diagnostics.redaction.extra_env_vars` from the profile: extra
+    /// environment-variable name globs to redact in diagnostics and audit
+    /// records. Add-only; never removes a secure default.
+    pub(crate) redaction_extra_env_vars: Vec<String>,
+    /// `diagnostics.network_denial_audit` from the profile: budget for
+    /// recording denied network syscalls individually. Validated again when
+    /// resolved against any CLI override.
+    pub(crate) network_denial_audit: crate::profile::NetworkDenialAuditConfig,
+    /// Environment variable names the profile itself marks as secret,
+    /// derived from the profile rather than authored. See
+    /// [`collect_derived_redaction_env_vars`].
+    pub(crate) redaction_derived_env_vars: Vec<String>,
     pub(crate) allowed_env_vars: Option<Vec<String>>,
     pub(crate) denied_env_vars: Option<Vec<String>>,
+    pub(crate) case_insensitive_env_vars: bool,
     /// Expanded `environment.set_vars` entries (key, expanded-value). `None`
     /// when the profile has no `set_vars`. Values are expanded with
     /// [`profile::expand_vars`] at prepare time.
     pub(crate) set_vars: Option<Vec<(String, String)>>,
     /// Command binaries already resolved (canonicalized, stat'd, hashed) while
-    /// validating the profile's `command_policies`. Building the tool-sandbox
+    /// validating the profile's `command_policies`. Building the command-mediation
     /// plan reuses this instead of resolving — and re-hashing — every
     /// controlled binary a second time.
     pub(crate) resolved_command_binaries: Option<crate::command_policy::ResolvedCommandBinaries>,
@@ -85,6 +114,75 @@ fn install_profile_hooks(_profile_name: Option<&str>, profile: &profile::Profile
 /// 2. Verify artifact SHA-256 digests against the lockfile
 /// 3. Re-verify Sigstore bundles from the stored `.nono-trust.bundle` file
 fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::Result<()> {
+    let lockfile = if packs.is_empty() {
+        package::Lockfile::default()
+    } else {
+        package::read_lockfile()?
+    };
+    verify_profile_packs_with_lock(packs, profile, &lockfile, false)
+}
+
+pub(crate) fn verify_advisory_packs(
+    profile: &profile::Profile,
+    dry_run: bool,
+    silent: bool,
+) -> crate::Result<Vec<crate::platform_policy::LocalPack>> {
+    if profile.packs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let lockfile = package::read_lockfile()?;
+    let mut identities = Vec::new();
+    for key in &profile.packs {
+        let package_ref = package::parse_package_ref(key)?;
+        let installed = package::package_install_dir(&package_ref.namespace, &package_ref.name)?;
+        if !installed.is_dir() {
+            return Err(missing_advisory_pack(key));
+        }
+        let locked =
+            lockfile
+                .packages
+                .get(key)
+                .ok_or_else(|| nono::NonoError::PackageVerification {
+                    package: key.clone(),
+                    reason: format!("no lockfile entry; reinstall with: nono pull {key} --force"),
+                })?;
+        if installed.join("groups.json").is_file() && !locked.artifacts.contains_key("groups.json")
+        {
+            return Err(nono::NonoError::PackageVerification {
+                package: key.clone(),
+                reason: format!(
+                    "groups.json is not in the lockfile; reinstall with: nono pull {key} --force"
+                ),
+            });
+        }
+        let artifacts = serde_json::to_vec(&locked.artifacts)
+            .map_err(|error| nono::NonoError::ConfigParse(error.to_string()))?;
+        identities.push(crate::platform_policy::LocalPack {
+            name: key.clone(),
+            version: locked.version.clone(),
+            digest: format!("sha256:{}", crate::platform_client::sha256_hex(&artifacts)),
+        });
+    }
+    if !dry_run {
+        crate::package_status::enforce_for_resolved_packs(&profile.packs, silent)?;
+        verify_profile_packs_with_lock(&profile.packs, profile, &lockfile, true)?;
+    }
+    Ok(identities)
+}
+
+fn missing_advisory_pack(key: &str) -> nono::NonoError {
+    nono::NonoError::ActionRequired(format!(
+        "local pack '{key}' is not installed; install it with: nono pull {key}"
+    ))
+}
+
+fn verify_profile_packs_with_lock(
+    packs: &[String],
+    profile: &profile::Profile,
+    lockfile: &package::Lockfile,
+    require_installed: bool,
+) -> crate::Result<()> {
     if let Some(hook) = [&profile.session_hooks.before, &profile.session_hooks.after]
         .into_iter()
         .flatten()
@@ -106,8 +204,6 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
         return Ok(());
     }
 
-    let lockfile = package::read_lockfile()?;
-
     for pack_ref in packs {
         let parts: Vec<&str> = pack_ref.splitn(2, '/').collect();
         if parts.len() != 2 {
@@ -120,6 +216,9 @@ fn verify_profile_packs(packs: &[String], profile: &profile::Profile) -> crate::
 
         let install_dir = package::package_install_dir(namespace, name)?;
         if !install_dir.exists() {
+            if require_installed {
+                return Err(missing_advisory_pack(pack_ref));
+            }
             tracing::warn!(
                 "Pack '{}' declared by profile but not installed. \
                  Install it with: nono pull {}",
@@ -254,7 +353,7 @@ fn verify_stored_bundles(
     })?;
 
     let trusted_root = nono::trust::load_production_trusted_root()?;
-    let policy = nono::trust::VerificationPolicy::default();
+    let policy = nono::trust::VerificationPolicy::any_identity();
 
     for entry in &entries {
         let artifact_name = entry
@@ -293,7 +392,12 @@ fn verify_stored_bundles(
             pack_ref,
         )?);
         if !artifact_path.exists() {
-            continue;
+            // Missing bundle artifacts must fail verification rather than be skipped.
+            return Err(nono::NonoError::PackageInstall(format!(
+                "trust bundle entry for '{}' in pack '{}' points at a missing path ('{}') - \
+                 reinstall with: nono pull {} --force",
+                artifact_name, pack_ref, installed_path, pack_ref
+            )));
         }
 
         let artifact_bytes = std::fs::read(&artifact_path).map_err(|e| {
@@ -401,52 +505,6 @@ fn validate_bundle_relative_path<'a>(
         }
     }
     Ok(path)
-}
-
-fn expand_bypass_protection_path(path: &Path, workdir: &Path) -> PathBuf {
-    let path_str = path.to_string_lossy();
-    let expanded = profile::expand_vars(&path_str, workdir).unwrap_or_else(|_| path.to_path_buf());
-    if expanded.exists() {
-        expanded.canonicalize().unwrap_or(expanded)
-    } else {
-        expanded
-    }
-}
-
-fn collect_bypass_protection_paths(
-    loaded_profile: Option<&profile::Profile>,
-    cli_bypass_protection: &[PathBuf],
-    workdir: &Path,
-) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = loaded_profile
-        .map(|profile| {
-            profile
-                .filesystem
-                .bypass_protection
-                .iter()
-                .filter_map(|template| {
-                    profile::expand_vars(template, workdir)
-                        .ok()
-                        .map(|expanded| {
-                            if expanded.exists() {
-                                expanded.canonicalize().unwrap_or(expanded)
-                            } else {
-                                expanded
-                            }
-                        })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for path in cli_bypass_protection {
-        let canonical = expand_bypass_protection_path(path, workdir);
-        if !paths.contains(&canonical) {
-            paths.push(canonical);
-        }
-    }
-
-    paths
 }
 
 fn expand_ignored_denial_path(path: &Path, workdir: &Path) -> PathBuf {
@@ -701,10 +759,12 @@ fn prepare_profile_with_options(
         }
     }
 
-    let (loaded_profile, resolved_command_binaries) = if let Some(ref profile_name) = args.profile {
-        // The claude-code → registry-pack migration is wired into
-        // `load_profile` itself so it fires from every call site (run,
-        // wrap, shell, profile show, why) without duplication.
+    let (loaded_profile, resolved_command_binaries) = if let Some(profile) = &args.managed_profile {
+        let binaries = validate_command_policy_runtime_support(&profile.profile)?;
+        (Some(profile.profile.clone()), binaries)
+    } else if let Some(ref profile_name) = args.profile {
+        // Missing fully-qualified package profiles may offer to install the
+        // exact registry package from every normal loading call site.
         let profile = profile::load_profile_with_extends(profile_name, &args.extends)?;
         crate::package_status::enforce_for_active_profile(
             Some(profile_name),
@@ -714,13 +774,12 @@ fn prepare_profile_with_options(
         // If the profile was addressed by pack ref (e.g. --profile nolabs-ai/hermes),
         // ensure that pack is verified even if the profile JSON doesn't list it in `packs`.
         // Pack refs are injected into profile.packs at load time for every
-        // pack-store resolution — both direct registry refs and name/alias
-        // paths — so no post-hoc lookup is needed here.
+        // fully-qualified package resolution, so no post-hoc lookup is needed.
         let mut packs_to_verify = profile.packs.clone();
         let resolved_command_binaries = validate_command_policy_runtime_support(&profile)?;
 
         // For direct registry refs the pack key may not yet be in packs if
-        // load_registry_profile found the pack installed but the profile JSON
+        // package loading found the pack installed but the profile JSON
         // predates the injection convention. Guard with a fallback.
         if profile::is_registry_ref(profile_name) {
             let key = profile_name
@@ -823,6 +882,13 @@ fn prepare_profile_with_options(
             .as_ref()
             .and_then(|profile| profile.security.capability_elevation)
             .unwrap_or(false),
+        approval_backends: loaded_profile
+            .as_ref()
+            .map(|profile| profile.security.approval_backends.clone())
+            .unwrap_or_default(),
+        approval_defaults: loaded_profile
+            .as_ref()
+            .and_then(|profile| profile.security.approval_defaults.clone()),
         #[cfg(target_os = "linux")]
         wsl2_proxy_policy: loaded_profile
             .as_ref()
@@ -842,6 +908,11 @@ fn prepare_profile_with_options(
         explicit_sandbox_policy: loaded_profile
             .as_ref()
             .and_then(|profile| profile.linux.sandbox_policy),
+        #[cfg(target_os = "linux")]
+        isolate: loaded_profile
+            .as_ref()
+            .map(|profile| profile.linux.isolate.clone())
+            .unwrap_or_default(),
         workdir_access: loaded_profile
             .as_ref()
             .map(|profile| profile.workdir.access.clone()),
@@ -853,6 +924,9 @@ fn prepare_profile_with_options(
             .as_ref()
             .map(|profile| profile.rollback.exclude_globs.clone())
             .unwrap_or_default(),
+        session_recording: loaded_profile
+            .as_ref()
+            .and_then(|profile| profile.session_recording.clone()),
         network_profile: loaded_profile.as_ref().and_then(|profile| {
             profile
                 .network
@@ -897,6 +971,13 @@ fn prepare_profile_with_options(
             .as_ref()
             .map(|profile| profile.network.upstream_bypass.clone())
             .unwrap_or_default(),
+        network_approval_backends: loaded_profile
+            .as_ref()
+            .map(|profile| profile.network.approval_backends.clone())
+            .unwrap_or_default(),
+        network_approval_defaults: loaded_profile
+            .as_ref()
+            .and_then(|profile| profile.network.approval_defaults.clone()),
         listen_ports: {
             let mut ports = loaded_profile
                 .as_ref()
@@ -943,11 +1024,6 @@ fn prepare_profile_with_options(
             .as_ref()
             .and_then(|profile| profile.allow_parent_of_protected)
             .unwrap_or(false),
-        bypass_protection_paths: collect_bypass_protection_paths(
-            loaded_profile.as_ref(),
-            &args.bypass_protection,
-            workdir,
-        ),
         ignored_denial_paths: collect_ignored_denial_paths(
             loaded_profile.as_ref(),
             &args.suppress_save_prompt,
@@ -957,31 +1033,38 @@ fn prepare_profile_with_options(
             .as_ref()
             .map(|profile| profile.diagnostics.suppress_system_services.clone())
             .unwrap_or_default(),
+        redaction_extra_env_vars: loaded_profile
+            .as_ref()
+            .map(|profile| profile.diagnostics.redaction.extra_env_vars.clone())
+            .unwrap_or_default(),
+        network_denial_audit: loaded_profile
+            .as_ref()
+            .map(|profile| profile.diagnostics.network_denial_audit)
+            .unwrap_or_default(),
+        redaction_derived_env_vars: loaded_profile
+            .as_ref()
+            .map(collect_derived_redaction_env_vars)
+            .unwrap_or_default(),
+        // Patterns are validated at profile load; already well-formed here.
         allowed_env_vars: loaded_profile.as_ref().and_then(|profile| {
-            profile.environment.as_ref().and_then(|env_config| {
-                let vars = env_config.allow_vars.as_ref()?;
-                if let Some(err) =
-                    crate::exec_strategy::validate_env_var_patterns(vars, "allow_vars")
-                {
-                    eprintln!("Warning: {}", err);
-                }
-                Some(vars.clone())
-            })
+            profile
+                .environment
+                .as_ref()
+                .and_then(|env_config| env_config.allow_vars.clone())
         }),
         denied_env_vars: loaded_profile.as_ref().and_then(|profile| {
             profile.environment.as_ref().and_then(|env_config| {
                 if env_config.deny_vars.is_empty() {
-                    return None;
+                    None
+                } else {
+                    Some(env_config.deny_vars.clone())
                 }
-                if let Some(err) = crate::exec_strategy::validate_env_var_patterns(
-                    &env_config.deny_vars,
-                    "deny_vars",
-                ) {
-                    eprintln!("Warning: {}", err);
-                }
-                Some(env_config.deny_vars.clone())
             })
         }),
+        case_insensitive_env_vars: loaded_profile
+            .as_ref()
+            .and_then(|profile| profile.environment.as_ref())
+            .is_some_and(|env_config| env_config.case_insensitive_vars),
         command_policies: loaded_profile
             .as_ref()
             .and_then(|profile| profile.command_policies.clone()),
@@ -993,7 +1076,7 @@ fn prepare_profile_with_options(
 
 /// Validates that the active platform can support the profile's
 /// `command_policies`, returning the binaries resolved along the way (if
-/// any) so callers that go on to build a tool-sandbox plan can reuse this
+/// any) so callers that go on to build a command-mediation plan can reuse this
 /// resolution instead of re-reading and re-hashing every controlled binary.
 fn validate_command_policy_runtime_support(
     profile: &profile::Profile,
@@ -1008,7 +1091,7 @@ fn validate_command_policy_runtime_support(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Err(nono::NonoError::UnsupportedPlatform(
-            "tool-sandbox command_policies are only supported on Linux and macOS".to_string(),
+            "command policies are only supported on Linux and macOS".to_string(),
         ))
     }
 
@@ -1042,12 +1125,12 @@ fn validate_linux_command_policy_runtime_support(
 
     let abi = nono::detect_abi().map_err(|err| {
         nono::NonoError::UnsupportedPlatform(format!(
-            "tool-sandbox profile uses TCP port network rules but Landlock enforcement is unavailable: {err}"
+            "command sandbox policy uses direct TCP port rules but Landlock enforcement is unavailable: {err}"
         ))
     })?;
     if !abi.has_network() {
         return Err(nono::NonoError::UnsupportedPlatform(format!(
-            "tool-sandbox profile uses TCP port network rules but {} lacks Landlock TCP support (requires ABI V4+)",
+            "command sandbox policy uses direct TCP port rules but {} lacks Landlock TCP support (requires ABI V4+)",
             abi
         )));
     }
@@ -1134,6 +1217,108 @@ pub(crate) fn prepare_profile_for_preflight(
     )
 }
 
+/// Environment variable names the profile itself marks as secret.
+///
+/// Declaring a variable as a credential is what makes its name secret, so an
+/// author should not have to repeat that name under
+/// `diagnostics.redaction.extra_env_vars` for it to be kept out of
+/// diagnostics and audit output. A name omitted there is a silent leak, and
+/// the profile already holds the information needed to avoid it. These names
+/// are folded into the redaction policy alongside the authored list.
+///
+/// `environment.deny_vars` is one such declaration: stripping a variable
+/// before it reaches the child says its value is a credential. Diagnostics
+/// and audit output are written by the supervisor, which still sees the host
+/// environment, so a denied variable is exactly the kind that can be stripped
+/// from the child and still printed in a ledger.
+///
+/// Only exact `deny_vars` entries are taken. A glob entry such as `DD_*` is a
+/// blast radius for stripping — a family denied for uniformity — not a claim
+/// that every member of it holds a secret, and widening redaction to a whole
+/// family would hide the non-secret context that makes a ledger readable.
+///
+/// Four further sources carry a credential to a destination variable:
+///
+/// - `env_credentials`, whose values are destination names;
+/// - `command_policies.credentials`, whose `env_var` the mediated child sees;
+/// - `network.custom_credentials`, whose `env_var` (or, for a bare keystore
+///   account name, that name uppercased, matching the proxy's own derivation)
+///   carries the phantom token;
+/// - `credential_routes`, whose `env_var` carries the provider's token to the
+///   sandbox-visible environment.
+///
+/// Deliberately excluded, because their values are not secrets and are useful
+/// in a ledger: `local-socket` credentials, whose `env_var` holds a socket
+/// path; `base_url_env_var`, which holds a loopback URL; and
+/// `network.tls_intercept.ca_env_vars`, which hold a CA certificate path.
+///
+/// Returned as exact names, never globs — a derived entry must not silently
+/// widen to a family of variables the author never mentioned.
+fn collect_derived_redaction_env_vars(profile: &profile::Profile) -> Vec<String> {
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    // `deny_vars` entries the author wrote out in full. Globs are skipped; see
+    // the note above on why a denied family is not a family of secrets.
+    if let Some(env_config) = profile.environment.as_ref() {
+        names.extend(
+            env_config
+                .deny_vars
+                .iter()
+                .filter(|name| !name.contains('*'))
+                .cloned(),
+        );
+    }
+
+    // `env_credentials` maps a keystore account name to a destination variable.
+    names.extend(profile.env_credentials.mappings.values().cloned());
+
+    if let Some(command_policies) = profile.command_policies.as_ref() {
+        for credential in command_policies.credentials.values() {
+            if credential.credential_type
+                == crate::command_policy::CommandCredentialType::LocalSocket
+            {
+                continue;
+            }
+            if let Some(env_var) = credential.env_var.as_ref() {
+                names.insert(env_var.clone());
+            }
+        }
+    }
+
+    // A credential route binds a provider to the sandbox-visible variable that
+    // carries its token. `base_url_env_var` is excluded above; it holds a
+    // loopback URL, not a secret.
+    for route in &profile.credential_routes {
+        if let Some(env_var) = route.env_var.as_ref() {
+            names.insert(env_var.clone());
+        }
+    }
+
+    for (name, credential) in &profile.network.custom_credentials {
+        if let Some(env_var) = credential.env_var.as_ref() {
+            names.insert(env_var.clone());
+            continue;
+        }
+        // The proxy derives the SDK env var from a bare keystore account name
+        // by uppercasing it; a URI reference requires an explicit `env_var`,
+        // which the branch above already took.
+        let bare = credential
+            .credential_key
+            .as_ref()
+            .filter(|key| !key.contains("://"));
+        if let Some(key) = bare {
+            names.insert(key.to_uppercase());
+        } else if credential.credential_key.is_none() && credential.auth.is_none() {
+            // Nothing names a destination for this route; `name` is the route
+            // label, not an environment variable, so there is nothing to add.
+            let _ = name;
+        }
+    }
+
+    names.retain(|name| !name.is_empty());
+    names.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,6 +1372,7 @@ mod tests {
         profile.environment = Some(profile::EnvironmentConfig {
             allow_vars: None,
             deny_vars: vec![],
+            case_insensitive_vars: false,
             set_vars,
         });
 
@@ -1237,6 +1423,7 @@ mod tests {
                 api_hosts: Vec::new(),
                 inject_header: None,
                 credential_format: None,
+                store: None,
                 credential_store: Some(profile::CredentialProviderStore::FileJson {
                     path: "$HOME/.codex-nono-oauth/auth.json".to_string(),
                     phantom_fields: vec!["tokens.access_token".to_string()],
@@ -1292,6 +1479,7 @@ mod tests {
                 api_hosts: Vec::new(),
                 inject_header: None,
                 credential_format: None,
+                store: None,
                 credential_store: Some(profile::CredentialProviderStore::FileJson {
                     path: "$HOME/.codex-nono-oauth/auth.json".to_string(),
                     phantom_fields: vec!["tokens.access_token".to_string()],
@@ -1717,6 +1905,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn verify_stored_bundles_rejects_entry_with_unresolvable_installed_path() {
+        let result = with_config_env(|config_dir| {
+            let artifact_content = r#"#!/bin/sh
+echo hi
+"#;
+            let (install_dir, _artifacts) = build_pack_with_scripts(
+                config_dir,
+                "acme",
+                "widget",
+                &[("hooks/before.sh", artifact_content)],
+            );
+
+            let bundle_json = serde_json::json!([{
+                "artifact": "hooks/before.sh",
+                "installed_path": "hooks/does-not-exist.sh",
+                "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "bundle": {}
+            }])
+            .to_string();
+            let bundle_path = install_dir.join(".nono-trust.bundle");
+            fs::write(&bundle_path, bundle_json).expect("write trust bundle");
+
+            verify_stored_bundles(
+                &install_dir,
+                &bundle_path,
+                "acme/widget",
+                Some("https://github.com/acme/widget-ci@refs/heads/main"),
+            )
+        });
+
+        let err = match result {
+            Ok(()) => panic!(
+                "BUG: trust bundle entry with an unresolvable installed_path was silently \
+                 accepted, skipping Sigstore verification for hooks/before.sh"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("points at a missing path"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn active_command_policy_profile() -> profile::Profile {
         profile::Profile {
@@ -1744,7 +1976,7 @@ mod tests {
     #[test]
     fn active_command_policy_runtime_support_rejects_unsupported_platform() {
         let err = validate_command_policy_runtime_support(&active_command_policy_profile())
-            .expect_err("active tool-sandbox runtime must fail on unsupported platforms");
+            .expect_err("active command-mediation runtime must fail on unsupported platforms");
 
         assert!(
             err.to_string().contains("Linux and macOS"),
@@ -1836,10 +2068,6 @@ mod tests {
             preflight.allow_launch_services
         );
         assert_eq!(runtime.allow_gpu, preflight.allow_gpu);
-        assert_eq!(
-            runtime.bypass_protection_paths,
-            preflight.bypass_protection_paths
-        );
         assert_eq!(runtime.ignored_denial_paths, preflight.ignored_denial_paths);
         assert!(
             runtime
@@ -1884,6 +2112,7 @@ mod tests {
         profile.environment = Some(profile::EnvironmentConfig {
             allow_vars: None,
             deny_vars: vec!["GH_TOKEN".to_string()],
+            case_insensitive_vars: false,
             set_vars: Default::default(),
         });
         assert_eq!(
@@ -1903,6 +2132,7 @@ mod tests {
         profile.environment = Some(profile::EnvironmentConfig {
             allow_vars: Some(vec![]),
             deny_vars: vec![],
+            case_insensitive_vars: false,
             set_vars: Default::default(),
         });
         assert_eq!(
@@ -1923,6 +2153,7 @@ mod tests {
         profile.environment = Some(profile::EnvironmentConfig {
             allow_vars: None,
             deny_vars: vec![],
+            case_insensitive_vars: false,
             set_vars,
         });
         assert_eq!(
@@ -1932,6 +2163,251 @@ mod tests {
                 .and_then(|e| e.allow_vars.as_ref()),
             None,
             "set_vars-only environment should not activate the allow filter"
+        );
+    }
+}
+
+#[cfg(test)]
+mod derived_redaction_tests {
+    use super::*;
+
+    fn profile_from(json: &str) -> profile::Profile {
+        serde_json::from_str(json).expect("test profile parses")
+    }
+
+    /// A credential's destination variable is redacted because the profile
+    /// declares the credential, with no entry under
+    /// `diagnostics.redaction.extra_env_vars`. That omission is the footgun
+    /// this derivation removes.
+    #[test]
+    fn declaring_a_credential_redacts_its_destination_variable() {
+        let profile = profile_from(
+            r#"{
+                "env_credentials": { "openai_api_key": "OPENAI_API_KEY" },
+                "command_policies": {
+                    "credentials": {
+                        "gitlab": {
+                            "type": "proxy",
+                            "env_var": "ACME_GITLAB_TOKEN",
+                            "upstream": "https://gitlab.example.com",
+                            "credential_key": "gitlab_token",
+                            "base_url_env_var": "ACME_GITLAB_BASE_URL"
+                        }
+                    }
+                }
+            }"#,
+        );
+
+        let derived = collect_derived_redaction_env_vars(&profile);
+
+        assert!(derived.contains(&"OPENAI_API_KEY".to_string()));
+        assert!(derived.contains(&"ACME_GITLAB_TOKEN".to_string()));
+        // A loopback URL is not a secret and stays readable in the ledger.
+        assert!(!derived.contains(&"ACME_GITLAB_BASE_URL".to_string()));
+    }
+
+    /// A `local-socket` credential's `env_var` holds a socket path, not a
+    /// secret. Redacting it would cost diagnostic value for no gain.
+    #[test]
+    fn a_local_socket_path_is_not_treated_as_a_credential_value() {
+        let profile = profile_from(
+            r#"{
+                "command_policies": {
+                    "credentials": {
+                        "ssh-agent": { "type": "local-socket", "env_var": "SSH_AUTH_SOCK" }
+                    }
+                }
+            }"#,
+        );
+
+        assert!(collect_derived_redaction_env_vars(&profile).is_empty());
+    }
+
+    /// The proxy derives the phantom's env var from a bare keystore account
+    /// name by uppercasing it. Derivation has to agree, or the phantom's
+    /// destination is left unredacted.
+    #[test]
+    fn a_bare_keystore_account_name_derives_the_same_name_the_proxy_uses() {
+        let profile = profile_from(
+            r#"{
+                "network": {
+                    "custom_credentials": {
+                        "telegram": {
+                            "upstream": "https://api.telegram.org",
+                            "credential_key": "telegram_bot_token"
+                        },
+                        "explicit": {
+                            "upstream": "https://api.example.com",
+                            "credential_key": "op://vault/item/field",
+                            "env_var": "EXAMPLE_API_KEY"
+                        }
+                    }
+                }
+            }"#,
+        );
+
+        let derived = collect_derived_redaction_env_vars(&profile);
+
+        assert!(derived.contains(&"TELEGRAM_BOT_TOKEN".to_string()));
+        assert!(derived.contains(&"EXAMPLE_API_KEY".to_string()));
+    }
+
+    /// Derived entries are exact names. A credential named `ACME_TOKEN` must
+    /// not widen redaction to everything that looks like it.
+    #[test]
+    fn derived_entries_are_exact_names_not_globs() {
+        let profile = profile_from(
+            r#"{
+                "command_policies": {
+                    "credentials": {
+                        "acme": {
+                            "type": "proxy",
+                            "env_var": "ACME_TOKEN",
+                            "upstream": "https://api.acme.example",
+                            "credential_key": "acme_token"
+                        }
+                    }
+                }
+            }"#,
+        );
+        let derived = collect_derived_redaction_env_vars(&profile);
+        assert_eq!(derived, vec!["ACME_TOKEN".to_string()]);
+
+        let mut redactions = nono::ScrubPolicy::secure_default();
+        for name in &derived {
+            redactions.add_env_var(name);
+        }
+        assert_ne!(
+            nono::scrub_env_name_with_policy("ACME_TOKEN", &redactions),
+            "ACME_TOKEN"
+        );
+        assert_eq!(
+            nono::scrub_env_name_with_policy("ACME_TOKEN_ID", &redactions),
+            "ACME_TOKEN_ID"
+        );
+    }
+
+    /// A profile that declares no credential must not widen redaction at all.
+    #[test]
+    fn a_profile_without_credentials_derives_nothing() {
+        assert!(collect_derived_redaction_env_vars(&profile_from("{}")).is_empty());
+    }
+
+    /// Stripping a variable from the child says its value is a credential.
+    /// The supervisor still sees the host environment when it writes a
+    /// ledger, so a denied name is redacted without being listed anywhere.
+    #[test]
+    fn an_exact_deny_var_is_redacted_without_being_listed() {
+        let profile = profile_from(
+            r#"{
+                "environment": { "deny_vars": ["PGPASSWORD", "VAULT_TOKEN"] }
+            }"#,
+        );
+
+        let derived = collect_derived_redaction_env_vars(&profile);
+
+        assert!(derived.contains(&"PGPASSWORD".to_string()));
+        assert!(derived.contains(&"VAULT_TOKEN".to_string()));
+    }
+
+    /// A glob in `deny_vars` is a blast radius for stripping, not a claim
+    /// that every member of the family holds a secret. Honouring it here
+    /// would redact the non-secret context that makes a ledger readable, so
+    /// only the exact entries alongside it are taken.
+    #[test]
+    fn a_deny_var_glob_does_not_widen_redaction() {
+        let profile = profile_from(
+            r#"{
+                "environment": {
+                    "deny_vars": ["DD_*", "DATADOG_*", "DD_API_KEY", "DD_APP_KEY"]
+                }
+            }"#,
+        );
+
+        let derived = collect_derived_redaction_env_vars(&profile);
+
+        assert_eq!(
+            derived,
+            vec!["DD_API_KEY".to_string(), "DD_APP_KEY".to_string()]
+        );
+
+        let mut redactions = nono::ScrubPolicy::secure_default();
+        for name in &derived {
+            redactions.add_env_var(name);
+        }
+        // Configuration, not a secret, and denied only for family uniformity.
+        for readable in ["DD_SITE", "DD_ENV", "DD_SERVICE", "DD_VERSION"] {
+            assert_eq!(
+                nono::scrub_env_name_with_policy(readable, &redactions),
+                readable
+            );
+        }
+    }
+
+    /// A credential route binds a provider's token to a sandbox-visible
+    /// variable, so that variable is a credential destination exactly like a
+    /// `command_policies.credentials` `env_var`. Its `base_url_env_var` holds
+    /// a loopback URL and stays readable.
+    #[test]
+    fn a_credential_route_redacts_its_destination_variable() {
+        let profile = profile_from(
+            r#"{
+                "credential_providers": {
+                    "claude_code": {
+                        "type": "oauth_capture",
+                        "token_endpoints": [
+                            {
+                                "host": "https://platform.claude.com",
+                                "path": "/v1/oauth/token",
+                                "response_fields": [
+                                    { "path": "access_token", "kind": "opaque" }
+                                ]
+                            }
+                        ],
+                        "api_hosts": ["https://api.anthropic.com"]
+                    }
+                },
+                "credential_routes": [
+                    {
+                        "name": "anthropic_oauth",
+                        "provider": "claude_code",
+                        "env_var": "ANTHROPIC_AUTH_TOKEN",
+                        "base_url_env_var": "ANTHROPIC_BASE_URL"
+                    }
+                ]
+            }"#,
+        );
+
+        let derived = collect_derived_redaction_env_vars(&profile);
+
+        assert_eq!(derived, vec!["ANTHROPIC_AUTH_TOKEN".to_string()]);
+        assert!(!derived.contains(&"ANTHROPIC_BASE_URL".to_string()));
+    }
+
+    /// The two kinds of declaration overlap in practice: a variable can be
+    /// both denied to the child and named as a credential destination. It
+    /// must appear once, not twice.
+    #[test]
+    fn a_name_that_is_both_denied_and_injected_is_derived_once() {
+        let profile = profile_from(
+            r#"{
+                "environment": { "deny_vars": ["GITLAB_TOKEN"] },
+                "command_policies": {
+                    "credentials": {
+                        "gitlab": {
+                            "type": "proxy",
+                            "env_var": "GITLAB_TOKEN",
+                            "upstream": "https://gitlab.example.com",
+                            "credential_key": "gitlab_token"
+                        }
+                    }
+                }
+            }"#,
+        );
+
+        assert_eq!(
+            collect_derived_redaction_env_vars(&profile),
+            vec!["GITLAB_TOKEN".to_string()]
         );
     }
 }

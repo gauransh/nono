@@ -31,7 +31,6 @@ A nono-generated Seatbelt profile follows this structure:
 (deny default)
 
 ; Process operations (narrowed - no blanket process*)
-(allow process-exec*)                    ; Execute programs
 (allow process-fork)                     ; Fork child processes
 (allow process-info* (target self))      ; Self-inspection (dyld, code signing)
 (deny process-info* (target others))     ; Block inspecting other processes
@@ -48,11 +47,11 @@ A nono-generated Seatbelt profile follows this structure:
 ; Root directory access for path resolution
 (allow file-read* (literal "/"))
 
-; Executable mapping (required for dyld)
-(allow file-map-executable)
-
-; System paths from security-lists.toml
+; System paths from security-lists.toml. Each readable path also gets
+; exec and executable-mapping rules (required for dyld).
 (allow file-read* (subpath "/System/Library"))
+(allow process-exec* (subpath "/System/Library"))
+(allow file-map-executable (subpath "/System/Library"))
 (allow file-read* (subpath "/usr/lib"))
 (allow file-read* (subpath "/private/var/db/dyld"))
 ; ... more system paths
@@ -100,7 +99,7 @@ nono allows read access to system paths required for running executables. These 
 | Locale | `/usr/share/zoneinfo`, `/usr/share/locale` | Timezone and locale data |
 | System | `/var`, `/private/var`, `/System/Volumes` | System paths and APFS volumes |
 
-The `file-map-executable` permission is also granted globally, which is required for `dyld` to map executables and shared libraries into memory.
+`process-exec*` and `file-map-executable` are granted per readable path, not globally. `file-map-executable` is required for `dyld` to map executables and shared libraries into memory. On macOS you can only run what you can read: executing a binary outside the read set fails immediately with `Operation not permitted`. Fix it with `--read-file <canonical path>`; `nono why --path <path> --op read` shows whether a path is granted. This matches Linux, where Landlock read access includes execute.
 
 ## Sensitive Paths
 
@@ -117,7 +116,11 @@ nono explicitly denies data access to credential storage:
 | History Files | `~/.zsh_history`, `~/.bash_history` (read-blocked; may contain secrets) |
 | Credential Files | `~/.git-credentials`, `~/.netrc`, `~/.npmrc` |
 
-Users can override these with explicit `--allow` or `--read` flags.
+To access a protected path, provide both a matching filesystem or Unix socket
+grant and a `--bypass-protection` path. A grant alone does not lift a deny rule.
+The bypass reopens only the access modes and socket scope granted for that
+path; a read-only grant does not permit writes, and an exact socket exception
+does not reopen sibling sockets.
 
 ## System Operations
 
@@ -149,7 +152,7 @@ Network access is allowed by default:
 
 When a process calls `connect(2)` on a Unix socket (e.g., `/var/run/docker.sock`), Seatbelt classifies the operation as `network-outbound`, **not** a file operation. This means a `file-read-data` or `file-write-data` deny rule for the socket path will not block the connection.
 
-To block Unix socket connections, nono emits an additional rule alongside the standard file deny rules when a socket path appears in `add_deny_access`:
+To block Unix socket connections, nono emits an additional rule alongside the standard file deny rules. Exact socket or file targets use `path`; denied directories use `subpath` so sockets anywhere below the directory are also blocked:
 
 ```scheme
 ; File deny (blocks open/read/write on the socket file itself)
@@ -159,9 +162,12 @@ To block Unix socket connections, nono emits an additional rule alongside the st
 
 ; Network deny (blocks connect(2) to the socket)
 (deny network-outbound (path "/private/var/run/docker.sock"))
+
+; Recursive directory deny
+(deny network-outbound (subpath "/private/var/run/private-agents"))
 ```
 
-The `network-outbound` rule uses `(path ...)` for an exact match rather than `(subpath ...)` because socket connections match on the precise path. Seatbelt evaluates this rule at `connect(2)` time, so it blocks connections to sockets that do not exist when the sandbox initializes.
+Seatbelt evaluates these rules at `connect(2)` time, so they also block connections to sockets created after the sandbox initializes. Non-existent deny targets use the fail-secure recursive form because they may later become directories.
 
 ### Granular Filtering Limitations
 

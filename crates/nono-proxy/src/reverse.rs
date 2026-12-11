@@ -27,16 +27,16 @@ use crate::token;
 use base64::Engine as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 /// Maximum request body size (16 MiB). Prevents DoS from malicious Content-Length.
-const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
 
 pub(crate) fn auth_mechanism_for_inject_mode(
     mode: &InjectMode,
@@ -250,7 +250,19 @@ pub async fn handle_reverse_proxy(
             0,
             &reason,
         );
-        send_error(stream, 503, "Service Unavailable").await?;
+        send_credential_unavailable_error(stream, method == "HEAD").await?;
+        return Ok(());
+    }
+
+    // The reverse proxy does not resolve AWS operations, so `operations`
+    // rules cannot be enforced here. Refuse before policy evaluation (and any
+    // approval prompt), as `aws_auth` routes are refused below.
+    if operation_rules_apply(route, ctx.route_store) {
+        warn!(
+            "reverse proxy: refusing {} {} on route '{}': AWS operation rules are only enforced on CONNECT",
+            method, upstream_path, service
+        );
+        send_error(stream, 501, "Not Implemented").await?;
         return Ok(());
     }
 
@@ -339,7 +351,7 @@ pub async fn handle_reverse_proxy(
                 &cred.proxy_header_name,
                 cred.proxy_path_pattern.as_deref(),
                 cred.proxy_query_param_name.as_deref(),
-                ctx.session_token,
+                &route.expected_phantom(ctx.session_token),
             ) {
                 let deny_ctx = audit::EventContext {
                     auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Failed),
@@ -367,7 +379,7 @@ pub async fn handle_reverse_proxy(
                 &cmd.proxy_header_name,
                 cmd.proxy_path_pattern.as_deref(),
                 cmd.proxy_query_param_name.as_deref(),
-                ctx.session_token,
+                &route.expected_phantom(ctx.session_token),
             ) {
                 let deny_ctx = audit::EventContext {
                     auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Failed),
@@ -473,7 +485,7 @@ pub async fn handle_reverse_proxy(
                     0,
                     &err.to_string(),
                 );
-                send_error(stream, 503, "Service Unavailable").await?;
+                send_credential_capture_error(stream, method == "HEAD").await?;
                 return Ok(());
             }
         }
@@ -570,8 +582,7 @@ pub async fn handle_reverse_proxy(
 
     let strip_header = cred.map(|c| c.proxy_header_name.as_str()).unwrap_or("");
     let filtered_headers = filter_headers(remaining_header, strip_header);
-    let content_length = extract_content_length(remaining_header);
-    let body = match read_request_body(stream, content_length, buffered_body).await? {
+    let body = match read_request_body(stream, remaining_header, buffered_body).await? {
         Some(body) => body,
         None => return Ok(()),
     };
@@ -848,8 +859,7 @@ async fn handle_spiffe_route(
         remaining_header,
         &[inject_header_str, "Authorization", "x-api-key"],
     );
-    let content_length = extract_content_length(remaining_header);
-    let body = match read_request_body(stream, content_length, buffered_body).await? {
+    let body = match read_request_body(stream, remaining_header, buffered_body).await? {
         Some(body) => body,
         None => return Ok(()),
     };
@@ -882,7 +892,9 @@ async fn handle_spiffe_route(
     }
 
     request.push_str("Connection: close\r\n");
-    if !body.is_empty() {
+    // Always re-frame when the client declared a body (CL or chunked TE),
+    // including empty bodies — otherwise upstreams may answer 411 or hang.
+    if should_reframe_with_content_length(remaining_header) {
         request.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     request.push_str("\r\n");
@@ -910,8 +922,14 @@ async fn handle_spiffe_route(
         method,
         path: upstream_path,
     };
-    if let Err(e) =
-        forward::forward_request(stream, request.as_bytes(), &body, upstream_spec, audit_ctx).await
+    if let Err(e) = forward::forward_request_closing_inbound(
+        stream,
+        request.as_bytes(),
+        &body,
+        upstream_spec,
+        audit_ctx,
+    )
+    .await
     {
         warn!("SPIFFE upstream connection failed: {}", e);
         send_error(stream, 502, "Bad Gateway").await?;
@@ -1056,6 +1074,162 @@ pub(crate) async fn capture_cmd_credential(
     }
 }
 
+/// `true` when `route`'s policy, or any policy of another route on its
+/// upstream (such as an `allow_domain` `_ep_<domain>` route), has AWS
+/// `operations` rules.
+fn operation_rules_apply(route: &crate::route::LoadedRoute, route_store: &RouteStore) -> bool {
+    route.endpoint_policy.has_operation_rules()
+        || route
+            .upstream_host_port
+            .as_deref()
+            .is_some_and(|host_port| {
+                route_store
+                    .lookup_all_by_upstream(host_port)
+                    .iter()
+                    .any(|(_, r)| r.endpoint_policy.has_operation_rules())
+            })
+}
+
+/// Evaluate the endpoint policies of the credential-less routes on the
+/// credential route's upstream (the `_ep_<domain>` routes built from
+/// `allow_domain`), as the CONNECT-intercept path does, so a credential route
+/// cannot allow what those policies deny. An explicit `deny` refuses; `approve`
+/// outcomes are returned for [`enforce_endpoint_policy`] to ask. An
+/// `endpoints` allow-list gates the request: when one exists, some such route
+/// must allow or ask for it, or it is refused.
+fn host_endpoint_policies<'a>(
+    route: &crate::route::LoadedRoute,
+    service: &str,
+    method: &str,
+    upstream_path: &str,
+    route_ctx: &audit::EventContext<'_>,
+    route_store: &'a RouteStore,
+    audit_log: Option<&audit::SharedAuditLog>,
+) -> std::result::Result<Vec<crate::endpoint_approval::PendingApproval<'a>>, String> {
+    let mut pending = Vec::new();
+    let Some(host_port) = route.upstream_host_port.as_deref() else {
+        return Ok(pending);
+    };
+    // Mirrors `has_endpoint_only_route`/`endpoint_authorized` in
+    // `tls_intercept::handle::select_intercept_route`.
+    let mut gated = false;
+    let mut authorized = false;
+    for (prefix, host_route) in route_store.lookup_all_by_upstream(host_port) {
+        if prefix == service
+            || host_route.requires_managed_credential
+            || host_route.endpoint_policy.allows_all_without_l7()
+        {
+            continue;
+        }
+        let outcome = host_route.endpoint_policy.evaluate(method, upstream_path);
+        if let EndpointPolicyOutcome::Deny { .. } = outcome
+            && !host_route.endpoint_policy.is_explicit()
+        {
+            // An `endpoints` allow-list miss: this route does not apply, but
+            // the request needs another endpoint route to authorize it.
+            gated = true;
+            continue;
+        }
+        if !matches!(outcome, EndpointPolicyOutcome::Deny { .. }) {
+            authorized = true;
+        }
+        let (action, decision, rule_label, reason) = match outcome {
+            EndpointPolicyOutcome::Allow { rule_label } => (
+                "allow",
+                nono::undo::NetworkAuditDecision::Allow,
+                rule_label,
+                None,
+            ),
+            EndpointPolicyOutcome::Deny { reason, rule_label } => {
+                let reason = reason.map(str::to_string).unwrap_or_else(|| {
+                    format!(
+                        "endpoint denied by {} on route '{}': {} {} for service '{}'",
+                        rule_label, prefix, method, upstream_path, service
+                    )
+                });
+                (
+                    "deny",
+                    nono::undo::NetworkAuditDecision::Deny,
+                    rule_label,
+                    Some(reason),
+                )
+            }
+            EndpointPolicyOutcome::Approve {
+                backend,
+                reason,
+                timeout_secs,
+                rule_label,
+            } => {
+                pending.push(crate::endpoint_approval::PendingApproval {
+                    route_id: prefix,
+                    upstream: &host_route.upstream,
+                    backend,
+                    reason,
+                    timeout_secs,
+                    rule_label,
+                    session_scope: true,
+                    aws_region: None,
+                    operation: None,
+                    operation_protocol: None,
+                });
+                continue;
+            }
+        };
+        let policy_ctx = audit::EventContext {
+            route_id: Some(prefix),
+            denial_category: reason
+                .is_some()
+                .then_some(nono::undo::NetworkAuditDenialCategory::EndpointPolicy),
+            endpoint_policy_action: Some(action),
+            endpoint_policy_rule: Some(&rule_label),
+            upstream: Some(&host_route.upstream),
+            ..route_ctx.clone()
+        };
+        audit::log_l7_policy_decision(
+            audit_log,
+            audit::ProxyMode::Reverse,
+            &policy_ctx,
+            service,
+            None,
+            method,
+            upstream_path,
+            decision,
+            action,
+            &rule_label,
+            reason.as_deref(),
+        );
+        if let Some(reason) = reason {
+            return Err(reason);
+        }
+    }
+    if gated && !authorized {
+        let reason = format!(
+            "endpoint rules denied {} {} for service '{}': no allow_domain endpoint rule matched on {}",
+            method, upstream_path, service, host_port
+        );
+        audit::log_l7_policy_decision(
+            audit_log,
+            audit::ProxyMode::Reverse,
+            &audit::EventContext {
+                denial_category: Some(nono::undo::NetworkAuditDenialCategory::EndpointPolicy),
+                endpoint_policy_action: Some("deny"),
+                endpoint_policy_rule: Some("endpoint_rules"),
+                ..route_ctx.clone()
+            },
+            service,
+            None,
+            method,
+            upstream_path,
+            nono::undo::NetworkAuditDecision::Deny,
+            "deny",
+            "endpoint_rules",
+            Some(&reason),
+        );
+        return Err(reason);
+    }
+    Ok(pending)
+}
+
 async fn enforce_endpoint_policy(
     route: &crate::route::LoadedRoute,
     service: &str,
@@ -1065,6 +1239,22 @@ async fn enforce_endpoint_policy(
     ctx: &ReverseProxyCtx<'_>,
     stream: &mut TcpStream,
 ) -> Result<bool> {
+    let mut pending = match host_endpoint_policies(
+        route,
+        service,
+        method,
+        upstream_path,
+        route_ctx,
+        ctx.route_store,
+        ctx.audit_log,
+    ) {
+        Ok(pending) => pending,
+        Err(reason) => {
+            warn!("{}", reason);
+            send_error(stream, 403, "Forbidden").await?;
+            return Ok(false);
+        }
+    };
     match route.endpoint_policy.evaluate(method, upstream_path) {
         EndpointPolicyOutcome::Allow { rule_label } => {
             let policy_ctx = audit::EventContext {
@@ -1086,7 +1276,6 @@ async fn enforce_endpoint_policy(
                 &rule_label,
                 None,
             );
-            Ok(true)
         }
         EndpointPolicyOutcome::Deny { reason, rule_label } => {
             let reason = reason.map(str::to_string).unwrap_or_else(|| {
@@ -1117,7 +1306,7 @@ async fn enforce_endpoint_policy(
                 Some(&reason),
             );
             send_error(stream, 403, "Forbidden").await?;
-            Ok(false)
+            return Ok(false);
         }
         EndpointPolicyOutcome::Approve {
             backend,
@@ -1125,246 +1314,62 @@ async fn enforce_endpoint_policy(
             timeout_secs,
             rule_label,
         } => {
-            let Some(approval_backends) = ctx.approval_backends.clone() else {
-                let deny_reason = format!(
-                    "endpoint approval required by {} but no approval backend is configured",
-                    rule_label
-                );
-                warn!("{}", deny_reason);
-                let deny_ctx = audit::EventContext {
-                    denial_category: Some(nono::undo::NetworkAuditDenialCategory::EndpointPolicy),
-                    endpoint_policy_action: Some("approve"),
-                    endpoint_policy_rule: Some(&rule_label),
-                    upstream: Some(&route.upstream),
-                    ..route_ctx.clone()
-                };
-                audit::log_l7_policy_decision(
-                    ctx.audit_log,
-                    audit::ProxyMode::Reverse,
-                    &deny_ctx,
-                    service,
-                    None,
-                    method,
-                    upstream_path,
-                    nono::undo::NetworkAuditDecision::ApproveError,
-                    "approve",
-                    &rule_label,
-                    Some(&deny_reason),
-                );
-                send_error(stream, 403, "Forbidden").await?;
-                return Ok(false);
-            };
-            let (backend_name, backend) = match approval_backends.resolve(backend) {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    let deny_reason = format!("endpoint approval backend resolution failed: {err}");
-                    warn!("{}", deny_reason);
-                    let deny_ctx = audit::EventContext {
-                        denial_category: Some(
-                            nono::undo::NetworkAuditDenialCategory::EndpointPolicy,
-                        ),
-                        endpoint_policy_action: Some("approve"),
-                        endpoint_policy_rule: Some(&rule_label),
-                        upstream: Some(&route.upstream),
-                        ..route_ctx.clone()
-                    };
-                    audit::log_l7_policy_decision(
-                        ctx.audit_log,
-                        audit::ProxyMode::Reverse,
-                        &deny_ctx,
-                        service,
-                        None,
-                        method,
-                        upstream_path,
-                        nono::undo::NetworkAuditDecision::ApproveError,
-                        "approve",
-                        &rule_label,
-                        Some(&deny_reason),
-                    );
-                    send_error(stream, 403, "Forbidden").await?;
-                    return Ok(false);
-                }
-            };
-            let request_reason = reason.map(str::to_string).unwrap_or_else(|| {
-                format!(
-                    "endpoint approval required by {} for {} {}",
-                    rule_label, method, upstream_path
-                )
+            // Credential-route approvals stay one-shot: the answer covers
+            // this request only.
+            pending.push(crate::endpoint_approval::PendingApproval {
+                route_id: service,
+                upstream: &route.upstream,
+                backend,
+                reason,
+                timeout_secs,
+                rule_label,
+                session_scope: false,
+                aws_region: None,
+                // Reverse proxy cannot resolve AWS operations (it returns 501
+                // for `aws_auth` routes), so those evaluate as `Unknown`.
+                operation: route.aws_auth.then_some(crate::config::UNKNOWN_OPERATION),
+                operation_protocol: None,
             });
-            let approval_ctx = audit::EventContext {
-                endpoint_policy_action: Some("approve"),
-                endpoint_policy_rule: Some(&rule_label),
-                approval_backend: Some(&backend_name),
-                upstream: Some(&route.upstream),
-                ..route_ctx.clone()
-            };
-            audit::log_l7_policy_decision(
-                ctx.audit_log,
-                audit::ProxyMode::Reverse,
-                &approval_ctx,
-                service,
-                None,
-                method,
-                upstream_path,
-                nono::undo::NetworkAuditDecision::ApproveRequested,
-                "approve",
-                &rule_label,
-                Some(&request_reason),
-            );
-            let request = nono::supervisor::ApprovalRequest::Endpoint {
-                request_id: endpoint_approval_request_id(service),
-                route_id: service.to_string(),
-                upstream: route.upstream.clone(),
-                method: method.to_string(),
-                path: upstream_path.to_string(),
-                rule_label: rule_label.clone(),
-                reason: Some(request_reason),
-                child_pid: 0,
-                session_id: "proxy".to_string(),
-            };
-            let timeout = std::time::Duration::from_secs(timeout_secs.unwrap_or(60));
-            let decision = tokio::time::timeout(
-                timeout,
-                tokio::task::spawn_blocking(move || backend.request_approval(&request)),
-            )
-            .await;
-            match decision {
-                Ok(Ok(Ok(nono::supervisor::ApprovalDecision::Granted))) => {
-                    audit::log_l7_policy_decision(
-                        ctx.audit_log,
-                        audit::ProxyMode::Reverse,
-                        &approval_ctx,
-                        service,
-                        None,
-                        method,
-                        upstream_path,
-                        nono::undo::NetworkAuditDecision::ApproveGranted,
-                        "approve",
-                        &rule_label,
-                        None,
-                    );
-                    Ok(true)
-                }
-                Ok(Ok(Ok(nono::supervisor::ApprovalDecision::Denied { reason }))) => {
-                    let backend_reason = if reason.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {reason}")
-                    };
-                    let deny_reason = format!(
-                        "endpoint approval denied by {}: {} {} on service '{}'{}",
-                        rule_label, method, upstream_path, service, backend_reason
-                    );
-                    warn!("{}", crate::approval::sanitize_reason_for_log(&deny_reason));
-                    audit::log_l7_policy_decision(
-                        ctx.audit_log,
-                        audit::ProxyMode::Reverse,
-                        &approval_ctx,
-                        service,
-                        None,
-                        method,
-                        upstream_path,
-                        nono::undo::NetworkAuditDecision::ApproveDenied,
-                        "approve",
-                        &rule_label,
-                        Some(&deny_reason),
-                    );
-                    send_error(stream, 403, "Forbidden").await?;
-                    Ok(false)
-                }
-                Ok(Ok(Ok(nono::supervisor::ApprovalDecision::Timeout))) => {
-                    let deny_reason = format!(
-                        "endpoint approval backend reported timeout for {} {} on service '{}'",
-                        method, upstream_path, service
-                    );
-                    warn!("{}", deny_reason);
-                    audit::log_l7_policy_decision(
-                        ctx.audit_log,
-                        audit::ProxyMode::Reverse,
-                        &approval_ctx,
-                        service,
-                        None,
-                        method,
-                        upstream_path,
-                        nono::undo::NetworkAuditDecision::ApproveTimeout,
-                        "approve",
-                        &rule_label,
-                        Some(&deny_reason),
-                    );
-                    send_error(stream, 403, "Forbidden").await?;
-                    Ok(false)
-                }
-                Ok(Ok(Err(err))) => {
-                    let deny_reason = format!("endpoint approval backend error: {err}");
-                    audit::log_l7_policy_decision(
-                        ctx.audit_log,
-                        audit::ProxyMode::Reverse,
-                        &approval_ctx,
-                        service,
-                        None,
-                        method,
-                        upstream_path,
-                        nono::undo::NetworkAuditDecision::ApproveError,
-                        "approve",
-                        &rule_label,
-                        Some(&deny_reason),
-                    );
-                    warn!("{}", deny_reason);
-                    send_error(stream, 403, "Forbidden").await?;
-                    Ok(false)
-                }
-                Ok(Err(err)) => {
-                    let deny_reason = format!("endpoint approval task failed: {err}");
-                    audit::log_l7_policy_decision(
-                        ctx.audit_log,
-                        audit::ProxyMode::Reverse,
-                        &approval_ctx,
-                        service,
-                        None,
-                        method,
-                        upstream_path,
-                        nono::undo::NetworkAuditDecision::ApproveError,
-                        "approve",
-                        &rule_label,
-                        Some(&deny_reason),
-                    );
-                    warn!("{}", deny_reason);
-                    send_error(stream, 403, "Forbidden").await?;
-                    Ok(false)
-                }
-                Err(_) => {
-                    let deny_reason = format!(
-                        "endpoint approval timed out by {}: {} {} on service '{}'",
-                        rule_label, method, upstream_path, service
-                    );
-                    audit::log_l7_policy_decision(
-                        ctx.audit_log,
-                        audit::ProxyMode::Reverse,
-                        &approval_ctx,
-                        service,
-                        None,
-                        method,
-                        upstream_path,
-                        nono::undo::NetworkAuditDecision::ApproveTimeout,
-                        "approve",
-                        &rule_label,
-                        Some(&deny_reason),
-                    );
-                    warn!("{}", deny_reason);
-                    send_error(stream, 403, "Forbidden").await?;
-                    Ok(false)
-                }
-            }
         }
+    }
+    if pending.is_empty() {
+        return Ok(true);
+    }
+    let target = crate::endpoint_approval::ApprovalTarget {
+        method,
+        path: upstream_path,
+        upstream: &route.upstream,
+        credential_route: route.requires_managed_credential.then_some(service),
+        audit_log: ctx.audit_log,
+        mode: audit::ProxyMode::Reverse,
+        audit_ctx: route_ctx,
+        audit_target: service,
+        audit_port: None,
+        request_id_scope: service,
+    };
+    if crate::endpoint_approval::authorize(ctx.approval_backends.as_ref(), &pending, &target).await
+    {
+        Ok(true)
+    } else {
+        send_error(stream, 403, "Forbidden").await?;
+        Ok(false)
     }
 }
 
-fn endpoint_approval_request_id(service: &str) -> String {
+/// Build a unique request id for an endpoint approval.
+///
+/// Approval backends (the platform in particular) key requests by id and
+/// reject a reused id, so every approval needs its own. The sequence number
+/// keeps concurrent requests from the same client distinct even when they
+/// share a timestamp.
+pub(crate) fn endpoint_approval_request_id(service: &str) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("proxy-endpoint-approval-{service}-{nanos}")
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("proxy-endpoint-approval-{service}-{nanos}-{seq}")
 }
 
 /// Handle a reverse proxy request using an OAuth2 token cache.
@@ -1428,7 +1433,11 @@ async fn handle_oauth2_like(
     buffered_body: &[u8],
     ctx: &ReverseProxyCtx<'_>,
 ) -> Result<()> {
-    if let Err(e) = validate_phantom_token(remaining_header, inject_header, ctx.session_token) {
+    if let Err(e) = validate_phantom_token(
+        remaining_header,
+        inject_header,
+        &route.expected_phantom(ctx.session_token),
+    ) {
         let (auth_mechanism, injection_mode) = if spiffe_context.is_some() {
             (
                 nono::undo::NetworkAuditAuthMechanism::SpiffeOAuthAssertion,
@@ -1484,8 +1493,7 @@ async fn handle_oauth2_like(
         remaining_header,
         &[inject_header, "Authorization", "x-api-key"],
     );
-    let content_length = extract_content_length(remaining_header);
-    let body = match read_request_body(stream, content_length, buffered_body).await? {
+    let body = match read_request_body(stream, remaining_header, buffered_body).await? {
         Some(b) => b,
         None => return Ok(()),
     };
@@ -1611,15 +1619,32 @@ async fn handle_oauth2_credential(
 /// `buffered_body` contains bytes the BufReader read ahead beyond headers.
 /// Generic over the inbound stream so the TLS-intercept handler can reuse
 /// it on a `TlsStream<…>` without duplication.
+///
+/// When `Transfer-Encoding: chunked` is present, the body is decoded from
+/// the stream and returned as a plain buffer (re-framed upstream with
+/// `Content-Length`). Malformed chunk framing yields 400 Bad Request.
 pub(crate) async fn read_request_body<S>(
     stream: &mut S,
-    content_length: Option<usize>,
+    header_bytes: &[u8],
     buffered_body: &[u8],
 ) -> Result<Option<Vec<u8>>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    if let Some(len) = content_length {
+    if has_chunked_transfer_encoding(header_bytes) {
+        return match read_chunked_request_body(stream, buffered_body).await {
+            Ok(body) => Ok(Some(body)),
+            Err(ProxyError::HttpParse(ref msg)) if msg.contains("exceeds size limit") => {
+                send_error_generic(stream, 413, "Payload Too Large").await?;
+                Ok(None)
+            }
+            Err(_) => {
+                send_error_generic(stream, 400, "Bad Request").await?;
+                Ok(None)
+            }
+        };
+    }
+    if let Some(len) = extract_content_length(header_bytes) {
         if len > MAX_REQUEST_BODY {
             send_error_generic(stream, 413, "Payload Too Large").await?;
             return Ok(None);
@@ -1630,12 +1655,140 @@ where
         let remaining = len - pre;
         if remaining > 0 {
             let mut rest = vec![0u8; remaining];
-            stream.read_exact(&mut rest).await?;
+            stream.read_exact(&mut rest).await.map_err(|e| {
+                ProxyError::HttpParse(format!("truncated Content-Length request body: {e}"))
+            })?;
             buf.extend_from_slice(&rest);
         }
         Ok(Some(buf))
     } else {
         Ok(Some(Vec::new()))
+    }
+}
+
+/// Split one header line into a trimmed field name and the raw value.
+/// Missing `:` or an empty name fail closed (`None`).
+fn split_header_name_value(line: &str) -> Option<(&str, &str)> {
+    let (name, value) = line.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, value))
+}
+
+/// Returns true when headers declare `Transfer-Encoding: chunked`.
+///
+/// Names are split on `:` and trimmed so detection matches hop-header stripping.
+pub(crate) fn has_chunked_transfer_encoding(header_bytes: &[u8]) -> bool {
+    let header_str = match std::str::from_utf8(header_bytes) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    for line in header_str.lines() {
+        let Some((name, value)) = split_header_name_value(line) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        if value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the inbound request declared a body framing header that we strip
+/// and must re-add as `Content-Length` after decode (including length 0).
+pub(crate) fn should_reframe_with_content_length(header_bytes: &[u8]) -> bool {
+    has_chunked_transfer_encoding(header_bytes) || extract_content_length(header_bytes).is_some()
+}
+
+/// Cap on trailer header lines after the final `0` chunk (DoS bound).
+const MAX_CHUNK_TRAILER_LINES: usize = 64;
+
+async fn read_chunked_request_body<S>(stream: &mut S, buffered_body: &[u8]) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let prefix = std::io::Cursor::new(buffered_body.to_vec());
+    let chained = prefix.chain(stream);
+    let mut reader = BufReader::new(chained);
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let mut size_line = String::new();
+        if crate::line_reader::read_line_limited_string(
+            &mut reader,
+            &mut size_line,
+            crate::line_reader::MAX_LINE_SIZE,
+        )
+        .await?
+            == 0
+        {
+            return Err(ProxyError::HttpParse(
+                "truncated chunked request".to_string(),
+            ));
+        }
+        let size_text = size_line.trim_end().split(';').next().unwrap_or("");
+        let size = usize::from_str_radix(size_text.trim(), 16)
+            .map_err(|_| ProxyError::HttpParse("invalid chunk size".to_string()))?;
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| ProxyError::HttpParse("chunked request size overflow".to_string()))?;
+        if total > MAX_REQUEST_BODY {
+            return Err(ProxyError::HttpParse(
+                "chunked request exceeds size limit".to_string(),
+            ));
+        }
+        if size > 0 {
+            let mut chunk = vec![0u8; size];
+            reader.read_exact(&mut chunk).await.map_err(|e| {
+                ProxyError::HttpParse(format!("truncated chunked request body: {e}"))
+            })?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await.map_err(|e| {
+                ProxyError::HttpParse(format!("truncated chunked request body: {e}"))
+            })?;
+            if crlf != *b"\r\n" {
+                return Err(ProxyError::HttpParse(
+                    "malformed chunk data terminator".to_string(),
+                ));
+            }
+            out.extend_from_slice(&chunk);
+            continue;
+        }
+        let mut trailer_lines = 0usize;
+        loop {
+            let mut trailer = String::new();
+            if crate::line_reader::read_line_limited_string(
+                &mut reader,
+                &mut trailer,
+                crate::line_reader::MAX_LINE_SIZE,
+            )
+            .await?
+                == 0
+            {
+                return Err(ProxyError::HttpParse(
+                    "truncated chunked request trailers".to_string(),
+                ));
+            }
+            if trailer == "\r\n" || trailer == "\n" {
+                return Ok(out);
+            }
+            trailer_lines = trailer_lines.checked_add(1).ok_or_else(|| {
+                ProxyError::HttpParse("chunked request trailer count overflow".to_string())
+            })?;
+            if trailer_lines > MAX_CHUNK_TRAILER_LINES {
+                return Err(ProxyError::HttpParse(
+                    "too many chunked request trailers".to_string(),
+                ));
+            }
+        }
     }
 }
 
@@ -1645,12 +1798,59 @@ where
     S: tokio::io::AsyncWrite + Unpin,
 {
     let body = format!("{{\"error\":\"{}\"}}", reason);
+    send_json_error(stream, status, reason, &body, false).await
+}
+
+/// Reject a host credential-capture failure without exposing helper diagnostics.
+/// Keep 503: this is not a challenge for the client's upstream credentials.
+pub(crate) async fn send_credential_capture_error<S>(stream: &mut S, is_head: bool) -> Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    send_json_error(
+        stream,
+        503,
+        "Service Unavailable",
+        crate::capture::CAPTURE_FAILED_BODY,
+        is_head,
+    )
+    .await
+}
+
+/// Reject a missing managed credential without exposing credential diagnostics.
+pub(crate) async fn send_credential_unavailable_error<S>(
+    stream: &mut S,
+    is_head: bool,
+) -> Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    send_json_error(
+        stream,
+        503,
+        "Service Unavailable",
+        crate::credential::CREDENTIAL_UNAVAILABLE_BODY,
+        is_head,
+    )
+    .await
+}
+
+async fn send_json_error<S>(
+    stream: &mut S,
+    status: u16,
+    reason: &str,
+    body: &str,
+    is_head: bool,
+) -> Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     let response = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         status,
         reason,
         body.len(),
-        body
+        if is_head { "" } else { body }
     );
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
@@ -1687,14 +1887,17 @@ async fn pool_forward(
     for (name, value) in response.headers() {
         // Skip h2-specific pseudo-headers and connection-level headers
         let name_str = name.as_str();
-        if name_str == "transfer-encoding" || name_str == "connection" {
+        if name_str == "transfer-encoding" || name_str == "connection" || name_str == "keep-alive" {
             continue;
         }
         inbound
             .write_all(format!("{}: {}\r\n", name, value.to_str().unwrap_or("")).as_bytes())
             .await?;
     }
-    inbound.write_all(b"\r\n").await?;
+    // The inbound connection carries one request and is closed after this
+    // response (which, with transfer-encoding stripped, may be close-delimited).
+    // Say so, or keep-alive clients reuse a socket the proxy is dropping.
+    inbound.write_all(b"connection: close\r\n\r\n").await?;
 
     // Stream body frames without buffering
     let mut body = response.into_body();
@@ -1795,71 +1998,113 @@ fn validate_phantom_token(
     Err(ProxyError::InvalidToken)
 }
 
+/// Validate the phantom token from a Basic auth header (`Basic base64(user:token)`).
+///
+/// Used for credential routes with `inject_mode: "basic_auth"`. The username is
+/// ignored; only the password field is compared against the session token.
+fn validate_phantom_token_basic(
+    header_bytes: &[u8],
+    header_name: &str,
+    session_token: &Zeroizing<String>,
+) -> Result<()> {
+    let header_str = std::str::from_utf8(header_bytes).map_err(|_| ProxyError::InvalidToken)?;
+    let header_name_lower = header_name.to_lowercase();
+    const BASIC_PREFIX: &str = "basic ";
+
+    for line in header_str.lines() {
+        // RFC 7230: folded headers are obsolete; reject to prevent parser divergence.
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(ProxyError::InvalidToken);
+        }
+        let lower = line.to_lowercase();
+        if lower.starts_with(&format!("{}:", header_name_lower)) {
+            let value = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+
+            let value_lower = value.to_lowercase();
+            if !value_lower.starts_with(BASIC_PREFIX) {
+                warn!(
+                    "Expected Basic auth in {} header for basic_auth route",
+                    header_name
+                );
+                return Err(ProxyError::InvalidToken);
+            }
+
+            let encoded = value[BASIC_PREFIX.len()..].trim();
+            return token::validate_basic_auth(encoded, session_token);
+        }
+    }
+
+    warn!(
+        "Missing {} header for phantom token validation",
+        header_name
+    );
+    Err(ProxyError::InvalidToken)
+}
+
 /// Filter headers, removing hop-by-hop and proxy-internal headers.
+///
+/// Names are split on `:` and trimmed, the same match used by
+/// [`has_chunked_transfer_encoding`] and [`extract_content_length`].
+/// A space or tab before the colon is still that header.
 ///
 /// Always strips:
 /// - `Host` (rewritten to upstream)
 /// - `Content-Length` (re-added after body is read)
+/// - `Transfer-Encoding` (body is decoded and re-framed upstream)
+/// - `Connection` and `Proxy-Connection`
 /// - `Proxy-Authorization` (hop-by-hop, contains session token)
 ///
-/// When `cred_header` is non-empty, also strips that header (it contains
-/// the phantom token that must not be forwarded alongside the real credential).
-/// When `cred_header` is empty (no-credential route), all other headers
-/// including `Authorization` are passed through to the upstream.
+/// `strip` names are removed the same way. A line with no colon, or an
+/// empty name, is not forwarded.
 pub(crate) fn filter_headers_multi(header_bytes: &[u8], strip: &[&str]) -> Vec<(String, String)> {
-    let prefixes: Vec<String> = strip
-        .iter()
-        .filter(|h| !h.is_empty())
-        .map(|h| format!("{}:", h.to_lowercase()))
-        .collect();
+    collect_forwarded_headers(header_bytes, strip)
+}
+
+/// Same stripping as [`filter_headers_multi`] for one credential header.
+///
+/// When `cred_header` is non-empty, that header is removed. It carries the
+/// phantom token and must not be forwarded next to the real credential.
+/// When `cred_header` is empty, other headers, including `Authorization`,
+/// are passed through.
+pub(crate) fn filter_headers(header_bytes: &[u8], cred_header: &str) -> Vec<(String, String)> {
+    if cred_header.is_empty() {
+        collect_forwarded_headers(header_bytes, &[])
+    } else {
+        collect_forwarded_headers(header_bytes, &[cred_header])
+    }
+}
+
+fn collect_forwarded_headers(header_bytes: &[u8], extra: &[&str]) -> Vec<(String, String)> {
     let header_str = std::str::from_utf8(header_bytes).unwrap_or("");
     let mut headers = Vec::new();
     for line in header_str.lines() {
-        let lower = line.to_lowercase();
-        if lower.starts_with("host:")
-            || lower.starts_with("content-length:")
-            || lower.starts_with("connection:")
-            || lower.starts_with("proxy-connection:")
-            || lower.starts_with("proxy-authorization:")
-            || prefixes.iter().any(|p| lower.starts_with(p.as_str()))
-            || line.trim().is_empty()
-        {
+        if line.trim().is_empty() {
             continue;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_string(), value.trim().to_string()));
+        let Some((name, value)) = split_header_name_value(line) else {
+            continue;
+        };
+        if is_stripped_request_header(name, extra) {
+            continue;
         }
+        headers.push((name.to_string(), value.trim().to_string()));
     }
     headers
 }
 
-pub(crate) fn filter_headers(header_bytes: &[u8], cred_header: &str) -> Vec<(String, String)> {
-    let header_str = std::str::from_utf8(header_bytes).unwrap_or("");
-    let cred_header_lower = if cred_header.is_empty() {
-        String::new()
-    } else {
-        format!("{}:", cred_header.to_lowercase())
-    };
-    let mut headers = Vec::new();
-
-    for line in header_str.lines() {
-        let lower = line.to_lowercase();
-        if lower.starts_with("host:")
-            || lower.starts_with("content-length:")
-            || lower.starts_with("connection:")
-            || lower.starts_with("proxy-connection:")
-            || lower.starts_with("proxy-authorization:")
-            || (!cred_header_lower.is_empty() && lower.starts_with(&cred_header_lower))
-            || line.trim().is_empty()
-        {
-            continue;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_string(), value.trim().to_string()));
-        }
-    }
-
-    headers
+fn is_stripped_request_header(name: &str, extra: &[&str]) -> bool {
+    const HOP: &[&str] = &[
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "proxy-connection",
+        "proxy-authorization",
+    ];
+    HOP.iter().any(|hop| name.eq_ignore_ascii_case(hop))
+        || extra
+            .iter()
+            .any(|item| !item.is_empty() && name.eq_ignore_ascii_case(item))
 }
 
 /// Filter headers for an outbound WebSocket upgrade request.
@@ -1882,13 +2127,19 @@ pub(crate) fn filter_headers_for_upgrade(
 }
 
 /// Extract Content-Length value from raw headers.
+///
+/// Header names are matched after `split(':')` and trim, matching hop-header
+/// stripping. Missing `:` or a non-integer value fail closed (`None`).
 pub(crate) fn extract_content_length(header_bytes: &[u8]) -> Option<usize> {
     let header_str = std::str::from_utf8(header_bytes).ok()?;
     for line in header_str.lines() {
-        if line.to_lowercase().starts_with("content-length:") {
-            let value = line.split_once(':')?.1.trim();
-            return value.parse().ok();
+        let Some((name, value)) = split_header_name_value(line) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("content-length") {
+            continue;
         }
+        return value.trim().parse().ok();
     }
     None
 }
@@ -2185,7 +2436,8 @@ fn log_upgrade_rejection(
 /// Validate phantom token based on injection mode.
 ///
 /// Different modes extract the phantom token from different locations:
-/// - `Header`/`BasicAuth`: From the auth header (Authorization, x-api-key, etc.)
+/// - `Header`: From the auth header (Bearer or bare token)
+/// - `BasicAuth`: From the auth header (`Basic base64(user:token)`)
 /// - `UrlPath`: From the URL path pattern (e.g., `/bot<token>/getMe`)
 /// - `QueryParam`: From the query parameter (e.g., `?api_key=<token>`)
 pub(crate) fn validate_phantom_token_for_mode(
@@ -2198,9 +2450,9 @@ pub(crate) fn validate_phantom_token_for_mode(
     session_token: &Zeroizing<String>,
 ) -> Result<()> {
     match mode {
-        InjectMode::Header | InjectMode::BasicAuth => {
-            // Validate from header (existing behavior)
-            validate_phantom_token(header_bytes, header_name, session_token)
+        InjectMode::Header => validate_phantom_token(header_bytes, header_name, session_token),
+        InjectMode::BasicAuth => {
+            validate_phantom_token_basic(header_bytes, header_name, session_token)
         }
         InjectMode::UrlPath => {
             // Validate from URL path
@@ -2663,6 +2915,84 @@ pub(crate) fn injected_credential_header_names(cred: Option<&LoadedCredential>) 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::capture::tests::FailureKind;
+
+    #[tokio::test]
+    async fn reverse_proxy_reports_credential_capture_failure() {
+        assert_reverse_credential_failure("POST", FailureKind::Capture).await;
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_head_reports_credential_capture_failure_without_body() {
+        assert_reverse_credential_failure("HEAD", FailureKind::Capture).await;
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_reports_credential_unavailable() {
+        assert_reverse_credential_failure("POST", FailureKind::Unavailable).await;
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_head_reports_credential_unavailable_without_body() {
+        assert_reverse_credential_failure("HEAD", FailureKind::Unavailable).await;
+    }
+
+    async fn assert_reverse_credential_failure(method: &str, failure: FailureKind) {
+        use crate::capture::tests::{FailingCaptureBackend, FailureFixture, assert_http1_failure};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let fixture = FailureFixture::new(failure).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, server) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept(),
+            );
+            let mut client = client.unwrap();
+            let (mut server, _) = server.unwrap();
+            let session_token = Zeroizing::new("session-token".to_string());
+            let filter = ProxyFilter::allow_all();
+            let pool = crate::pool::UpstreamPool::new(
+                Arc::clone(&fixture.tls_config), false,
+            );
+            let ctx = ReverseProxyCtx {
+                route_store: &fixture.route_store,
+                credential_store: &fixture.credential_store,
+                session_token: &session_token,
+                require_auth: true,
+                filter: &filter,
+                tls_connector: &fixture.connector,
+                default_tls_config: &fixture.tls_config,
+                upstream_pool: &pool,
+                audit_log: None,
+                approval_backends: None,
+                credential_capture_backend: Some(Arc::new(FailingCaptureBackend)),
+            };
+            handle_reverse_proxy(
+                &format!("{method} /capture/mcp HTTP/1.1"),
+                &mut server,
+                b"Host: localhost\r\nAuthorization: Bearer session-token\r\nContent-Length: 0\r\n\r\n",
+                &ctx,
+                &[],
+            ).await.unwrap();
+            drop(server);
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert_http1_failure(&response, method == "HEAD", failure);
+            fixture.assert_no_upstream_connection();
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn test_endpoint_approval_request_id_is_unique() {
+        let ids: std::collections::HashSet<String> = (0..1000)
+            .map(|_| endpoint_approval_request_id("172.19.0.2-6443"))
+            .collect();
+        assert_eq!(ids.len(), 1000);
+        assert!(
+            ids.iter()
+                .all(|id| id.starts_with("proxy-endpoint-approval-172.19.0.2-6443-"))
+        );
+    }
 
     #[test]
     fn test_parse_request_line() {
@@ -2832,6 +3162,74 @@ mod tests {
         ));
     }
 
+    fn formatted_phantom(template: &str, token: &str) -> Zeroizing<String> {
+        let t = token::PhantomTemplate::parse_route(template).unwrap();
+        Zeroizing::new(t.render(token))
+    }
+
+    #[test]
+    fn test_phantom_format_header_mode() {
+        let tok = "a".repeat(64);
+        let expected = formatted_phantom("ghp_{}", &tok);
+        let ok = |v: &str| {
+            validate_phantom_token(
+                format!("Authorization: {v}\r\n\r\n").as_bytes(),
+                "Authorization",
+                &expected,
+            )
+            .is_ok()
+        };
+        assert!(ok(&format!("Bearer ghp_{tok}")));
+        assert!(ok(&format!("ghp_{tok}")));
+        // Strict: the bare token, a different body, trailing bytes, other case
+        // and an unsupported scheme are all rejected.
+        assert!(!ok(&tok));
+        assert!(!ok(&format!("ghp_{}", "b".repeat(64))));
+        assert!(!ok(&format!("ghp_{tok}x")));
+        assert!(!ok(&format!("GHP_{tok}")));
+        assert!(!ok(&format!("token ghp_{tok}")));
+    }
+
+    #[test]
+    fn test_phantom_format_basic_mode() {
+        use base64::engine::general_purpose::STANDARD;
+        let tok = "a".repeat(64);
+        let expected = formatted_phantom("ghp_{}", &tok);
+        let check = |pw: &str| {
+            let header = format!(
+                "Authorization: Basic {}\r\n\r\n",
+                STANDARD.encode(format!("user:{pw}"))
+            );
+            validate_phantom_token_basic(header.as_bytes(), "Authorization", &expected).is_ok()
+        };
+        assert!(check(&format!("ghp_{tok}")));
+        assert!(!check(&tok));
+    }
+
+    #[test]
+    fn test_phantom_format_path_and_query_modes() {
+        let tok = "a".repeat(64);
+        let expected = formatted_phantom("ghp_{}", &tok);
+        assert!(
+            validate_phantom_token_in_path(&format!("/bot/ghp_{tok}/getMe"), "/bot/{}/", &expected)
+                .is_ok()
+        );
+        assert!(
+            validate_phantom_token_in_path(&format!("/bot/{tok}/getMe"), "/bot/{}/", &expected)
+                .is_err()
+        );
+        assert!(
+            validate_phantom_token_in_query(&format!("/x?key=ghp_{tok}"), "key", &expected).is_ok()
+        );
+        assert!(
+            validate_phantom_token_in_query(&format!("/x?key=ghp%5F{tok}"), "key", &expected)
+                .is_ok()
+        );
+        assert!(
+            validate_phantom_token_in_query(&format!("/x?key={tok}"), "key", &expected).is_err()
+        );
+    }
+
     #[test]
     fn test_validate_phantom_token_bearer_valid() {
         let token = Zeroizing::new("secret123".to_string());
@@ -2872,6 +3270,85 @@ mod tests {
         let token = Zeroizing::new("secret123".to_string());
         let header = b"AUTHORIZATION: Bearer secret123\r\n\r\n";
         assert!(validate_phantom_token(header, "Authorization", &token).is_ok());
+    }
+
+    #[test]
+    fn test_validate_phantom_token_basic_valid() {
+        use base64::engine::general_purpose::STANDARD;
+        let token = Zeroizing::new("secret123".to_string());
+        let encoded = STANDARD.encode("user:secret123");
+        let header = format!("Authorization: Basic {encoded}\r\n\r\n");
+        assert!(validate_phantom_token_basic(header.as_bytes(), "Authorization", &token).is_ok());
+    }
+
+    #[test]
+    fn test_validate_phantom_token_basic_invalid_password() {
+        use base64::engine::general_purpose::STANDARD;
+        let token = Zeroizing::new("secret123".to_string());
+        let encoded = STANDARD.encode("user:wrong");
+        let header = format!("Authorization: Basic {encoded}\r\n\r\n");
+        assert!(validate_phantom_token_basic(header.as_bytes(), "Authorization", &token).is_err());
+    }
+
+    #[test]
+    fn test_validate_phantom_token_basic_malformed_base64() {
+        let token = Zeroizing::new("secret123".to_string());
+        let header = b"Authorization: Basic not-valid-base64!!!\r\n\r\n";
+        assert!(validate_phantom_token_basic(header, "Authorization", &token).is_err());
+    }
+
+    #[test]
+    fn test_validate_phantom_token_basic_no_colon() {
+        use base64::engine::general_purpose::STANDARD;
+        let token = Zeroizing::new("secret123".to_string());
+        let encoded = STANDARD.encode("nocolon");
+        let header = format!("Authorization: Basic {encoded}\r\n\r\n");
+        assert!(validate_phantom_token_basic(header.as_bytes(), "Authorization", &token).is_err());
+    }
+
+    #[test]
+    fn test_validate_phantom_token_for_mode_basic_auth_valid() {
+        use base64::engine::general_purpose::STANDARD;
+        let token = Zeroizing::new("secret123".to_string());
+        let encoded = STANDARD.encode("u@x:secret123");
+        let header = format!("Authorization: Basic {encoded}\r\n\r\n");
+        assert!(
+            validate_phantom_token_for_mode(
+                &InjectMode::BasicAuth,
+                header.as_bytes(),
+                "/user",
+                "Authorization",
+                None,
+                None,
+                &token,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_validate_phantom_token_for_mode_header_bearer_regression() {
+        let token = Zeroizing::new("secret123".to_string());
+        let header = b"Authorization: Bearer secret123\r\n\r\n";
+        assert!(
+            validate_phantom_token_for_mode(
+                &InjectMode::Header,
+                header,
+                "/user",
+                "Authorization",
+                None,
+                None,
+                &token,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_validate_phantom_token_basic_rejects_bearer() {
+        let token = Zeroizing::new("secret123".to_string());
+        let header = b"Authorization: Bearer secret123\r\n\r\n";
+        assert!(validate_phantom_token_basic(header, "Authorization", &token).is_err());
     }
 
     #[test]
@@ -3019,6 +3496,371 @@ mod tests {
     fn test_extract_content_length_missing() {
         let header = b"Content-Type: application/json\r\n\r\n";
         assert_eq!(extract_content_length(header), None);
+    }
+
+    #[test]
+    fn test_extract_content_length_accepts_space_before_colon() {
+        let header = b"Content-Type: application/json\r\nContent-Length : 42\r\n\r\n";
+        assert_eq!(extract_content_length(header), Some(42));
+    }
+
+    #[test]
+    fn test_extract_content_length_malformed_header_fails_closed() {
+        assert_eq!(
+            extract_content_length(b"Content-Length 42\r\n\r\n"),
+            None,
+            "missing colon must not parse a length"
+        );
+        assert_eq!(
+            extract_content_length(b" : 42\r\n\r\n"),
+            None,
+            "empty name must not parse a length"
+        );
+        assert_eq!(
+            extract_content_length(b"Content-Length:\r\n\r\n"),
+            None,
+            "empty value must not parse a length"
+        );
+        assert_eq!(
+            extract_content_length(b"Content-Length: not-a-number\r\n\r\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_has_chunked_transfer_encoding() {
+        let header = b"Transfer-Encoding: chunked\r\nHost: example.com\r\n\r\n";
+        assert!(has_chunked_transfer_encoding(header));
+        let header = b"Transfer-Encoding: gzip, chunked\r\n\r\n";
+        assert!(has_chunked_transfer_encoding(header));
+        let header = b"Content-Type: application/json\r\n\r\n";
+        assert!(!has_chunked_transfer_encoding(header));
+    }
+
+    #[test]
+    fn test_has_chunked_transfer_encoding_accepts_space_before_colon() {
+        let header = b"Transfer-Encoding : chunked\r\nHost: example.com\r\n\r\n";
+        assert!(has_chunked_transfer_encoding(header));
+        let header = b"Transfer-Encoding : gzip, chunked\r\n\r\n";
+        assert!(has_chunked_transfer_encoding(header));
+    }
+
+    #[test]
+    fn test_has_chunked_transfer_encoding_malformed_header_fails_closed() {
+        assert!(
+            !has_chunked_transfer_encoding(b"Transfer-Encoding chunked\r\n\r\n"),
+            "missing colon must not be treated as chunked"
+        );
+        assert!(
+            !has_chunked_transfer_encoding(b" : chunked\r\n\r\n"),
+            "empty name must not be treated as chunked"
+        );
+        assert!(!has_chunked_transfer_encoding(
+            b"Transfer-Encoding:\r\n\r\n"
+        ));
+        assert!(!has_chunked_transfer_encoding(
+            b"Transfer-Encoding: gzip\r\n\r\n"
+        ));
+    }
+
+    #[test]
+    fn test_should_reframe_with_content_length() {
+        assert!(should_reframe_with_content_length(
+            b"Transfer-Encoding: chunked\r\n\r\n"
+        ));
+        assert!(should_reframe_with_content_length(
+            b"Content-Length: 0\r\n\r\n"
+        ));
+        assert!(should_reframe_with_content_length(
+            b"Content-Length: 5\r\n\r\n"
+        ));
+        assert!(!should_reframe_with_content_length(
+            b"Content-Type: text/plain\r\n\r\n"
+        ));
+        assert!(should_reframe_with_content_length(
+            b"Transfer-Encoding : chunked\r\n\r\n"
+        ));
+        assert!(should_reframe_with_content_length(
+            b"Content-Length : 0\r\n\r\n"
+        ));
+    }
+
+    #[test]
+    fn test_filter_headers_strips_transfer_encoding() {
+        let header = b"Transfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n";
+        let filtered = filter_headers(header, "");
+        assert!(
+            !filtered
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        );
+        assert!(
+            filtered
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        );
+    }
+
+    #[test]
+    fn test_filter_headers_strips_spaced_framing_headers() {
+        let header = b"Transfer-Encoding : chunked\r\nContent-Length : 5\r\nContent-Type : text/plain\r\n\r\n";
+        let filtered = filter_headers(header, "");
+        assert!(
+            !filtered
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")),
+            "spaced transfer-encoding must be stripped, got {filtered:?}"
+        );
+        assert!(
+            !filtered
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-length")),
+            "spaced content-length must be stripped, got {filtered:?}"
+        );
+        assert_eq!(
+            filtered,
+            vec![("Content-Type".to_string(), "text/plain".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_filter_headers_strips_tab_before_colon_on_transfer_encoding() {
+        let header = b"Transfer-Encoding\t: chunked\r\nAccept: */*\r\n\r\n";
+        let filtered = filter_headers(header, "");
+        assert!(
+            !filtered
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")),
+            "tab before colon must be stripped, got {filtered:?}"
+        );
+        assert_eq!(filtered, vec![("Accept".to_string(), "*/*".to_string())]);
+    }
+
+    #[test]
+    fn test_filter_headers_strips_spaced_credential_header() {
+        let header = b"Authorization : Bearer phantom\r\nContent-Type: application/json\r\n\r\n";
+        let filtered = filter_headers(header, "Authorization");
+        assert!(
+            !filtered
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "spaced credential header must be stripped, got {filtered:?}"
+        );
+        assert_eq!(
+            filtered,
+            vec![("Content-Type".to_string(), "application/json".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_filter_headers_multi_strips_spaced_hop_headers() {
+        let header = b"Host : example.test\r\nConnection : keep-alive\r\nProxy-Authorization : Basic abc\r\nX-Api-Key : phantom\r\nAccept : */*\r\n\r\n";
+        let filtered = filter_headers_multi(header, &["X-Api-Key"]);
+        assert_eq!(filtered, vec![("Accept".to_string(), "*/*".to_string())]);
+    }
+
+    #[test]
+    fn test_filter_headers_drops_empty_header_name() {
+        let header = b" : nope\r\nAccept: */*\r\n\r\n";
+        let filtered = filter_headers(header, "");
+        assert_eq!(filtered, vec![("Accept".to_string(), "*/*".to_string())]);
+    }
+
+    fn host_policy_routes() -> Vec<crate::config::RouteConfig> {
+        let rule = |method: &str, path: &str| crate::config::EndpointPolicyRule {
+            method: method.to_string(),
+            path: path.into(),
+            backend: None,
+            reason: None,
+            timeout_secs: None,
+            operations: None,
+        };
+        let base = |prefix: &str| crate::config::RouteConfig {
+            prefix: prefix.to_string(),
+            upstream: "https://api.example.com".to_string(),
+            credential_key: None,
+            redeem_phantoms: Vec::new(),
+            inject_mode: InjectMode::default(),
+            inject_header: "Authorization".to_string(),
+            credential_format: None,
+            path_pattern: None,
+            path_replacement: None,
+            query_param_name: None,
+            proxy: None,
+            env_var: None,
+            phantom_format: None,
+            endpoint_rules: Vec::new(),
+            endpoint_policy: None,
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+            oauth2: None,
+            aws_auth: None,
+            spiffe: None,
+            upgrades: vec![],
+            rate_limit: None,
+        };
+        vec![
+            crate::config::RouteConfig {
+                endpoint_policy: Some(crate::config::EndpointPolicyConfig {
+                    deny: vec![rule("*", "/*/*/git-receive-pack")],
+                    approve: vec![rule("*", "/*/*/**")],
+                    allow: vec![rule("GET", "/login")],
+                    ..crate::config::EndpointPolicyConfig::default()
+                }),
+                ..base("_ep_api.example.com")
+            },
+            base("github"),
+        ]
+    }
+
+    fn legacy_routes() -> Vec<crate::config::RouteConfig> {
+        let mut routes = host_policy_routes();
+        routes.remove(0);
+        routes.push(crate::config::RouteConfig {
+            prefix: "_ep_api.example.com".to_string(),
+            endpoint_rules: vec![crate::config::EndpointRule {
+                method: "GET".to_string(),
+                path: "/acme/**".into(),
+            }],
+            ..routes[0].clone()
+        });
+        routes
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_applies_host_endpoint_policies() {
+        let store = RouteStore::load(&host_policy_routes()).await.unwrap();
+        let route = store.get("github").unwrap();
+        let ctx = audit::EventContext::default();
+        let eval = |method: &'static str, path: &'static str| {
+            host_endpoint_policies(route, "github", method, path, &ctx, &store, None)
+        };
+
+        assert!(
+            eval("POST", "/acme/repo/git-receive-pack").is_err(),
+            "an _ep_ deny must refuse a credential route request"
+        );
+        assert!(eval("DELETE", "/admin").is_err(), "the _ep_ default denies");
+        assert!(eval("GET", "/login").unwrap().is_empty());
+        let pending = eval("GET", "/acme/repo/info/refs").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].route_id, "_ep_api.example.com");
+        assert!(pending[0].session_scope);
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_applies_host_endpoints_allow_list() {
+        let store = RouteStore::load(&legacy_routes()).await.unwrap();
+        let route = store.get("github").unwrap();
+        let ctx = audit::EventContext::default();
+        let eval = |method: &'static str, path: &'static str| {
+            host_endpoint_policies(route, "github", method, path, &ctx, &store, None)
+        };
+
+        assert!(eval("GET", "/acme/repo").unwrap().is_empty());
+        assert!(
+            eval("GET", "/other/repo").is_err(),
+            "a path outside the allow-list must be refused"
+        );
+        assert!(
+            eval("POST", "/acme/repo").is_err(),
+            "the method must match too"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_request_body_decodes_chunked_body() {
+        let headers = b"Transfer-Encoding: chunked\r\n\r\n";
+        let payload = b"hello";
+        let chunked = format!("5\r\n{}\r\n0\r\n\r\n", String::from_utf8_lossy(payload));
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(chunked.as_bytes()).await.unwrap();
+        drop(client);
+        let mut stream = server;
+        let body = read_request_body(&mut stream, headers, &[])
+            .await
+            .unwrap()
+            .expect("body");
+        assert_eq!(body, payload);
+    }
+
+    #[tokio::test]
+    async fn read_request_body_decodes_empty_chunked_body() {
+        let headers = b"Transfer-Encoding: chunked\r\n\r\n";
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"0\r\n\r\n").await.unwrap();
+        drop(client);
+        let mut stream = server;
+        let body = read_request_body(&mut stream, headers, &[])
+            .await
+            .unwrap()
+            .expect("body");
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_request_body_malformed_chunk_returns_none_after_400() {
+        let headers = b"Transfer-Encoding: chunked\r\n\r\n";
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client.write_all(b"not-hex\r\n").await.unwrap();
+        let read_task =
+            tokio::spawn(async move { read_request_body(&mut server, headers, &[]).await });
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let result = read_task.await.unwrap().unwrap();
+        assert!(result.is_none());
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.contains("400 Bad Request"));
+    }
+
+    #[tokio::test]
+    async fn read_request_body_content_length_regression() {
+        let headers = b"Content-Length: 5\r\n\r\n";
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"hello").await.unwrap();
+        drop(client);
+        let mut stream = server;
+        let body = read_request_body(&mut stream, headers, &[])
+            .await
+            .unwrap()
+            .expect("body");
+        assert_eq!(body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn read_request_body_chunked_uses_buffered_prefix() {
+        let headers = b"Transfer-Encoding: chunked\r\n\r\n";
+        let buffered = b"5\r\nhel";
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"lo\r\n0\r\n\r\n").await.unwrap();
+        drop(client);
+        let mut stream = server;
+        let body = read_request_body(&mut stream, headers, buffered)
+            .await
+            .unwrap()
+            .expect("body");
+        assert_eq!(body, b"hello");
+    }
+
+    #[tokio::test]
+    async fn read_request_body_rejects_excessive_trailers() {
+        let headers = b"Transfer-Encoding: chunked\r\n\r\n";
+        let mut payload = String::from("0\r\n");
+        for i in 0..=MAX_CHUNK_TRAILER_LINES {
+            payload.push_str(&format!("X-Trailer-{i}: 1\r\n"));
+        }
+        payload.push_str("\r\n");
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        client.write_all(payload.as_bytes()).await.unwrap();
+        let read_task =
+            tokio::spawn(async move { read_request_body(&mut server, headers, &[]).await });
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let result = read_task.await.unwrap().unwrap();
+        assert!(result.is_none());
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.contains("400 Bad Request"));
     }
 
     #[test]

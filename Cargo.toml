@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/nono",
     "crates/nono-cli",
@@ -14,7 +14,6 @@ rust-version = "1.95"
 authors = ["Luke Hinds"]
 license = "Apache-2.0"
 repository = "https://github.com/nolabs-ai/nono"
-homepage = "https://github.com/nolabs-ai/nono"
 
 [workspace.dependencies]
 # Error handling
@@ -22,7 +21,7 @@ thiserror = "2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml = "1.0"
 
 # Logging
@@ -31,9 +30,15 @@ tracing = "0.1"
 # Secure credential handling
 zeroize = { version = "1", features = ["alloc", "serde"] }
 
+# Sigstore signing and verification. Keep these on the same release line;
+# Dependabot groups sigstore-* updates so API and dependency-graph migrations
+# arrive together.
+sigstore-sign = "0.18.0"
+sigstore-verify = { version = "0.18.0", default-features = false }
+
 # Hashing
 sha2 = "0.11"
-sha1 = "0.10"
+sha1 = "0.11"
 uuid = { version = "1", features = ["serde", "v7"] }
 
 # Filesystem walking
@@ -43,8 +48,9 @@ globset = "0.4"
 
 # Shared system dependencies
 nix = "0.31.3"
-landlock = "0.4"
-url = "2"
+landlock = "0.4.7"
+url = "2.5.9"
+idna = "1"
 getrandom = "0.4"
 base64 = "0.23"
 
@@ -53,6 +59,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macro
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 http-body-util = "0.1"
+# Rustls 0.23.48 deprecates the Ring provider. Migrate the CLI's process
+# default and the CLI/proxy TLS configs to AWS-LC before removing this pin.
+rustls = { version = "=0.23.46", features = ["ring"] }
 
 # Testing
 tempfile = "3"

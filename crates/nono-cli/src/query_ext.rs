@@ -4,6 +4,7 @@
 //! `nono why` command.
 
 use crate::config;
+use crate::sandbox_state::PathnameSocketEnforcement;
 use colored::Colorize;
 use nono::{AccessMode, CapabilitySet, Result, try_canonicalize};
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,24 @@ pub enum QueryResult {
         details: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         policy_source: Option<String>,
+    },
+    /// nono is not mediating this operation on the active platform/configuration.
+    #[serde(rename = "unmediated")]
+    Unmediated {
+        surface: String,
+        operation: String,
+        path: String,
+        reason: String,
+        details: String,
+    },
+    /// The persisted state predates the information needed to answer safely.
+    #[serde(rename = "unknown")]
+    Unknown {
+        surface: String,
+        operation: String,
+        path: String,
+        reason: String,
+        details: String,
     },
     /// Not running inside a sandbox
     #[serde(rename = "not_sandboxed")]
@@ -212,18 +231,177 @@ pub fn query_path(
     })
 }
 
+/// Query nono's effective policy for a pathname AF_UNIX operation.
+///
+/// `denied_by_filesystem_policy` matters on macOS because nono translates a
+/// filesystem deny for a socket path into a Seatbelt `network-outbound` deny.
+/// Linux Landlock filesystem denies do not mediate AF_UNIX operations.
+/// Answer a pathname socket query for a path hidden by the Linux mount mask
+/// (`linux.isolate.mounts`), from the paths the applied plan masks and
+/// re-binds. The deepest of those at or above the path decides what the
+/// sandbox sees there, exactly as the mounts stack: a mask hides the path,
+/// and a re-bind (of the socket, or of any directory above it, whichever
+/// grant caused it) shows the host's. Returns `None` when the path is not
+/// hidden; the regular socket query then decides.
+#[must_use]
+pub fn query_masked_unix_socket(
+    path: &Path,
+    masked_paths: &[std::path::PathBuf],
+    rebound_paths: &[std::path::PathBuf],
+) -> Option<QueryResult> {
+    let resolved = try_canonicalize(path);
+    let deepest = |paths: &[std::path::PathBuf]| {
+        paths
+            .iter()
+            .filter(|candidate| resolved.starts_with(candidate))
+            .max_by_key(|candidate| candidate.components().count())
+            .cloned()
+    };
+    let mask = deepest(masked_paths)?;
+    if deepest(rebound_paths)
+        .is_some_and(|rebind| rebind.components().count() > mask.components().count())
+    {
+        return None;
+    }
+    Some(QueryResult::Denied {
+        reason: "isolation_mount_masked".to_string(),
+        details: Some(format!(
+            "{} is hidden by the linux.isolate.mounts mask over {}; only explicitly granted \
+             paths are re-bound through the mask",
+            resolved.display(),
+            mask.display()
+        )),
+        policy_source: Some("linux.isolate.mounts".to_string()),
+        matching_capability: None,
+        suggested_flag: Some(format!("--allow-unix-socket {}", resolved.display())),
+        endpoint_rules: None,
+    })
+}
+
+pub fn query_unix_socket(
+    path: &Path,
+    op: nono::UnixSocketOp,
+    caps: &CapabilitySet,
+    enforcement: Option<PathnameSocketEnforcement>,
+    denied_by_filesystem_policy: bool,
+) -> QueryResult {
+    let resolved = try_canonicalize(path);
+    let surface = "pathname_unix_socket".to_string();
+    let operation = op.to_string();
+    let display_path = resolved.display().to_string();
+
+    let Some(enforcement) = enforcement else {
+        return QueryResult::Unknown {
+            surface,
+            operation,
+            path: display_path,
+            reason: "socket_enforcement_state_unavailable".to_string(),
+            details: "The sandbox state was written without pathname Unix socket enforcement metadata. Start a new sandbox with the current nono version and query again."
+                .to_string(),
+        };
+    };
+
+    if enforcement == PathnameSocketEnforcement::LinuxUnmediated {
+        return QueryResult::Unmediated {
+            surface,
+            operation,
+            path: display_path,
+            reason: "linux_af_unix_mediation_off".to_string(),
+            details: "nono does not restrict pathname Unix socket operations in this configuration. Host permissions or an outer sandbox may still deny the operation. Enable linux.af_unix_mediation = \"pathname\" to enforce explicit socket grants."
+                .to_string(),
+        };
+    }
+
+    if enforcement == PathnameSocketEnforcement::MacosSeatbelt && denied_by_filesystem_policy {
+        return QueryResult::Denied {
+            reason: "filesystem_deny".to_string(),
+            details: Some(format!(
+                "Seatbelt blocks {} on the denied socket path {}",
+                op,
+                resolved.display()
+            )),
+            policy_source: Some("filesystem.deny".to_string()),
+            matching_capability: None,
+            suggested_flag: None,
+            endpoint_rules: None,
+        };
+    }
+
+    if enforcement == PathnameSocketEnforcement::MacosSeatbelt
+        && matches!(caps.network_mode(), nono::NetworkMode::AllowAll)
+    {
+        return QueryResult::Allowed {
+            reason: "macos_socket_unrestricted".to_string(),
+            granted_path: None,
+            access: Some(op.to_string()),
+            source: Some("default network policy".to_string()),
+            endpoint_rules: None,
+            warning: None,
+        };
+    }
+
+    if let Some(cap) = caps.matching_unix_socket(&resolved, op) {
+        return QueryResult::Allowed {
+            reason: "unix_socket_granted".to_string(),
+            granted_path: Some(cap.resolved.display().to_string()),
+            access: Some(cap.mode.to_string()),
+            source: Some(cap.source.to_string()),
+            endpoint_rules: None,
+            warning: None,
+        };
+    }
+
+    let suggested_flag = match op {
+        nono::UnixSocketOp::Connect | nono::UnixSocketOp::Send => "--allow-unix-socket",
+        nono::UnixSocketOp::Bind => "--allow-unix-socket-bind",
+    };
+    QueryResult::Denied {
+        reason: "unix_socket_not_granted".to_string(),
+        details: Some(format!(
+            "No pathname Unix socket capability permits {} on {}",
+            op,
+            resolved.display()
+        )),
+        policy_source: None,
+        matching_capability: None,
+        suggested_flag: Some(format!("{suggested_flag} {}", resolved.display())),
+        endpoint_rules: None,
+    }
+}
+
+/// Check host:port then bare host against the deny list, so a port-scoped
+/// `deny_domain` entry isn't shadowed by a wildcard allowlist. Mirrors
+/// `ProxyFilter::check_host_result` (`nono-proxy/src/filter.rs`) minus DNS.
+fn check_domain_deny(
+    filter: &nono::net_filter::HostFilter,
+    domain: &str,
+    port: u16,
+) -> Option<nono::net_filter::FilterResult> {
+    let normalized_domain = nono::net_filter::HostFilter::normalize_authority_host(domain);
+    // Bracket IPv6 literals so their colons aren't mistaken for the port separator.
+    let host_port = if normalized_domain.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{normalized_domain}]:{port}")
+    } else {
+        format!("{normalized_domain}:{port}")
+    };
+    filter
+        .check_deny(&host_port)
+        .or_else(|| filter.check_deny(domain))
+}
+
 /// Query whether network access is permitted.
 ///
-/// `allowed_domains` contains the resolved proxy allowlist (from profile
-/// `allow_domain`, network profile hosts, and CLI `--allow-domain`).
-/// When the network mode is `ProxyOnly`, delegates to `HostFilter` for
-/// consistent matching with the proxy (including cloud metadata deny list).
+/// `allowed_domains`/`denied_domains` are the resolved proxy allow/deny
+/// lists (profile config + CLI `--allow-domain`/`--deny-domain`); deny is
+/// evaluated before allow, matching real proxy precedence.
 pub fn query_network(
     host: &str,
     port: u16,
     caps: &CapabilitySet,
     allowed_domains: &[String],
+    denied_domains: &[String],
     domain_endpoints: &[crate::sandbox_state::DomainEndpointState],
+    network_approvals: bool,
 ) -> QueryResult {
     let (domain, url_path) = parse_host_input(host);
 
@@ -239,51 +417,39 @@ pub fn query_network(
             suggested_flag: Some(format!("--allow-domain {}", domain)),
             endpoint_rules: None,
         },
-        nono::NetworkMode::ProxyOnly { .. } => {
-            let filter = if allowed_domains.is_empty() {
+        nono::NetworkMode::AllowAll
+            if allowed_domains.is_empty() && denied_domains.is_empty() && !network_approvals =>
+        {
+            QueryResult::Allowed {
+                reason: "network_allowed".to_string(),
+                granted_path: None,
+                access: Some(format!(
+                    "Connection to {}:{} would be allowed",
+                    domain, port
+                )),
+                source: None,
+                endpoint_rules: None,
+                warning: None,
+            }
+        }
+        nono::NetworkMode::ProxyOnly { .. } | nono::NetworkMode::AllowAll => {
+            let filter = if allowed_domains.is_empty() && !network_approvals {
                 nono::net_filter::HostFilter::allow_all()
             } else {
-                nono::net_filter::HostFilter::new(allowed_domains)
-            };
+                nono::net_filter::HostFilter::new_strict(allowed_domains)
+            }
+            .with_denied_hosts(denied_domains);
             // Pass empty IPs: DNS resolution happens at proxy time, not query time.
-            match filter.check_host(&domain, &[]) {
+            let check_result = check_domain_deny(&filter, &domain, port)
+                .unwrap_or_else(|| filter.check_host(&domain, &[]));
+            match check_result {
                 nono::net_filter::FilterResult::Allow => {
                     let matching_endpoints = domain_endpoints
                         .iter()
                         .find(|de| de.domain.eq_ignore_ascii_case(&domain));
 
                     match (matching_endpoints, &url_path) {
-                        (Some(de), Some(path)) => {
-                            if path_matches_endpoint_rules(path, &de.endpoints) {
-                                QueryResult::Allowed {
-                                    reason: "proxy_allowed".to_string(),
-                                    granted_path: None,
-                                    access: Some(format!(
-                                        "Connection to {}:{} allowed via proxy \
-                                         (path {} matches endpoint rules)",
-                                        domain, port, path,
-                                    )),
-                                    source: Some("domain allowlist".to_string()),
-                                    endpoint_rules: Some(de.endpoints.clone()),
-                                    warning: None,
-                                }
-                            } else {
-                                QueryResult::Denied {
-                                    reason: "endpoint_restricted".to_string(),
-                                    details: Some(format!(
-                                        "{} is allowed but {} does not match any endpoint rule",
-                                        domain, path,
-                                    )),
-                                    policy_source: Some("endpoint rules".to_string()),
-                                    matching_capability: None,
-                                    suggested_flag: Some(format!(
-                                        "--allow-domain https://{}{}",
-                                        domain, path,
-                                    )),
-                                    endpoint_rules: Some(de.endpoints.clone()),
-                                }
-                            }
-                        }
+                        (Some(de), Some(path)) => endpoint_path_result(de, &domain, port, path),
                         (Some(de), None) => QueryResult::Allowed {
                             reason: "proxy_allowed".to_string(),
                             granted_path: None,
@@ -321,6 +487,28 @@ pub fn query_network(
                         },
                     }
                 }
+                deny_result @ nono::net_filter::FilterResult::DenyHost { .. } => {
+                    QueryResult::Denied {
+                        reason: "domain_deny".to_string(),
+                        details: Some(format!(
+                            "Host is blocked by network.deny_domain. {}",
+                            deny_result.reason()
+                        )),
+                        policy_source: Some("proxy domain filter (deny_domain)".to_string()),
+                        matching_capability: None,
+                        suggested_flag: None,
+                        endpoint_rules: None,
+                    }
+                }
+                nono::net_filter::FilterResult::DenyNotAllowed { .. } if network_approvals => {
+                    QueryResult::ApprovalRequired {
+                        reason: "network_approval_required".into(),
+                        details: Some(format!(
+                            "Connection to {domain}:{port} requires the configured network approval backend"
+                        )),
+                        policy_source: Some("network.approval_backends".into()),
+                    }
+                }
                 deny => QueryResult::Denied {
                     reason: "proxy_filtered".to_string(),
                     details: Some(format!("Domain filtering is active. {}", deny.reason())),
@@ -329,100 +517,6 @@ pub fn query_network(
                     suggested_flag: Some(format!("--allow-domain {}", domain)),
                     endpoint_rules: None,
                 },
-            }
-        }
-        nono::NetworkMode::AllowAll => {
-            // OS-level network is unrestricted, but a proxy domain filter may still
-            // apply. When allowed_domains is non-empty the proxy is active with
-            // default-deny semantics — check it the same way ProxyOnly does.
-            if !allowed_domains.is_empty() {
-                let filter = nono::net_filter::HostFilter::new(allowed_domains);
-                match filter.check_host(&domain, &[]) {
-                    nono::net_filter::FilterResult::Allow => {
-                        let matching_endpoints = domain_endpoints
-                            .iter()
-                            .find(|de| de.domain.eq_ignore_ascii_case(&domain));
-
-                        match (matching_endpoints, &url_path) {
-                            (Some(de), Some(path)) => {
-                                if path_matches_endpoint_rules(path, &de.endpoints) {
-                                    QueryResult::Allowed {
-                                        reason: "proxy_allowed".to_string(),
-                                        granted_path: None,
-                                        access: Some(format!(
-                                            "Connection to {}:{} allowed via proxy \
-                                             (path {} matches endpoint rules)",
-                                            domain, port, path,
-                                        )),
-                                        source: Some("domain allowlist".to_string()),
-                                        endpoint_rules: Some(de.endpoints.clone()),
-                                        warning: None,
-                                    }
-                                } else {
-                                    QueryResult::Denied {
-                                        reason: "endpoint_restricted".to_string(),
-                                        details: Some(format!(
-                                            "{} is allowed but {} does not match any endpoint rule",
-                                            domain, path,
-                                        )),
-                                        policy_source: Some("endpoint rules".to_string()),
-                                        matching_capability: None,
-                                        suggested_flag: Some(format!(
-                                            "--allow-domain https://{}{}",
-                                            domain, path,
-                                        )),
-                                        endpoint_rules: Some(de.endpoints.clone()),
-                                    }
-                                }
-                            }
-                            (Some(de), None) => QueryResult::Allowed {
-                                reason: "proxy_allowed".to_string(),
-                                granted_path: None,
-                                access: Some(format!(
-                                    "Connection to {}:{} allowed via proxy \
-                                     (restricted to {} endpoint rules)",
-                                    domain,
-                                    port,
-                                    de.endpoints.len(),
-                                )),
-                                source: Some("domain allowlist".to_string()),
-                                endpoint_rules: Some(de.endpoints.clone()),
-                                warning: None,
-                            },
-                            (None, _) => QueryResult::Allowed {
-                                reason: "proxy_allowed".to_string(),
-                                granted_path: None,
-                                access: Some(format!(
-                                    "Connection to {}:{} would be allowed via proxy",
-                                    domain, port,
-                                )),
-                                source: Some("domain allowlist".to_string()),
-                                endpoint_rules: None,
-                                warning: None,
-                            },
-                        }
-                    }
-                    deny => QueryResult::Denied {
-                        reason: "proxy_filtered".to_string(),
-                        details: Some(format!("Domain filtering is active. {}", deny.reason())),
-                        policy_source: Some("proxy domain filter".to_string()),
-                        matching_capability: None,
-                        suggested_flag: Some(format!("--allow-domain {}", domain)),
-                        endpoint_rules: None,
-                    },
-                }
-            } else {
-                QueryResult::Allowed {
-                    reason: "network_allowed".to_string(),
-                    granted_path: None,
-                    access: Some(format!(
-                        "Connection to {}:{} would be allowed",
-                        domain, port
-                    )),
-                    source: None,
-                    endpoint_rules: None,
-                    warning: None,
-                }
             }
         }
     }
@@ -445,35 +539,149 @@ fn parse_host_input(input: &str) -> (String, Option<String>) {
     }
 }
 
-/// Normalize a URL path for endpoint rule matching (mirrors proxy behavior).
-fn normalize_path(path: &str) -> String {
-    let path = path.split('?').next().unwrap_or(path);
-    let binary = urlencoding::decode_binary(path.as_bytes());
-    let decoded = String::from_utf8_lossy(&binary);
-    let segments: Vec<&str> = decoded.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", segments.join("/"))
+/// `nono why` has no request method, so endpoint policies are evaluated for
+/// the method a plain fetch uses.
+const QUERY_ENDPOINT_METHOD: &str = "GET";
+
+/// The query result for `path` on a domain with endpoint restrictions.
+fn endpoint_path_result(
+    de: &crate::sandbox_state::DomainEndpointState,
+    domain: &str,
+    port: u16,
+    path: &str,
+) -> QueryResult {
+    let denied =
+        |reason: &str, details: String, suggested_flag: Option<String>| QueryResult::Denied {
+            reason: reason.to_string(),
+            details: Some(details),
+            policy_source: Some("endpoint rules".to_string()),
+            matching_capability: None,
+            suggested_flag,
+            endpoint_rules: Some(de.endpoints.clone()),
+        };
+    let allowed = || QueryResult::Allowed {
+        reason: "proxy_allowed".to_string(),
+        granted_path: None,
+        access: Some(format!(
+            "Connection to {}:{} allowed via proxy (path {} matches endpoint rules)",
+            domain, port, path,
+        )),
+        source: Some("domain allowlist".to_string()),
+        endpoint_rules: Some(de.endpoints.clone()),
+        warning: None,
+    };
+
+    let Some(policy) = &de.endpoint_policy else {
+        let verdict = endpoint_rules_verdict(path, &de.endpoints);
+        return if verdict == EndpointRulesVerdict::Allowed {
+            allowed()
+        } else {
+            let cause = nono_proxy::config::endpoint_rules_denial_cause(
+                verdict == EndpointRulesVerdict::AmbiguousPath,
+            );
+            denied(
+                "endpoint_restricted",
+                format!("{domain} is allowed but {path} is refused by its endpoint rules: {cause}"),
+                Some(format!("--allow-domain https://{}{}", domain, path)),
+            )
+        };
+    };
+
+    // Evaluate exactly as the proxy does. `--allow-domain` only adds `allow`
+    // rules, which cannot override a `deny` or `approve` match, so no flag is
+    // suggested.
+    let compiled = match nono_proxy::config::CompiledEndpointPolicy::compile(Some(policy), &[]) {
+        Ok(compiled) => compiled,
+        Err(err) => {
+            return denied(
+                "endpoint_restricted",
+                format!("{domain} has an invalid endpoint_policy: {err}"),
+                None,
+            );
+        }
+    };
+    match compiled.evaluate(QUERY_ENDPOINT_METHOD, path) {
+        nono_proxy::config::EndpointPolicyOutcome::Allow { .. } => allowed(),
+        nono_proxy::config::EndpointPolicyOutcome::Deny { rule_label, .. } => denied(
+            "endpoint_restricted",
+            format!(
+                "{domain} is allowed but {QUERY_ENDPOINT_METHOD} {path} is denied by {rule_label}"
+            ),
+            None,
+        ),
+        nono_proxy::config::EndpointPolicyOutcome::Approve { rule_label, .. } => denied(
+            "endpoint_approval_required",
+            format!(
+                "{domain} is allowed but {QUERY_ENDPOINT_METHOD} {path} needs approval ({rule_label})"
+            ),
+            None,
+        ),
     }
 }
 
-/// Check if a path matches any endpoint rule using glob matching.
+use nono_proxy::config::EndpointRulesVerdict;
+
+/// `true` if the proxy would allow `path` for at least one method.
+#[cfg(test)]
 fn path_matches_endpoint_rules(
     path: &str,
     rules: &[crate::sandbox_state::EndpointRuleState],
 ) -> bool {
+    endpoint_rules_verdict(path, rules) == EndpointRulesVerdict::Allowed
+}
+
+/// The proxy's verdict for `path` across methods: `Allowed` if at least one
+/// method is allowed, otherwise why it is refused. `nono why` has no request
+/// method here, so the check stays method-agnostic, but each method is
+/// evaluated by the proxy's own matcher so the answer matches enforcement
+/// (including ambiguous-path refusal).
+fn endpoint_rules_verdict(
+    path: &str,
+    rules: &[crate::sandbox_state::EndpointRuleState],
+) -> EndpointRulesVerdict {
     if rules.is_empty() {
-        return true;
+        return EndpointRulesVerdict::Allowed;
     }
-    let normalized = normalize_path(path);
-    rules.iter().any(|r| {
-        let Ok(glob) = globset::Glob::new(&r.path) else {
-            return false;
+    let to_proxy_rule =
+        |r: &crate::sandbox_state::EndpointRuleState| nono_proxy::config::EndpointRule {
+            method: r.method.clone(),
+            path: r.path.clone(),
         };
-        let matcher = glob.compile_matcher();
-        matcher.is_match(&normalized)
-    })
+    let all_rules: Vec<_> = rules.iter().map(to_proxy_rule).collect();
+    // The rules seen by a method no rule names: the `*` rules alone.
+    // Evaluated on their own so no probe method name can collide with a
+    // method a rule does name.
+    let wildcard_rules: Vec<_> = rules
+        .iter()
+        .filter(|r| r.method == "*")
+        .map(to_proxy_rule)
+        .collect();
+    // Rules that do not compile authorize nothing.
+    let (Ok(compiled), Ok(wildcard_only)) = (
+        nono_proxy::config::CompiledEndpointRules::compile(&all_rules),
+        nono_proxy::config::CompiledEndpointRules::compile(&wildcard_rules),
+    ) else {
+        return EndpointRulesVerdict::NoRuleMatched;
+    };
+    // Methods fall into classes with one verdict each: every method a rule
+    // names, plus all the methods that only `*` rules apply to. The second
+    // class matters: with `* /**` and `GET /x`, an ambiguous path is refused
+    // for GET but allowed for HEAD.
+    let mut verdicts: Vec<EndpointRulesVerdict> = rules
+        .iter()
+        .filter(|r| r.method != "*")
+        .map(|r| compiled.check(&r.method, path))
+        .collect();
+    if !wildcard_only.is_empty() {
+        verdicts.push(wildcard_only.check("*", path));
+    }
+    if verdicts.contains(&EndpointRulesVerdict::Allowed) {
+        EndpointRulesVerdict::Allowed
+    } else if verdicts.contains(&EndpointRulesVerdict::AmbiguousPath) {
+        EndpointRulesVerdict::AmbiguousPath
+    } else {
+        EndpointRulesVerdict::NoRuleMatched
+    }
 }
 
 /// Query whether a Landlock scope is requested and enforced.
@@ -638,6 +846,34 @@ pub fn print_result(result: &QueryResult) {
             if let Some(policy) = policy_source {
                 println!("  Policy: {}", policy);
             }
+        }
+        QueryResult::Unmediated {
+            surface,
+            operation,
+            path,
+            reason,
+            details,
+        } => {
+            println!("{}", "UNMEDIATED".yellow().bold());
+            println!("  Surface: {}", surface);
+            println!("  Operation: {}", operation);
+            println!("  Path: {}", path);
+            println!("  Reason: {}", reason);
+            println!("  Details: {}", details);
+        }
+        QueryResult::Unknown {
+            surface,
+            operation,
+            path,
+            reason,
+            details,
+        } => {
+            println!("{}", "UNKNOWN".yellow().bold());
+            println!("  Surface: {}", surface);
+            println!("  Operation: {}", operation);
+            println!("  Path: {}", path);
+            println!("  Reason: {}", reason);
+            println!("  Details: {}", details);
         }
         QueryResult::NotSandboxed { message } => {
             println!("{}", "NOT SANDBOXED".yellow().bold());
@@ -835,9 +1071,167 @@ pub(crate) fn is_sensitive_root(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nono::{CapabilitySource, FsCapability};
+    use nono::{
+        CapabilitySource, FsCapability, UnixSocketCapability, UnixSocketMode, UnixSocketOp,
+    };
+    #[cfg(unix)]
+    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_query_masked_unix_socket_denies_unless_granted() {
+        let dir = tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let socket = root.join("agent.sock");
+        let _listener = UnixListener::bind(&socket).expect("bind");
+        let masked = vec![root.clone()];
+        let is_masked = |result: Option<QueryResult>| matches!(&result, Some(QueryResult::Denied { reason, .. }) if reason == "isolation_mount_masked");
+
+        assert!(is_masked(query_masked_unix_socket(&socket, &masked, &[])));
+        assert!(
+            query_masked_unix_socket(&socket, &masked, std::slice::from_ref(&socket)).is_none(),
+            "a re-bound socket is reachable"
+        );
+        assert!(query_masked_unix_socket(Path::new("/elsewhere.sock"), &masked, &[]).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_query_masked_unix_socket_follows_the_mount_stack() {
+        let dir = tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let granted_dir = root.join("app");
+        let inner_mask = granted_dir.join("private");
+        std::fs::create_dir_all(&inner_mask).expect("mkdir");
+        let socket = granted_dir.join("agent.sock");
+        let _listener = UnixListener::bind(&socket).expect("bind");
+        let hidden = inner_mask.join("x.sock");
+
+        // A read grant of the directory re-binds it, so its sockets connect.
+        let masked = vec![root.clone(), inner_mask.clone()];
+        let rebound = vec![granted_dir.clone()];
+        assert!(query_masked_unix_socket(&socket, &masked, &rebound).is_none());
+        // A mask beneath the re-bound directory hides its subtree again.
+        assert!(query_masked_unix_socket(&hidden, &masked, &rebound).is_some());
+        // A grant exactly at a directory mask is not re-bound by the plan, so
+        // the path stays masked even though a grant names it.
+        assert!(query_masked_unix_socket(&socket, std::slice::from_ref(&root), &[]).is_some());
+    }
+
+    #[test]
+    fn test_query_unix_socket_linux_unmediated_is_not_reported_allowed() {
+        let path = PathBuf::from("/run/example.sock");
+        let result = query_unix_socket(
+            &path,
+            UnixSocketOp::Connect,
+            &CapabilitySet::new(),
+            Some(PathnameSocketEnforcement::LinuxUnmediated),
+            false,
+        );
+        assert!(matches!(
+            result,
+            QueryResult::Unmediated { reason, .. } if reason == "linux_af_unix_mediation_off"
+        ));
+    }
+
+    #[test]
+    fn test_query_unix_socket_missing_enforcement_state_is_unknown() {
+        let result = query_unix_socket(
+            Path::new("/run/example.sock"),
+            UnixSocketOp::Connect,
+            &CapabilitySet::new(),
+            None,
+            false,
+        );
+        assert!(matches!(result, QueryResult::Unknown { .. }));
+    }
+
+    #[test]
+    fn test_query_unix_socket_allowlist_denies_ungranted_path() {
+        let result = query_unix_socket(
+            Path::new("/run/example.sock"),
+            UnixSocketOp::Connect,
+            &CapabilitySet::new(),
+            Some(PathnameSocketEnforcement::LinuxAllowlist),
+            false,
+        );
+        assert!(matches!(
+            result,
+            QueryResult::Denied { reason, suggested_flag: Some(flag), .. }
+                if reason == "unix_socket_not_granted" && flag.starts_with("--allow-unix-socket ")
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_query_unix_socket_allowlist_reports_matching_grant() {
+        let dir = tempdir().expect("tempdir");
+        let socket_path = dir.path().join("service.sock");
+        let _listener = UnixListener::bind(&socket_path).expect("bind socket");
+        let mut cap =
+            UnixSocketCapability::new_file(&socket_path, UnixSocketMode::Connect).expect("cap");
+        cap.source = CapabilitySource::Profile;
+        let mut caps = CapabilitySet::new();
+        caps.add_unix_socket(cap);
+
+        let result = query_unix_socket(
+            &socket_path,
+            UnixSocketOp::Connect,
+            &caps,
+            Some(PathnameSocketEnforcement::LinuxAllowlist),
+            false,
+        );
+        assert!(matches!(
+            result,
+            QueryResult::Allowed { reason, source: Some(source), .. }
+                if reason == "unix_socket_granted" && source == "profile"
+        ));
+
+        let bind = query_unix_socket(
+            &socket_path,
+            UnixSocketOp::Bind,
+            &caps,
+            Some(PathnameSocketEnforcement::LinuxAllowlist),
+            false,
+        );
+        assert!(matches!(
+            bind,
+            QueryResult::Denied { suggested_flag: Some(flag), .. }
+                if flag.starts_with("--allow-unix-socket-bind ")
+        ));
+    }
+
+    #[test]
+    fn test_query_unix_socket_macos_filesystem_deny_wins() {
+        let result = query_unix_socket(
+            Path::new("/var/run/docker.sock"),
+            UnixSocketOp::Connect,
+            &CapabilitySet::new(),
+            Some(PathnameSocketEnforcement::MacosSeatbelt),
+            true,
+        );
+        assert!(matches!(
+            result,
+            QueryResult::Denied { reason, .. } if reason == "filesystem_deny"
+        ));
+    }
+
+    #[test]
+    fn test_query_unix_socket_macos_allow_all_is_allowed_without_grant() {
+        let result = query_unix_socket(
+            Path::new("/var/run/example.sock"),
+            UnixSocketOp::Connect,
+            &CapabilitySet::new(),
+            Some(PathnameSocketEnforcement::MacosSeatbelt),
+            false,
+        );
+        assert!(matches!(
+            result,
+            QueryResult::Allowed { reason, .. } if reason == "macos_socket_unrestricted"
+        ));
+    }
 
     #[test]
     fn test_query_path_granted() {
@@ -1068,14 +1462,14 @@ mod tests {
     #[test]
     fn test_query_network_allowed() {
         let caps = CapabilitySet::new();
-        let result = query_network("example.com", 443, &caps, &[], &[]);
+        let result = query_network("example.com", 443, &caps, &[], &[], &[], false);
         assert!(matches!(result, QueryResult::Allowed { .. }));
     }
 
     #[test]
     fn test_query_network_blocked() {
         let caps = CapabilitySet::new().block_network();
-        let result = query_network("example.com", 443, &caps, &[], &[]);
+        let result = query_network("example.com", 443, &caps, &[], &[], &[], false);
         assert!(matches!(result, QueryResult::Denied { .. }));
     }
 
@@ -1107,10 +1501,10 @@ mod tests {
         });
         let allowed = vec!["api.example.com".to_string()];
 
-        let result = query_network("api.example.com", 443, &caps, &allowed, &[]);
+        let result = query_network("api.example.com", 443, &caps, &allowed, &[], &[], false);
         assert!(matches!(result, QueryResult::Allowed { .. }));
 
-        match query_network("evil.com", 443, &caps, &allowed, &[]) {
+        match query_network("evil.com", 443, &caps, &allowed, &[], &[], false) {
             QueryResult::Denied {
                 reason,
                 suggested_flag,
@@ -1132,12 +1526,12 @@ mod tests {
         let allowed = vec!["*.example.com".to_string()];
 
         assert!(matches!(
-            query_network("sub.example.com", 443, &caps, &allowed, &[]),
+            query_network("sub.example.com", 443, &caps, &allowed, &[], &[], false),
             QueryResult::Allowed { .. }
         ));
         // *.example.com must NOT match bare example.com (mirrors HostFilter)
         assert!(matches!(
-            query_network("example.com", 443, &caps, &allowed, &[]),
+            query_network("example.com", 443, &caps, &allowed, &[], &[], false),
             QueryResult::Denied { .. }
         ));
     }
@@ -1149,7 +1543,7 @@ mod tests {
             bind_ports: vec![],
         });
         assert!(matches!(
-            query_network("anything.com", 443, &caps, &[], &[]),
+            query_network("anything.com", 443, &caps, &[], &[], &[], false),
             QueryResult::Allowed { .. }
         ));
     }
@@ -1162,14 +1556,35 @@ mod tests {
         });
         // Cloud metadata endpoints are denied even with an empty allowlist
         assert!(matches!(
-            query_network("169.254.169.254", 80, &caps, &[], &[]),
+            query_network("169.254.169.254", 80, &caps, &[], &[], &[], false),
             QueryResult::Denied { .. }
         ));
         // Also denied even if explicitly in the allowlist
         let allowed = vec!["169.254.169.254".to_string()];
         assert!(matches!(
-            query_network("169.254.169.254", 80, &caps, &allowed, &[]),
+            query_network("169.254.169.254", 80, &caps, &allowed, &[], &[], false),
             QueryResult::Denied { .. }
+        ));
+    }
+
+    /// A port-scoped deny entry must bracket an IPv6 literal (`[::1]:8975`),
+    /// not naively append `:port` (ambiguous `::1:8975`).
+    #[test]
+    fn test_query_network_port_scoped_deny_matches_ipv6_literal() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        let allowed = vec!["*".to_string()];
+        let denied = vec!["[::1]:8975".to_string()];
+        assert!(matches!(
+            query_network("::1", 8975, &caps, &allowed, &denied, &[], false),
+            QueryResult::Denied { reason, .. } if reason == "domain_deny"
+        ));
+        // Different port on the same host is unaffected by a port-scoped deny.
+        assert!(matches!(
+            query_network("::1", 8787, &caps, &allowed, &denied, &[], false),
+            QueryResult::Allowed { .. }
         ));
     }
 
@@ -1182,7 +1597,15 @@ mod tests {
         let allowed = vec!["github.com".to_string()];
         // Full URL should extract domain and match
         assert!(matches!(
-            query_network("https://github.com/some/repo", 443, &caps, &allowed, &[]),
+            query_network(
+                "https://github.com/some/repo",
+                443,
+                &caps,
+                &allowed,
+                &[],
+                &[],
+                false
+            ),
             QueryResult::Allowed { .. }
         ));
     }
@@ -1196,14 +1619,15 @@ mod tests {
         let allowed = vec!["github.com".to_string()];
         let endpoints = vec![crate::sandbox_state::DomainEndpointState {
             domain: "github.com".to_string(),
+            endpoint_policy: None,
             endpoints: vec![
                 crate::sandbox_state::EndpointRuleState {
                     method: "*".to_string(),
-                    path: "/atko-cic/**".to_string(),
+                    path: "/atko-cic/**".into(),
                 },
                 crate::sandbox_state::EndpointRuleState {
                     method: "*".to_string(),
-                    path: "/nolabs-ai/**".to_string(),
+                    path: "/nolabs-ai/**".into(),
                 },
             ],
         }];
@@ -1213,9 +1637,102 @@ mod tests {
             443,
             &caps,
             &allowed,
+            &[],
             &endpoints,
+            false,
         );
         assert!(matches!(result, QueryResult::Allowed { .. }));
+    }
+
+    // #1956: `nono why` must agree with the proxy on encoded separators.
+    #[test]
+    fn test_query_network_endpoint_rules_ambiguous_path_matches_proxy() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        let allowed = vec!["registry.npmjs.org".to_string()];
+        let endpoints_for = |method: &str, path: &str| {
+            vec![crate::sandbox_state::DomainEndpointState {
+                domain: "registry.npmjs.org".to_string(),
+                endpoint_policy: None,
+                endpoints: vec![crate::sandbox_state::EndpointRuleState {
+                    method: method.to_string(),
+                    path: path.into(),
+                }],
+            }]
+        };
+        let query = |endpoints: &[crate::sandbox_state::DomainEndpointState], url: &str| {
+            query_network(url, 443, &caps, &allowed, &[], endpoints, false)
+        };
+        let scoped = "https://registry.npmjs.org/@mozilla%2ffirefox-devtools-mcp";
+
+        // A catch-all rule has no path boundary: allowed, as the proxy does.
+        assert!(matches!(
+            query(&endpoints_for("GET", "/**"), scoped),
+            QueryResult::Allowed { .. }
+        ));
+
+        // A path-specific rule refuses the ambiguous path, as the proxy does,
+        // and the detail names the cause.
+        match query(&endpoints_for("GET", "/@mozilla/**"), scoped) {
+            QueryResult::Denied {
+                reason, details, ..
+            } => {
+                assert_eq!(reason, "endpoint_restricted");
+                assert!(
+                    details.as_deref().is_some_and(|d| d.contains("ambiguous")),
+                    "{details:?}"
+                );
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+        assert!(matches!(
+            query(
+                &endpoints_for("GET", "/@mozilla/**"),
+                "https://registry.npmjs.org/@mozilla/firefox-devtools-mcp"
+            ),
+            QueryResult::Allowed { .. }
+        ));
+    }
+
+    // #1956 review: methods only `*` rules apply to are their own class.
+    #[test]
+    fn test_endpoint_rules_verdict_probes_wildcard_only_methods() {
+        let rule = |method: &str, path: &str| crate::sandbox_state::EndpointRuleState {
+            method: method.to_string(),
+            path: path.into(),
+        };
+
+        // GET is path-sensitive and refuses the ambiguous path, but HEAD and
+        // others fall under `* /**` alone and are allowed.
+        let rules = vec![rule("*", "/**"), rule("GET", "/metadata")];
+        assert_eq!(
+            endpoint_rules_verdict("/a%2fb", &rules),
+            EndpointRulesVerdict::Allowed
+        );
+
+        // No probe method name can collide with a method a rule names.
+        let rules = vec![
+            rule("*", "/**"),
+            rule("NONO-WHY-ANY-OTHER-METHOD", "/metadata"),
+        ];
+        assert_eq!(
+            endpoint_rules_verdict("/a%2fb", &rules),
+            EndpointRulesVerdict::Allowed
+        );
+
+        // Refused for every method class: ambiguity is the cause only where
+        // a rule for the method could have matched.
+        let rules = vec![rule("*", "/repos/**")];
+        assert_eq!(
+            endpoint_rules_verdict("/repos%2fx", &rules),
+            EndpointRulesVerdict::AmbiguousPath
+        );
+        assert_eq!(
+            endpoint_rules_verdict("/other", &rules),
+            EndpointRulesVerdict::NoRuleMatched
+        );
     }
 
     #[test]
@@ -1227,9 +1744,10 @@ mod tests {
         let allowed = vec!["github.com".to_string()];
         let endpoints = vec![crate::sandbox_state::DomainEndpointState {
             domain: "github.com".to_string(),
+            endpoint_policy: None,
             endpoints: vec![crate::sandbox_state::EndpointRuleState {
                 method: "*".to_string(),
-                path: "/atko-cic/**".to_string(),
+                path: "/atko-cic/**".into(),
             }],
         }];
         // Path that does NOT match any rule
@@ -1238,7 +1756,9 @@ mod tests {
             443,
             &caps,
             &allowed,
+            &[],
             &endpoints,
+            false,
         );
         match result {
             QueryResult::Denied {
@@ -1262,6 +1782,142 @@ mod tests {
     }
 
     #[test]
+    fn test_query_network_reports_endpoint_policy_entries() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        let allowed = vec!["github.com".to_string()];
+        let entry: crate::profile::AllowDomainEntry = serde_json::from_value(serde_json::json!({
+            "domain": "github.com",
+            "endpoint_policy": {
+                "approve": [{ "method": "*", "path": "/*/*/**" }],
+                "allow": [{ "method": "GET", "path": "/login" }]
+            }
+        }))
+        .expect("entry");
+        let endpoints = vec![
+            crate::sandbox_state::DomainEndpointState::from_allow_domain(&entry).expect("state"),
+        ];
+        assert!(endpoints[0].endpoint_policy.is_some());
+
+        let result = query_network(
+            "https://github.com/login",
+            443,
+            &caps,
+            &allowed,
+            &[],
+            &endpoints,
+            false,
+        );
+        assert!(matches!(result, QueryResult::Allowed { .. }), "{result:?}");
+
+        // `/*/*/**` needs a third segment, so the default denies this one.
+        match query_network(
+            "https://github.com/torvalds/linux",
+            443,
+            &caps,
+            &allowed,
+            &[],
+            &endpoints,
+            false,
+        ) {
+            QueryResult::Denied { reason, .. } => assert_eq!(reason, "endpoint_restricted"),
+            other => panic!("expected endpoint_restricted, got {other:?}"),
+        }
+
+        let result = query_network(
+            "https://github.com/torvalds/linux/info/refs",
+            443,
+            &caps,
+            &allowed,
+            &[],
+            &endpoints,
+            false,
+        );
+        match result {
+            QueryResult::Denied {
+                reason, details, ..
+            } => {
+                assert_eq!(reason, "endpoint_approval_required");
+                assert!(details.is_some_and(|d| d.contains("needs approval")));
+            }
+            other => panic!("expected endpoint_approval_required, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_query_network_endpoint_policy_matches_enforcement() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        let allowed = vec!["github.com".to_string()];
+        let entry: crate::profile::AllowDomainEntry = serde_json::from_value(serde_json::json!({
+            "domain": "github.com",
+            "endpoint_policy": {
+                "deny": [{ "method": "*", "path": "/acme/secret/**" }],
+                "allow": [{ "method": "*", "path": "/acme/**" }],
+                "default": { "decision": "allow" }
+            }
+        }))
+        .expect("entry");
+        let endpoints = vec![
+            crate::sandbox_state::DomainEndpointState::from_allow_domain(&entry).expect("state"),
+        ];
+        let query = |url: &str| query_network(url, 443, &caps, &allowed, &[], &endpoints, false);
+
+        // A deny rule wins over a matching allow rule.
+        match query("https://github.com/acme/secret/x") {
+            QueryResult::Denied {
+                reason,
+                suggested_flag,
+                ..
+            } => {
+                assert_eq!(reason, "endpoint_restricted");
+                assert_eq!(suggested_flag, None, "an allow flag cannot override deny");
+            }
+            other => panic!("expected endpoint_restricted, got {other:?}"),
+        }
+        // The default allows what no rule matches.
+        assert!(
+            matches!(
+                query("https://github.com/other"),
+                QueryResult::Allowed { .. }
+            ),
+            "default allow must be reported as allowed"
+        );
+    }
+
+    #[test]
+    fn test_query_network_endpoint_policy_without_allow_rules_allows_nothing_outright() {
+        let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
+            port: 0,
+            bind_ports: vec![],
+        });
+        let allowed = vec!["github.com".to_string()];
+        let entry: crate::profile::AllowDomainEntry = serde_json::from_value(serde_json::json!({
+            "domain": "github.com",
+            "endpoint_policy": { "approve": [{ "method": "*", "path": "/**" }] }
+        }))
+        .expect("entry");
+        let endpoints = vec![
+            crate::sandbox_state::DomainEndpointState::from_allow_domain(&entry).expect("state"),
+        ];
+
+        let result = query_network(
+            "https://github.com/torvalds/linux",
+            443,
+            &caps,
+            &allowed,
+            &[],
+            &endpoints,
+            false,
+        );
+        assert!(matches!(result, QueryResult::Denied { .. }), "{result:?}");
+    }
+
+    #[test]
     fn test_query_network_bare_domain_with_endpoint_rules_shows_allowed() {
         let caps = CapabilitySet::new().set_network_mode(nono::NetworkMode::ProxyOnly {
             port: 0,
@@ -1270,13 +1926,14 @@ mod tests {
         let allowed = vec!["github.com".to_string()];
         let endpoints = vec![crate::sandbox_state::DomainEndpointState {
             domain: "github.com".to_string(),
+            endpoint_policy: None,
             endpoints: vec![crate::sandbox_state::EndpointRuleState {
                 method: "*".to_string(),
-                path: "/atko-cic/**".to_string(),
+                path: "/atko-cic/**".into(),
             }],
         }];
         // Bare domain (no path) shows allowed with endpoint rules
-        let result = query_network("github.com", 443, &caps, &allowed, &endpoints);
+        let result = query_network("github.com", 443, &caps, &allowed, &[], &endpoints, false);
         match result {
             QueryResult::Allowed {
                 endpoint_rules,
@@ -1321,11 +1978,11 @@ mod tests {
         let rules = vec![
             crate::sandbox_state::EndpointRuleState {
                 method: "*".to_string(),
-                path: "/atko-cic/**".to_string(),
+                path: "/atko-cic/**".into(),
             },
             crate::sandbox_state::EndpointRuleState {
                 method: "GET".to_string(),
-                path: "/public/*".to_string(),
+                path: "/public/*".into(),
             },
         ];
         assert!(path_matches_endpoint_rules(
@@ -1340,6 +1997,32 @@ mod tests {
     #[test]
     fn test_path_matches_empty_rules_allows_all() {
         assert!(path_matches_endpoint_rules("/any/path", &[]));
+    }
+
+    // Regression test for https://github.com/nolabs-ai/nono/issues/1824:
+    // a single `*` segment must not cross `/` the way `**` does.
+    #[test]
+    fn test_path_matches_endpoint_rules_single_wildcard_rejects_multi_segment() {
+        let rules = vec![crate::sandbox_state::EndpointRuleState {
+            method: "*".to_string(),
+            path: "/repos/*".into(),
+        }];
+        assert!(path_matches_endpoint_rules("/repos/one", &rules));
+        assert!(!path_matches_endpoint_rules("/repos/one/two", &rules));
+        assert!(!path_matches_endpoint_rules("/repos/a/b/c/d", &rules));
+    }
+
+    // Regression test for https://github.com/nolabs-ai/nono/issues/2292:
+    // a rule with a trailing `/` must match the request it names.
+    #[test]
+    fn test_path_matches_endpoint_rules_trailing_slash() {
+        let rules = vec![crate::sandbox_state::EndpointRuleState {
+            method: "*".to_string(),
+            path: "/3322/".into(),
+        }];
+        assert!(path_matches_endpoint_rules("/3322/", &rules));
+        assert!(path_matches_endpoint_rules("/3322", &rules));
+        assert!(!path_matches_endpoint_rules("/3322/extra", &rules));
     }
 
     // suggested_flag_parts: non-existent file directly under $HOME must not widen to ~/

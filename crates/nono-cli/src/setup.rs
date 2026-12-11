@@ -174,20 +174,33 @@ impl SetupRunner {
         }
 
         // Check Landlock support via syscall probe
-        let detected = nono::Sandbox::detect_abi()
-            .map_err(|e| NonoError::Setup(format!(
+        let detected = nono::Sandbox::detect_abi().map_err(|e| {
+            NonoError::Setup(format!(
                 "Landlock is not available: {}\n\n\
                 To enable Landlock:\n\
                   1. Check your kernel config: CONFIG_SECURITY_LANDLOCK=y\n\
                   2. Add to boot params: lsm=landlock,lockdown,yama,integrity,apparmor\n\
                   3. Reboot your system\n\n\
-                See: https://github.com/nolabs-ai/nono/docs/troubleshooting.md#landlock-not-supported",
+                See: https://docs.nono.sh/cli/usage/troubleshooting#linux-landlock-not-supported",
                 e
-            )))?;
+            ))
+        })?;
 
         println!("  * Landlock enabled (syscall probe)");
 
         println!("  * {}", detected);
+        if let Some(kernel) = nono::kernel_abi_version()
+            && kernel > detected.abi as u32
+        {
+            println!(
+                "  * Kernel reports Landlock ABI V{kernel}; this nono build recognises up to {}",
+                detected.version_string()
+            );
+        }
+        println!(
+            "  * Enforcing Landlock {} access rights and scopes",
+            detected.enforced_version_string()
+        );
         println!("  * Available features:");
 
         for feature in detected.feature_names() {

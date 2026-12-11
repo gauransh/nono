@@ -65,7 +65,8 @@
       {
         "group": "Networking",
         "pages": [
-          "cli/features/networking"
+          "cli/features/networking",
+          "cli/features/namespace-isolation"
         ]
       },
       {
@@ -79,7 +80,8 @@
       {
         "group": "Audit",
         "pages": [
-          "cli/features/audit"
+          "cli/features/audit",
+          "cli/features/session-recording"
         ]
       },
       {
@@ -99,6 +101,14 @@
         "group": "Resource Limits",
         "pages": [
           "cli/features/resource-limits"
+        ]
+      },
+      {
+        "group": "Operations",
+        "pages": [
+          "cli/operations/overview",
+          "cli/operations/containers",
+          "cli/operations/kubernetes"
         ]
       },
       {

@@ -10,6 +10,8 @@
 //! until `exec()`. This module carefully prepares all data in the parent (where
 //! allocation is safe) and uses only raw libc calls in the child.
 
+#[cfg(target_os = "linux")]
+mod clone_files;
 pub(crate) mod env_sanitization;
 #[cfg(target_os = "linux")]
 mod supervisor_linux;
@@ -19,6 +21,8 @@ use crate::startup_prompt::{notify_startup_termination_for_child, print_terminal
 use crate::{DETACHED_CWD_PROMPT_RESPONSE_ENV, DETACHED_LAUNCH_ENV, DETACHED_SESSION_ID_ENV};
 use nix::libc;
 use nix::sys::signal::{self, Signal};
+#[cfg(target_os = "linux")]
+use nix::sys::wait::{Id, waitid};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, fork};
 use nono::supervisor::{ApprovalDecision, AuditEntry, SupervisorMessage, SupervisorResponse};
@@ -122,6 +126,13 @@ fn offer_profile_save_for_child(
     }
 
     crate::profile_save_runtime::offer_save_run_profile(offer)
+}
+
+fn preserve_child_exit_after_profile_save(result: Result<()>, child_exit_code: i32) -> i32 {
+    if let Err(error) = result {
+        crate::output::print_profile_save_failure(&error, child_exit_code);
+    }
+    child_exit_code
 }
 
 /// Linux procfs context for resolving child-relative procfs paths in the supervisor.
@@ -238,11 +249,19 @@ impl SeccompPolicy {
         self.proxy_fallback || self.af_unix_mediation
     }
 
-    /// Whether the child must be made dumpable so the supervisor can use
-    /// `pidfd_getfd` to steal the network notify fd.
+    /// Whether the child must remain dumpable for the supervisor to read
+    /// syscall arguments through procfs during notification mediation.
     pub fn child_requires_dumpable(self) -> bool {
         self.needs_openat_notify() || self.needs_network_notify()
     }
+}
+
+/// Whether the child must be launched through the raw-clone bootstrap:
+/// network notifications need its listener handoff, and namespace isolation
+/// needs its synchronized parent/child id-map step.
+#[cfg(target_os = "linux")]
+fn uses_clone_bootstrap(config: &ExecConfig<'_>) -> bool {
+    config.seccomp_policy.needs_network_notify() || config.namespaces.is_some()
 }
 
 /// Configuration for command execution.
@@ -286,6 +305,7 @@ pub struct ExecConfig<'a> {
     /// Optional startup timeout for known interactive CLIs that were launched
     /// without their recommended built-in profile.
     pub startup_timeout: Option<StartupTimeoutConfig<'a>>,
+    pub show_approval_view: bool,
     /// Seccomp-notify policy for this session. Controls which notify fds are
     /// installed in the child and how the supervisor handles their events.
     #[cfg(target_os = "linux")]
@@ -293,19 +313,35 @@ pub struct ExecConfig<'a> {
     /// Linux network enforcement backend for this session.
     #[cfg(target_os = "linux")]
     pub sandbox_policy: crate::profile::LinuxSandboxPolicy,
+    /// Opt-in namespace isolation (NEP-0004). When set, the child is launched
+    /// through the raw-clone bootstrap, which enters these namespaces before
+    /// Landlock and seccomp apply. Partial application is fatal.
+    #[cfg(target_os = "linux")]
+    pub namespaces: Option<nono::NamespaceSpec>,
+    /// Mount masks applied in the child's new mount namespace, after the id
+    /// maps are written and before Landlock. Present exactly when
+    /// `namespaces` requests a mount namespace.
+    #[cfg(target_os = "linux")]
+    pub mount_mask: Option<&'a nono::PreparedMountMask>,
+    /// Command-scoped proxies, bridged into the session network namespace for mediated commands.
+    #[cfg(target_os = "linux")]
+    pub scoped_proxy_handles: &'a [nono_proxy::server::ProxyHandle],
     /// Allow-list of environment variable names. When set, only variables
-    /// matching an exact name or prefix pattern (e.g. `"AWS_*"`) are
+    /// matching a glob pattern (e.g. `"AWS_*"`, `"*_TOKEN"`, `"*SECRET*"`) are
     /// passed to the child. Nono-injected credentials always bypass this.
     pub allowed_env_vars: Option<Vec<String>>,
-    /// Deny-list of environment variable names. Variables matching an exact
-    /// name or prefix pattern (e.g. `"GITHUB_*"`) are stripped even if they
-    /// also appear in `allowed_env_vars`. Nono-injected credentials bypass this.
+    /// Deny-list of environment variable names. Variables matching a glob
+    /// pattern (e.g. `"GITHUB_*"`, `"*_TOKEN"`) are stripped even if they
+    /// also match `allowed_env_vars`. Nono-injected credentials bypass this.
     pub denied_env_vars: Option<Vec<String>>,
+    /// When true, `allowed_env_vars`/`denied_env_vars` patterns are matched
+    /// case-insensitively.
+    pub case_insensitive_env_vars: bool,
     /// Static environment variables (`environment.set_vars`) injected after host
     /// env filtering and before `env_vars` (credentials/proxy/hooks). Values are
     /// already variable-expanded. Bypasses allow/deny filtering by design.
     pub set_vars: Vec<(String, String)>,
-    /// Prepared tool-sandbox runtime. When present, the outer child gets shims on PATH
+    /// Prepared command-mediation runtime. When present, the session sandbox gets shims on PATH
     /// and an additional Linux execute-only Landlock gate.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub tool_sandbox_runtime: Option<&'a crate::tool_sandbox::PreparedToolSandboxRuntime>,
@@ -328,16 +364,32 @@ pub struct StartupTimeoutConfig<'a> {
 /// `NONO_SUPERVISOR_PATH`). The parent runs an IPC event loop that handles
 /// capability expansion requests and URL open delegations.
 pub struct SupervisorConfig<'a> {
+    pub session_socket_auth: bool,
     /// Protected nono state roots that must never be granted dynamically.
     pub protected_roots: &'a [std::path::PathBuf],
+    /// The session's resolved deny paths (deny groups and profile
+    /// `filesystem.deny`, after `bypass_protection`), each also in canonical
+    /// form. No approval may grant access at or beneath one of them.
+    pub deny_paths: &'a [std::path::PathBuf],
     /// Backend for approval decisions (terminal prompt, webhook, policy engine)
     pub approval_backend: &'a dyn ApprovalBackend,
+    /// The same backend as `approval_backend`, present only when it may decide
+    /// several requests at once. The Linux supervisor then decides file-open
+    /// approvals on worker threads, so one slow decision does not stall every
+    /// other trapped open in the sandbox.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub concurrent_approval_backend: Option<Arc<dyn ApprovalBackend>>,
     /// Session identifier used for audit correlation.
     pub session_id: &'a str,
+    pub(crate) remote_control: Option<&'a crate::platform_session_control::SessionControl>,
     /// Whether the launching terminal should be attached immediately.
     pub attach_initial_client: bool,
     /// Configured in-band PTY detach sequence.
     pub detach_sequence: Option<&'a [u8]>,
+    /// The session's write policy, used to strip sandbox-writable PATH
+    /// entries before the unsandboxed browser-open helper resolves
+    /// `open`/`xdg-open` by bare name.
+    pub caps: &'a CapabilitySet,
     /// Allowed URL origins for supervisor-delegated browser opens (from profile).
     /// Empty means no URLs are allowed.
     pub open_url_origins: &'a [String],
@@ -347,7 +399,11 @@ pub struct SupervisorConfig<'a> {
     pub audit_recorder: Option<Arc<Mutex<crate::audit_integrity::AuditRecorder>>>,
     /// Optional in-memory network/IPC audit events persisted into session metadata.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub network_audit_events: Option<&'a Mutex<Vec<nono::undo::NetworkAuditEvent>>>,
+    pub network_audit_events: Option<&'a Mutex<Vec<nono_proxy::audit::BufferedAuditEvent>>>,
+    /// Running proxy handle, used to snapshot network denial events for the
+    /// diagnostic footer. Read-only here: session finalization performs the
+    /// destructive drain that feeds the persistent audit record.
+    pub proxy_handle: Option<&'a nono_proxy::server::ProxyHandle>,
     /// Redaction policy for command context in diagnostics.
     pub redaction_policy: &'a nono::ScrubPolicy,
     /// Whether direct LaunchServices opening is enabled for this session.
@@ -365,10 +421,15 @@ pub struct SupervisorConfig<'a> {
     /// Inclusive bind port ranges allowed for seccomp proxy-only fallback.
     #[cfg(target_os = "linux")]
     pub proxy_bind_port_ranges: Vec<(u16, u16)>,
-    /// Pathname AF_UNIX socket grants allowed for seccomp proxy-only fallback.
+    /// Budget for recording denied network syscalls individually.
+    #[cfg(target_os = "linux")]
+    pub network_denial_audit: crate::profile::NetworkDenialAuditLimits,
+    /// Pathname AF_UNIX socket grants enforced by the seccomp supervisor when
+    /// `linux.af_unix_mediation = "pathname"` is enabled. Unused in proxy-only
+    /// mode without that opt-in, where AF_UNIX passes through (issue #1901).
     #[cfg(target_os = "linux")]
     pub unix_socket_allowlist: &'a [nono::UnixSocketCapability],
-    /// Prepared tool-sandbox runtime listener for command-policy shim requests.
+    /// Prepared command-mediation runtime listener for command-policy shim requests.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub tool_sandbox_runtime: Option<&'a crate::tool_sandbox::PreparedToolSandboxRuntime>,
 }
@@ -397,6 +458,7 @@ pub fn execute_direct(config: &ExecConfig<'_>) -> Result<()> {
 
     const BLOCKED_EXTRA: &[&str] = &[
         "NONO_CAP_FILE",
+        crate::cli::NO_APPROVAL_VIEW_ENV,
         DETACHED_LAUNCH_ENV,
         DETACHED_SESSION_ID_ENV,
         DETACHED_CWD_PROMPT_RESPONSE_ENV,
@@ -411,6 +473,7 @@ pub fn execute_direct(config: &ExecConfig<'_>) -> Result<()> {
             BLOCKED_EXTRA,
             config.denied_env_vars.as_deref(),
             config.allowed_env_vars.as_deref(),
+            config.case_insensitive_env_vars,
         )
     });
 
@@ -421,6 +484,7 @@ pub fn execute_direct(config: &ExecConfig<'_>) -> Result<()> {
             BLOCKED_EXTRA,
             config.denied_env_vars.as_deref(),
             config.allowed_env_vars.as_deref(),
+            config.case_insensitive_env_vars,
         ) {
             continue;
         }
@@ -464,18 +528,22 @@ pub fn execute_direct(config: &ExecConfig<'_>) -> Result<()> {
 ///
 /// # Sandbox Application in Child
 ///
-/// The child calls `Sandbox::apply_auto()` after fork, which allocates memory (generating
-/// Seatbelt profile strings on macOS, opening Landlock PathFds on Linux). This is safe
-/// because we validate threading context before fork — known-safe thread contexts
-/// (keyring workers, crypto pool) are idle and not holding allocator locks.
+/// Linux network-notification sessions use a short `CLONE_FILES` bootstrap.
+/// The parent prepares the kernel ruleset against the known child's procfs
+/// entries; the child installs a single, optionally combined notification
+/// filter, detaches its descriptor table, and applies the ruleset before exec.
+/// That child path uses no allocator or locks, including on failure.
+/// Other sessions retain the fork path, whose allocating sandbox setup relies
+/// on the threading-context validation below.
 ///
 /// # Process Flow
 ///
 /// 1. Prepare all data for exec in parent (CString conversion)
 /// 2. Verify threading context allows fork
-/// 3. Fork into parent and child
-/// 4. Child: apply Landlock, install seccomp-notify, close inherited FDs, exec
-/// 5. Parent: apply PR_SET_DUMPABLE(0) + PT_DENY_ATTACH, receive seccomp fd, run supervisor loop
+/// 3. Fork, or raw clone for Linux network notifications
+/// 4. Harden parent and complete any listener handoff before running untrusted code
+/// 5. Child: apply restrictions, close inherited FDs in its private table, exec
+/// 6. Parent: run the existing supervisor loop
 ///
 /// When a PTY pair is provided, the child runs behind the PTY proxy so the
 /// parent can capture terminal output for diagnostics while the child still sees
@@ -526,6 +594,9 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     on_fork: Option<&mut dyn FnMut(u32)>,
     pty_pair: Option<crate::pty_proxy::PtyPair>,
     pty_session_id: Option<&str>,
+    // Session terminal capture (NEP-0010), started before fork so a required
+    // recording that cannot start never runs the agent.
+    terminal_capture: Option<crate::terminal_capture::TerminalCapture>,
     // Write fd of the resource cgroup's `cgroup.procs`. The forked child attaches
     // itself through it before sandboxing or exec'ing. None off Linux.
     resource_procs_fd: Option<std::os::fd::RawFd>,
@@ -573,7 +644,17 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     let needs_child_ipc = supervisor.is_some();
 
     let socket_pair = if needs_child_ipc {
-        Some(SupervisorSocket::pair()?)
+        let pair = SupervisorSocket::pair()?;
+        #[cfg(target_os = "linux")]
+        let pair = if uses_clone_bootstrap(config) {
+            (
+                clone_files::promote_supervisor_socket(pair.0)?,
+                clone_files::promote_supervisor_socket(pair.1)?,
+            )
+        } else {
+            pair
+        };
+        Some(pair)
     } else {
         None
     };
@@ -588,6 +669,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     const BLOCKED_EXTRA: &[&str] = &[
         "NONO_CAP_FILE",
         "NONO_SUPERVISOR_PATH",
+        crate::cli::NO_APPROVAL_VIEW_ENV,
         DETACHED_LAUNCH_ENV,
         DETACHED_SESSION_ID_ENV,
         DETACHED_CWD_PROMPT_RESPONSE_ENV,
@@ -600,6 +682,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             BLOCKED_EXTRA,
             config.denied_env_vars.as_deref(),
             config.allowed_env_vars.as_deref(),
+            config.case_insensitive_env_vars,
         )
     });
 
@@ -612,6 +695,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 BLOCKED_EXTRA,
                 config.denied_env_vars.as_deref(),
                 config.allowed_env_vars.as_deref(),
+                config.case_insensitive_env_vars,
             ) {
                 continue;
             }
@@ -685,7 +769,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                             env_c.push(cstr);
                         }
                         // Respect any PATH already built for the child, including
-                        // Tool Sandbox  and profile environment filtering.
+                        // Command-sandbox and profile environment filtering.
                         let current_path = env_c
                             .iter()
                             .find_map(|entry| {
@@ -711,7 +795,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                         && let Some(shim) = create_open_shim(&nono_exe, &socket_path)
                     {
                         // Respect any PATH already built for the child, including
-                        // tool-sandbox and profile environment filtering.
+                        // Command-sandbox and profile environment filtering.
                         let current_path = env_c
                             .iter()
                             .find_map(|entry| {
@@ -743,6 +827,29 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _keep_browser_shim_alive = browser_shim;
+
+    // Resolve the keepalive tree to stable descriptors before the child can
+    // execute. This does not spawn a thread; the timer starts in the parent
+    // arm after fork().
+    let prepared_temp_keepalive = {
+        let mut keepalive_paths: Vec<PathBuf> = Vec::new();
+        if config.cap_file != Path::new("/dev/null") {
+            keepalive_paths.push(config.cap_file.to_path_buf());
+        }
+        if let Some((_, dir)) = url_listener.as_ref() {
+            keepalive_paths.push(dir.path().to_path_buf());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(shim) = _keep_browser_shim_alive.as_ref() {
+            keepalive_paths.push(shim.dir.path().to_path_buf());
+        }
+        if let Some(runtime) = config.tool_sandbox_runtime
+            && let Some(dir) = runtime.runtime_dir()
+        {
+            keepalive_paths.push(dir.to_path_buf());
+        }
+        crate::temp_keepalive::TempKeepalive::prepare(keepalive_paths)
+    };
 
     // Diagnostic-only: stamp the parent's CLOCK_MONOTONIC nanos into the child's
     // env when TOOL_SANDBOX_PROFILE_HOTPATH is active. The shim reads it at run_shim() entry
@@ -831,7 +938,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     // required.
 
     // Become a child-subreaper whenever the supervisor may need to read a
-    // descendant's /proc/<pid>/mem: tool-sandbox command mediation
+    // descendant's /proc/<pid>/mem: command mediation
     // (`tool_sandbox_runtime`) or seccomp-notify mediation of network/AF_UNIX/
     // openat (`child_requires_dumpable`). That read is ancestry-gated by
     // ptrace_may_access under Yama ptrace_scope=1, so a descendant that
@@ -851,6 +958,11 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     // PTY pair is prepared by the caller so sessions can be detached and
     // reattached independently of capability elevation.
     let pty_slave_fd = pty_pair.as_ref().map(|p| p.slave.as_raw_fd());
+    let isolate_headless_process_group = pty_slave_fd.is_none()
+        && supervisor.is_some_and(|config| config.remote_control.is_some())
+        && !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && !std::io::IsTerminal::is_terminal(&std::io::stdout())
+        && !std::io::IsTerminal::is_terminal(&std::io::stderr());
 
     // Compute child's FD keep list: PTY slave (if elevation) + supervisor socket fd
     let mut child_keep_fds: Vec<i32> = Vec::new();
@@ -867,9 +979,64 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
     // Clear any stale forwarding target before forking.
     clear_signal_forwarding_target();
 
-    // SAFETY: fork() is safe here because we validated threading context.
-    // Child will call Sandbox::apply_auto() which allocates, but this is safe
-    // because the child is single-threaded (validated above).
+    // Serialize notification listener ownership, including destruction, across
+    // shared-table bootstraps. Ordinary proxy I/O threads remain concurrent.
+    #[cfg(target_os = "linux")]
+    let _listener_ownership_guard =
+        if config.seccomp_policy.child_requires_dumpable() || config.namespaces.is_some() {
+            Some(clone_files::lock_listener_ownership()?)
+        } else {
+            None
+        };
+    #[cfg(target_os = "linux")]
+    let mut clone_bootstrap = if uses_clone_bootstrap(config) {
+        if config.seccomp_policy.needs_network_notify()
+            && !supervisor.is_some_and(|sup| sup.seccomp_policy == config.seccomp_policy)
+        {
+            return Err(NonoError::SandboxInit(
+                "Network notifications require a supervisor with matching notification policy"
+                    .into(),
+            ));
+        }
+        let mut caps = config.caps.clone();
+        caps.widen_procfs_self_to_proc();
+        if let Some(ref path) = url_listener_socket_path {
+            caps.add_unix_socket(UnixSocketCapability::new_file(
+                path,
+                UnixSocketMode::Connect,
+            )?);
+        }
+        Some(clone_files::spawn(
+            config,
+            clone_files::Command {
+                program: &program_c,
+                argv: &argv_ptrs,
+                envp: &envp_ptrs,
+                cwd: &current_dir_c,
+                supervisor_fd: child_sock_fd,
+                pty_slave: pty_slave_fd,
+                isolate_process_group: isolate_headless_process_group,
+                resource_procs: resource_procs_fd,
+                #[cfg(test)]
+                fault: clone_files::Fault::None,
+            },
+            &caps,
+            Sandbox::detect_abi()?,
+        )?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let fork_result = if let Some(ref bootstrap) = clone_bootstrap {
+        Ok(ForkResult::Parent {
+            child: bootstrap.child,
+        })
+    } else {
+        // SAFETY: legacy path's threading context was checked above.
+        unsafe { fork() }
+    };
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: legacy path's threading context was checked above.
     let fork_result = unsafe { fork() };
 
     match fork_result {
@@ -942,6 +1109,9 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             // SAFETY: We are in the child after fork, slave_fd is valid.
             if let Some(slave_fd) = pty_slave_fd {
                 unsafe { crate::pty_proxy::setup_child_pty(slave_fd) };
+            } else if isolate_headless_process_group && unsafe { libc::setpgid(0, 0) } < 0 {
+                // In the child before sandboxing, with no resources to unwind.
+                unsafe { libc::_exit(126) };
             }
 
             // Resource cgroup self-attach: before sandboxing or exec'ing, the child
@@ -972,7 +1142,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             let chdir_before_sandbox = false;
 
             if chdir_before_sandbox {
-                // tool-sandbox must preserve the shim's original cwd without turning it
+                // Command mediation must preserve the shim's original cwd without turning it
                 // into an outer-session filesystem grant. Landlock still
                 // mediates later file access after the sandbox is applied.
                 // SAFETY: `current_dir_c` was prepared before fork and remains
@@ -1004,7 +1174,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     && let Err(e) = tool_sandbox_runtime.apply_outer_exec_gate()
                 {
                     let detail = format!(
-                        "nono: failed to apply tool-sandbox outer exec gate in supervised child: {}\n",
+                        "nono: failed to apply the command-mediation execute gate to the session sandbox: {}\n",
                         e
                     );
                     let msg = detail.as_bytes();
@@ -1147,135 +1317,8 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     }
                 }
 
-                // If the parent determined that network seccomp-notify is
-                // needed, install exactly one connect/bind notify filter and
-                // tell the parent its fd number.
-                //
-                // Ordering is critical: the filter is installed AFTER the
-                // notify fd number is sent to the parent. This means no
-                // fd-based exemption is needed in the filter — the filter is
-                // a pure allowlist. The parent uses pidfd_getfd to acquire
-                // the fd from this process after reading the number.
-                //
-                // The notify fd is kept alive in `proxy_notify_fd_keep` past
-                // close_inherited_fds so the parent can call pidfd_getfd
-                // before the fd is closed. It is O_CLOEXEC and closes at exec.
-                let install_network_notify = config.seccomp_policy.needs_network_notify();
-                let mut proxy_notify_fd_keep: Option<std::os::fd::OwnedFd> = None;
-                if install_network_notify && nono::sandbox::is_wsl2() {
-                    let msg =
-                        b"nono: WSL2 detected, seccomp network notify required but unavailable\n";
-                    unsafe {
-                        libc::write(
-                            libc::STDERR_FILENO,
-                            msg.as_ptr().cast::<libc::c_void>(),
-                            msg.len(),
-                        );
-                        libc::_exit(126);
-                    }
-                } else if install_network_notify && let Some(fd) = child_sock_fd {
-                    let notify_result = if config.seccomp_policy.proxy_fallback {
-                        let has_bind = match effective_caps.network_mode() {
-                            nono::NetworkMode::ProxyOnly { bind_ports, .. } => {
-                                !bind_ports.is_empty()
-                            }
-                            _ => false,
-                        };
-                        nono::sandbox::install_seccomp_proxy_filter(has_bind)
-                    } else {
-                        nono::sandbox::install_seccomp_af_unix_filter()
-                    };
-
-                    match notify_result {
-                        Ok(proxy_notify_fd) => {
-                            // Write the raw fd number via write() — not intercepted
-                            // by the BPF filter (which only traps connect/bind/send*).
-                            // The parent reads this number and calls pidfd_getfd.
-                            let fd_num = proxy_notify_fd.as_raw_fd();
-                            let fd_bytes = fd_num.to_ne_bytes();
-                            let written = loop {
-                                // SAFETY: fd is a valid socket fd; fd_bytes is
-                                // a valid 4-byte buffer.
-                                let n = unsafe {
-                                    libc::write(
-                                        fd,
-                                        fd_bytes.as_ptr().cast::<libc::c_void>(),
-                                        fd_bytes.len(),
-                                    )
-                                };
-                                if n < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
-                                    continue;
-                                }
-                                break n;
-                            };
-                            if written < 0 {
-                                let detail = format!(
-                                    "nono: failed to write proxy seccomp notify fd number: {}\n",
-                                    std::io::Error::last_os_error()
-                                );
-                                let msg = detail.as_bytes();
-                                unsafe {
-                                    libc::write(
-                                        libc::STDERR_FILENO,
-                                        msg.as_ptr().cast::<libc::c_void>(),
-                                        msg.len(),
-                                    );
-                                    libc::_exit(126);
-                                }
-                            }
-                            // Block until the parent acks that it has called
-                            // pidfd_getfd. This prevents exec (and O_CLOEXEC
-                            // closing the notify fd) before the parent acquires
-                            // its own copy. read() is not trapped by the BPF
-                            // filter (only connect/bind/send* are), so this
-                            // does not deadlock. Loop on EINTR so a signal
-                            // cannot cause the child to proceed prematurely.
-                            let mut ack = [0u8; 1];
-                            loop {
-                                // SAFETY: fd is a valid socket fd; ack is a
-                                // valid 1-byte buffer.
-                                let n = unsafe {
-                                    libc::read(fd, ack.as_mut_ptr().cast::<libc::c_void>(), 1)
-                                };
-                                if n < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
-                                    continue;
-                                }
-                                break;
-                            }
-                            // Keep alive past close_inherited_fds so the parent
-                            // can call pidfd_getfd. O_CLOEXEC closes it at exec.
-                            proxy_notify_fd_keep = Some(proxy_notify_fd);
-                        }
-                        Err(e) => {
-                            let detail =
-                                format!("nono: seccomp proxy filter not available: {}\n", e);
-                            let msg = detail.as_bytes();
-                            unsafe {
-                                libc::write(
-                                    libc::STDERR_FILENO,
-                                    msg.as_ptr().cast::<libc::c_void>(),
-                                    msg.len(),
-                                );
-                                libc::_exit(126);
-                            }
-                        }
-                    }
-                } else if install_network_notify {
-                    let msg =
-                        b"nono: seccomp network notify required but supervisor socket is unavailable\n";
-                    unsafe {
-                        libc::write(
-                            libc::STDERR_FILENO,
-                            msg.as_ptr().cast::<libc::c_void>(),
-                            msg.len(),
-                        );
-                        libc::_exit(126);
-                    }
-                }
-                if let Some(ref pnf) = proxy_notify_fd_keep {
-                    child_keep_fds.push(pnf.as_raw_fd());
-                }
-
+                // Network notification sessions take the allocation-free
+                // CLONE_FILES path and never enter this legacy fork child.
                 if !config.seccomp_policy.child_requires_dumpable() {
                     use nix::sys::prctl;
 
@@ -1353,8 +1396,29 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     session_id,
                     attach_initial_client,
                     detach_sequence,
+                    config.show_approval_view,
                 ) {
-                    Ok(proxy) => Some(proxy),
+                    Ok(mut proxy) => {
+                        if let Some(mut capture) = terminal_capture {
+                            // The recorder's threads start only now, in the
+                            // parent: the fork above needs a single-threaded
+                            // process (ThreadingContext::Strict).
+                            match capture.activate() {
+                                Ok(()) => proxy.set_capture(capture),
+                                Err(e) if capture.is_required() => {
+                                    let _ = signal::kill(child, Signal::SIGKILL);
+                                    let _ = waitpid(child, None);
+                                    return Err(NonoError::SandboxInit(format!(
+                                        "required session recording cannot start: {e}"
+                                    )));
+                                }
+                                Err(e) => eprintln!(
+                                    "[nono] Warning: session recording is off for this session: {e}"
+                                ),
+                            }
+                        }
+                        Some(proxy)
+                    }
                     Err(e) => {
                         let _ = signal::kill(child, Signal::SIGKILL);
                         let _ = waitpid(child, None);
@@ -1419,8 +1483,9 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             // notify fd from the child. If the child cannot provide it, this is
             // a sandbox initialisation failure rather than a degraded mode.
             #[cfg(target_os = "linux")]
-            let seccomp_notify_fd: Option<OwnedFd> = if config.seccomp_policy.needs_openat_notify()
-            {
+            let seccomp_notify_fd: Option<OwnedFd> = if clone_bootstrap.is_some() {
+                None
+            } else if config.seccomp_policy.needs_openat_notify() {
                 if let Some(ref sup_sock) = supervisor_sock {
                     match sup_sock.recv_fd() {
                         Ok(fd) => {
@@ -1448,79 +1513,98 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 None
             };
 
-            // On Linux: if the parent determined seccomp proxy fallback is needed,
-            // receive the proxy notify fd number from the child and acquire the
-            // fd via pidfd_getfd. The child writes the raw fd number via write()
-            // rather than SCM_RIGHTS so the AF_UNIX BPF filter (installed after
-            // the write) cannot intercept it.
             #[cfg(target_os = "linux")]
-            let proxy_notify_fd: Option<OwnedFd> = if config.seccomp_policy.needs_network_notify() {
-                if let Some(ref sup_sock) = supervisor_sock {
-                    match sup_sock.recv_raw_fd_number() {
-                        Ok(child_fd_num) => {
-                            let result = acquire_fd_from_child(child, child_fd_num);
-                            // Always ack so the child's blocking read unblocks
-                            // and exec can proceed (O_CLOEXEC closes the fd at
-                            // exec, which is safe only after pidfd_getfd ran).
-                            // Loop on EINTR so a signal cannot silently drop
-                            // the ack and leave the child blocked forever.
-                            let ack = [1u8];
-                            loop {
-                                // SAFETY: sup_sock fd is valid; ack is a
-                                // valid 1-byte buffer.
-                                let n = unsafe {
-                                    libc::write(
-                                        sup_sock.as_raw_fd(),
-                                        ack.as_ptr().cast::<libc::c_void>(),
-                                        1,
-                                    )
-                                };
-                                if n < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
-                                    continue;
-                                }
-                                break;
-                            }
-                            match result {
-                                Ok(fd) => {
-                                    debug!(
-                                        "Acquired proxy seccomp notify fd from child via pidfd_getfd"
-                                    );
-                                    Some(fd)
-                                }
-                                Err(e) => {
-                                    let _ = signal::kill(child, Signal::SIGKILL);
-                                    let _ = waitpid(child, None);
-                                    return Err(NonoError::SandboxInit(format!(
-                                        "Failed to acquire required network seccomp notify fd from child: {}",
-                                        e
-                                    )));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = signal::kill(child, Signal::SIGKILL);
-                            let _ = waitpid(child, None);
-                            return Err(NonoError::SandboxInit(format!(
-                                "Failed to receive required network seccomp notify fd number from child: {}",
-                                e
-                            )));
-                        }
-                    }
-                } else {
+            let proxy_notify_fd: Option<OwnedFd> = clone_bootstrap
+                .as_mut()
+                .and_then(|bootstrap| bootstrap.network.take());
+
+            // Namespace isolation proxy bridge: serve the listener the child
+            // created inside its network namespace with the session proxy.
+            // Failing to attach it is fatal; the child would have no egress
+            // path and the profile asked for proxied egress.
+            #[cfg(target_os = "linux")]
+            if let Some(bridge) = clone_bootstrap
+                .as_mut()
+                .and_then(|bootstrap| bootstrap.bridge.take())
+            {
+                let attached = supervisor
+                    .and_then(|sup| sup.proxy_handle)
+                    .ok_or_else(|| {
+                        NonoError::SandboxInit(
+                            "namespace isolation bridge requires a running proxy".to_string(),
+                        )
+                    })
+                    .and_then(|handle| {
+                        handle
+                            .add_listener(std::net::TcpListener::from(bridge))
+                            .map_err(|e| {
+                                NonoError::SandboxInit(format!(
+                                    "cannot attach namespace isolation bridge to proxy: {e}"
+                                ))
+                            })
+                    });
+                if let Err(error) = attached {
                     let _ = signal::kill(child, Signal::SIGKILL);
                     let _ = waitpid(child, None);
-                    return Err(NonoError::SandboxInit(
-                        "Network seccomp notify is required but no supervisor socket was created"
-                            .to_string(),
-                    ));
+                    return Err(error);
                 }
-            } else {
-                None
+            }
+
+            // Mediated commands join the session network namespace and reach their scoped proxies there.
+            #[cfg(target_os = "linux")]
+            if let Some(bootstrap) = clone_bootstrap.as_mut() {
+                let attached = std::mem::take(&mut bootstrap.scoped_bridges)
+                    .into_iter()
+                    .zip(config.scoped_proxy_handles)
+                    .try_for_each(|(bridge, handle)| {
+                        handle
+                            .add_listener(std::net::TcpListener::from(bridge))
+                            .map_err(|e| {
+                                NonoError::SandboxInit(format!(
+                                    "cannot attach command proxy bridge to proxy: {e}"
+                                ))
+                            })
+                    })
+                    .and_then(|()| {
+                        match (bootstrap.session_netns.take(), config.tool_sandbox_runtime) {
+                            (Some((user, net)), Some(runtime)) => {
+                                runtime.set_session_netns(user, net)
+                            }
+                            _ => Ok(()),
+                        }
+                    });
+                if let Err(error) = attached {
+                    let _ = signal::kill(child, Signal::SIGKILL);
+                    let _ = waitpid(child, None);
+                    return Err(error);
+                }
+            }
+
+            // Mount masks are mounts on host dentries; the host removing or
+            // replacing one detaches the mask. Watch for that for the whole
+            // session and terminate the sandbox rather than let it reach the
+            // new host endpoint.
+            #[cfg(target_os = "linux")]
+            let _mount_watch = match clone_bootstrap
+                .as_mut()
+                .and_then(|bootstrap| bootstrap.mount_watch.take())
+                .map(spawn_mount_watch)
+                .transpose()
+            {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let _ = signal::kill(child, Signal::SIGKILL);
+                    let _ = waitpid(child, None);
+                    return Err(error);
+                }
             };
 
             // Set up signal forwarding.
             setup_signal_forwarding(child, pty_proxy.as_ref().map(|p| p.poll_fds().0));
             let _signal_forwarding_guard = SignalForwardingGuard;
+            let session_check_in = supervisor
+                .and_then(|config| config.remote_control)
+                .and_then(crate::platform_session_control::SessionControl::start);
 
             // NOTE: peer_pid() is NOT called here. For socketpair() created
             // before fork, LOCAL_PEERPID/SO_PEERCRED return the parent's own PID
@@ -1537,7 +1621,13 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     .and_then(|c| std::path::Path::new(c).file_name())
                     .and_then(|n| n.to_str())
                     .map(str::to_string);
-                crate::sandbox_log::SandboxLogCollector::start(child.as_raw(), command_name)
+                crate::sandbox_log::SandboxLogCollector::start(
+                    child.as_raw(),
+                    command_name,
+                    config
+                        .tool_sandbox_runtime
+                        .map(crate::tool_sandbox::PreparedToolSandboxRuntime::mediated_pids),
+                )
             } else {
                 None
             };
@@ -1562,6 +1652,17 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             };
 
             let mut killed_by_timeout = false;
+
+            // Off-thread prompts wait for the supervisor loop below to pause
+            // the relay while it runs; see `service_off_thread_prompts`.
+            let relay_registration = pty_proxy
+                .is_some()
+                .then(crate::relay_prompt_gate::register_relay);
+
+            // Start the timer only in the parent after fork(), then stop and
+            // join it before the session's temp artifacts are torn down.
+            let _temp_keepalive = prepared_temp_keepalive.start();
+
             let (status, denials, ipc_denials, url_denials) =
                 if let (Some(sup_cfg), Some(mut sup_sock)) = (supervisor, supervisor_sock) {
                     #[cfg(target_os = "linux")]
@@ -1605,6 +1706,9 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     (status, Vec::new(), Vec::new(), Vec::new())
                 };
 
+            drop(session_check_in);
+            drop(relay_registration);
+
             // Close the attach listener immediately so no new attach
             // connections can sneak in during teardown.  Without this,
             // the kernel keeps accepting connections into the listen
@@ -1616,6 +1720,35 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 p.shutdown_attach_listener();
                 p.release_terminal_for_prompt();
             }
+            if let Some(notice) = supervisor
+                .and_then(|config| config.remote_control)
+                .and_then(crate::platform_session_control::SessionControl::applied_stop_notice)
+            {
+                print_terminal_safe_stderr(&notice);
+            }
+
+            // Close the recording before the audit log records the session
+            // end, so every chunk record precedes `session_ended`.
+            let capture_summary = pty_proxy
+                .as_mut()
+                .and_then(|p| p.finish_capture(capture_exit_status(&status)));
+            if let Some(summary) = capture_summary.as_ref() {
+                info!(
+                    "Terminal recording closed: {} events, {} chunks, {} bytes raw, {} stored, \
+                     {} credential redactions, {} suppressed inputs, {} lost, truncated: {}, \
+                     unmatched credentials: {:?}",
+                    summary.events,
+                    summary.writer.chunks,
+                    summary.writer.raw_bytes,
+                    summary.writer.stored_bytes,
+                    summary.writer.redactions,
+                    summary.writer.suppressed_inputs,
+                    summary.writer.lost_events,
+                    summary.writer.truncated,
+                    summary.unmatched_credentials,
+                );
+            }
+            let capture_failed = capture_summary.as_ref().and_then(|s| s.fatal.clone());
 
             let exit_code = match status {
                 WaitStatus::Exited(_, code) => {
@@ -1637,6 +1770,18 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     warn!("Unexpected wait status: {:?}", other);
                     1
                 }
+            };
+
+            // A required recording that failed fails the exit, whatever the
+            // agent's own status was (NEP-0010: fail closed).
+            let exit_code = match capture_failed {
+                Some(reason) => {
+                    print_terminal_safe_stderr(&format!(
+                        "[nono] Required session recording is incomplete: {reason}"
+                    ));
+                    crate::terminal_capture::RECORDING_FAILED_EXIT_CODE
+                }
+                None => exit_code,
             };
 
             // Let the caller explain this specific exit (e.g. the resource cgroup
@@ -1680,19 +1825,25 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
             };
 
             #[cfg(target_os = "macos")]
-            let sandbox_violations = if supervisor.is_some() {
+            let collected_violations = if supervisor.is_some() {
                 let include_historical_sandbox_log =
                     exit_code != 0 || !denials.is_empty() || error_observation.has_findings();
                 match sandbox_log_collector {
                     Some(collector) if include_historical_sandbox_log => collector.finish(),
                     Some(collector) => collector.finish_realtime_only(),
-                    None => Vec::new(),
+                    None => crate::sandbox_log::CollectedViolations::default(),
                 }
             } else {
-                Vec::new()
+                crate::sandbox_log::CollectedViolations::default()
             };
+            #[cfg(target_os = "macos")]
+            let (sandbox_violations, mediated_violations) =
+                (collected_violations.agent, collected_violations.mediated);
             #[cfg(not(target_os = "macos"))]
-            let sandbox_violations = Vec::new();
+            let (sandbox_violations, mediated_violations): (
+                Vec<nono::SandboxViolation>,
+                Vec<crate::diagnostic::MediatedViolation>,
+            ) = (Vec::new(), Vec::new());
             let visible_sandbox_violations = filter_suppressed_system_service_violations(
                 &sandbox_violations,
                 config.suppressed_system_service_operations,
@@ -1744,11 +1895,30 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     .iter()
                     .map(|d| nono::try_canonicalize(&d.path))
                     .collect();
+                // Read-only snapshot: the proxy's in-memory event queue is
+                // left intact for the destructive drain in session
+                // finalization, which owns delivery to the audit record.
+                let network_denials: Vec<nono::undo::NetworkAuditEvent> = supervisor
+                    .and_then(|s| s.proxy_handle)
+                    .map(nono_proxy::server::ProxyHandle::snapshot_audit_events)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|event| {
+                        matches!(
+                            event.decision,
+                            nono::undo::NetworkAuditDecision::Deny
+                                | nono::undo::NetworkAuditDecision::ApproveDenied
+                                | nono::undo::NetworkAuditDecision::ApproveTimeout
+                                | nono::undo::NetworkAuditDecision::ApproveError
+                        )
+                    })
+                    .collect();
                 let mut base_formatter = DiagnosticFormatter::new(config.caps)
                     .with_mode(mode)
                     .with_denials(&denials)
                     .with_ipc_denials(&ipc_denials)
                     .with_sandbox_violations(&sandbox_violations)
+                    .with_mediated_violations(&mediated_violations)
                     .with_protected_paths(config.protected_paths)
                     .with_error_observation(error_observation)
                     .with_current_dir(config.current_dir)
@@ -1758,7 +1928,17 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     .with_suppressed_system_service_operations(
                         config.suppressed_system_service_operations,
                     )
-                    .with_canonical_denial_paths(canonical_denial_paths);
+                    .with_canonical_denial_paths(canonical_denial_paths)
+                    .with_network_denials(network_denials);
+                #[cfg(target_os = "linux")]
+                {
+                    base_formatter = base_formatter.with_network_isolated(
+                        config
+                            .namespaces
+                            .as_ref()
+                            .is_some_and(nono::NamespaceSpec::has_network),
+                    );
+                }
                 if let Some(program) = config.command.first() {
                     let argv_display: Vec<String> = config
                         .command
@@ -1789,7 +1969,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                 }
             }
 
-            if !specialized_diagnostic
+            let reported_exit_code = if !specialized_diagnostic
                 && should_offer_profile_save(
                     config.no_diagnostics,
                     exit_code,
@@ -1797,8 +1977,7 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     &prompt_error_observation,
                     &visible_sandbox_violations,
                     &url_denials,
-                )
-            {
+                ) {
                 // Clear the forwarding target before prompting. The child is
                 // already dead; keeping CHILD_PID set would cause forward_signal
                 // to send Ctrl-C to the dead PID, swallowing it silently.
@@ -1813,19 +1992,26 @@ pub fn execute_supervised<F: FnMut(i32) -> bool>(
                     ignored_denial_paths: config.ignored_denial_paths,
                     url_denials: &url_denials,
                 };
-                offer_profile_save_for_child(pty_proxy.as_mut(), &offer)?;
-            }
+                // An optional profile-save failure never changes the child status.
+                preserve_child_exit_after_profile_save(
+                    offer_profile_save_for_child(pty_proxy.as_mut(), &offer),
+                    exit_code,
+                )
+            } else {
+                exit_code
+            };
 
-            Ok(exit_code)
+            Ok(reported_exit_code)
         }
         Err(e) => Err(NonoError::SandboxInit(format!("fork() failed: {}", e))),
     }
 }
 
 fn output_contains_tool_sandbox_policy_denial(output: &str) -> bool {
-    output
-        .lines()
-        .any(|line| line.trim_start().starts_with("nono: tool-sandbox denied "))
+    output.lines().any(|line| {
+        line.trim_start()
+            .starts_with("nono: command policy denied ")
+    })
 }
 
 fn should_suppress_diagnostics_for_tool_sandbox_denial(
@@ -1909,6 +2095,8 @@ fn build_policy_explanations(
             }
             Ok(crate::query_ext::QueryResult::NotSandboxed { .. })
             | Ok(crate::query_ext::QueryResult::ApprovalRequired { .. })
+            | Ok(crate::query_ext::QueryResult::Unmediated { .. })
+            | Ok(crate::query_ext::QueryResult::Unknown { .. })
             | Ok(crate::query_ext::QueryResult::Scope { .. })
             | Err(_) => {}
         }
@@ -2073,64 +2261,70 @@ fn wait_for_child_with_pty(
         }
     };
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // False once the relay's I/O has failed. The child may still run after
+    // closing its terminal, so the loop goes on without the relay: a required
+    // recording must stay monitored until the child exits.
+    let mut relay_live = true;
 
     loop {
-        let (master_fd, client_fd, attach_fd, resize_fd) = pty.poll_fds();
-        let mut pfds = [
-            libc::pollfd {
-                fd: master_fd,
+        if relay_live {
+            let (master_fd, client_fd, attach_fd, resize_fd) = pty.poll_fds();
+            let mut pfds = [master_fd, client_fd, attach_fd, resize_fd].map(|fd| libc::pollfd {
+                fd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
-                fd: client_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: attach_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: resize_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+            });
 
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 4, 200) };
+            // SAFETY: pfds holds four initialized pollfd values for the
+            // duration of the call.
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 4, 200) };
 
-        if ret > 0 {
-            if !handle_pty_poll_events(
-                pty,
-                pfds[0].revents,
-                pfds[1].revents,
-                pfds[2].revents,
-                pfds[3].revents,
-                "PTY wait loop",
-            ) {
-                break;
+            if ret > 0 {
+                if !handle_pty_poll_events(
+                    pty,
+                    pfds[0].revents,
+                    pfds[1].revents,
+                    pfds[2].revents,
+                    pfds[3].revents,
+                    "PTY wait loop",
+                ) {
+                    stop_pty_relay(pty);
+                    relay_live = false;
+                }
+            } else if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    // waitpid below still ends the loop when the child exits.
+                    warn!("poll() error in PTY wait loop: {}", err);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-        } else if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                warn!("poll() error in PTY wait loop: {}", err);
-                break;
-            }
+        } else {
+            std::thread::sleep(Duration::from_millis(200));
         }
 
-        let pause_requested = drain_pause_pipe();
-        if pause_requested {
-            pty.sync_current_terminal_winsize();
+        if relay_live {
+            let pause_requested = drain_pause_pipe();
+            if pause_requested {
+                pty.sync_current_terminal_winsize();
+            }
+            let in_band_detach_requested = pty.take_detach_request();
+            handle_pty_detach_request(Some(pty), pause_requested, in_band_detach_requested);
+            handle_pty_signal_relay(Some(pty));
+            handle_pty_suspension(Some(pty), child);
         }
-        let in_band_detach_requested = pty.take_detach_request();
-        handle_pty_detach_request(Some(pty), pause_requested, in_band_detach_requested);
-        handle_pty_suspension(Some(pty), child);
+        handle_pty_capture(Some(pty), child);
+        if relay_live {
+            service_off_thread_prompts(Some(pty));
+        }
 
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {
-                if let Some((deadline, timeout_cfg)) = startup_deadline
+                // Like the supervisor loops, the startup timeout applies only
+                // while the relay runs; a child that closed its terminal is
+                // left to exit on its own.
+                if relay_live
+                    && let Some((deadline, timeout_cfg)) = startup_deadline
                     && Instant::now() >= deadline
                     && startup_timeout_should_terminate(Some(pty.is_interactive()))
                 {
@@ -2161,8 +2355,6 @@ fn wait_for_child_with_pty(
             }
         }
     }
-
-    wait_for_child(child)
 }
 
 fn startup_timeout_should_terminate(pty_interactive: Option<bool>) -> bool {
@@ -2260,6 +2452,25 @@ static PTY_MASTER_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI3
 static PAUSE_PIPE_WRITE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static PAUSE_PIPE_READ: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// Serializes reads of `PTY_MASTER_FD` against the teardown.
+static PTY_MASTER_FD_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The current foreground process group of the pty nono created for its own
+/// direct child.
+#[cfg(target_os = "macos")]
+pub(crate) fn pty_foreground_pgid() -> Option<Pid> {
+    let _guard = PTY_MASTER_FD_GUARD.lock().ok()?;
+    let fd = PTY_MASTER_FD.load(std::sync::atomic::Ordering::SeqCst);
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: borrowed only for this call, and the fd is still open for its
+    // duration. `SignalForwardingGuard` is declared after the `PtyProxy` local,
+    // so it drops first.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    nix::unistd::tcgetpgrp(fd).ok()
+}
+
 fn create_pause_pipe() -> i32 {
     let mut fds = [0i32; 2];
     let ret = unsafe { libc::pipe(fds.as_mut_ptr()) };
@@ -2319,6 +2530,13 @@ extern "C" fn forward_signal(sig: libc::c_int) {
                 }
             }
         } else {
+            let relay_fd = crate::tool_sandbox::signal_relay_write_fd();
+            if relay_fd >= 0 {
+                let byte = [sig as u8];
+                unsafe {
+                    libc::write(relay_fd, byte.as_ptr().cast(), 1);
+                }
+            }
             unsafe {
                 libc::kill(child_raw, sig);
             }
@@ -2342,7 +2560,16 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 
 fn clear_signal_forwarding_target() {
     CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
-    PTY_MASTER_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+    // Before the pty fd is dropped below: a relayed signal still in the pipe is
+    // delivered from the relay thread, which resolves its target through
+    // `pty_foreground_pgid`.
+    crate::tool_sandbox::stop_signal_relay();
+    {
+        // Held so a relay-thread `pty_foreground_pgid` cannot be mid-`tcgetpgrp`
+        // on the fd the owning `PtyProxy` is about to close.
+        let _guard = PTY_MASTER_FD_GUARD.lock();
+        PTY_MASTER_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
     close_pause_pipe();
 }
 
@@ -2421,6 +2648,20 @@ fn signal_pty_foreground_group(pty: &crate::pty_proxy::PtyProxy, child: Pid, sig
     }
 }
 
+/// Relay a Ctrl-C or Ctrl-\ intercepted by the PtyProxy to mediated
+/// command sandboxes.
+fn handle_pty_signal_relay(pty: Option<&mut crate::pty_proxy::PtyProxy>) {
+    let Some(pty) = pty else {
+        return;
+    };
+    if let Some(pgid) = pty.take_interrupt_request() {
+        crate::tool_sandbox::signal_active_children_in_pgroup(pgid, Signal::SIGINT);
+    }
+    if let Some(pgid) = pty.take_quit_request() {
+        crate::tool_sandbox::signal_active_children_in_pgroup(pgid, Signal::SIGQUIT);
+    }
+}
+
 /// Handle a Ctrl-Z suspension request intercepted by the PtyProxy.
 ///
 /// The handling depends on whether the PTY foreground group is nono's direct
@@ -2431,6 +2672,53 @@ fn signal_pty_foreground_group(pty: &crate::pty_proxy::PtyProxy, child: Pid, sig
 /// parent, nono, is elsewhere), so the kernel drops SIGTSTP and we must drive
 /// suspension manually: SIGSTOP, restore the terminal, raise(SIGTSTP) on nono
 /// itself, then SIGCONT on resume.
+/// How a session ended, as recorded in the `exited` lifecycle event.
+fn capture_exit_status(status: &WaitStatus) -> String {
+    match status {
+        WaitStatus::Exited(_, code) => format!("exited:{code}"),
+        WaitStatus::Signaled(_, sig, _) => format!("signaled:{}", sig.as_str()),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Service session terminal capture, and stop the session when a required
+/// recording destination fails (NEP-0010 §5: fail closed).
+fn handle_pty_capture(pty: Option<&mut crate::pty_proxy::PtyProxy>, child: Pid) {
+    let Some(pty) = pty else {
+        return;
+    };
+    let Some(reason) = pty.service_capture() else {
+        return;
+    };
+    print_terminal_safe_stderr(&format!(
+        "[nono] Required session recording failed ({reason}); stopping the session."
+    ));
+    warn!("stopping session: required terminal recording failed: {reason}");
+    // The child leads its own process group under the PTY; stop the group,
+    // then the child itself in case it has left it.
+    let _ = signal::kill(Pid::from_raw(-child.as_raw()), Signal::SIGKILL);
+    let _ = signal::kill(child, Signal::SIGKILL);
+}
+
+fn apply_platform_stop(
+    config: &SupervisorConfig<'_>,
+    child: Pid,
+    pty: Option<&crate::pty_proxy::PtyProxy>,
+) {
+    if config
+        .remote_control
+        .is_some_and(|control| control.take_stop())
+    {
+        // Only use process identities owned by this supervisor. The stop
+        // reply does not contain a PID or signal.
+        if let Some(group) = pty.and_then(|proxy| nix::unistd::tcgetpgrp(proxy.master_fd()).ok()) {
+            let _ = signal::killpg(group, Signal::SIGKILL);
+        }
+        let _ = signal::killpg(child, Signal::SIGKILL);
+        let _ = signal::kill(child, Signal::SIGKILL);
+    }
+}
+
 fn handle_pty_suspension(pty: Option<&mut crate::pty_proxy::PtyProxy>, child: Pid) {
     let pty = match pty {
         Some(p) => p,
@@ -2446,10 +2734,9 @@ fn handle_pty_suspension(pty: Option<&mut crate::pty_proxy::PtyProxy>, child: Pi
         Some(pgid) => pgid.as_raw() == child.as_raw(),
         None => true,
     };
-
     // Nested job: forward SIGTSTP and let the inner shell handle it. Do not
     // waitpid() — the stopped job is not our child, and the inner shell is
-    // already blocked waiting on it, so waiting here would hang.
+    // already blocked waiting on it, so waiting here would hang..
     if !child_is_foreground {
         if let Some(pgid) = fg_pgid {
             let _ = signal::kill(Pid::from_raw(-pgid.as_raw()), Signal::SIGTSTP);
@@ -2460,6 +2747,7 @@ fn handle_pty_suspension(pty: Option<&mut crate::pty_proxy::PtyProxy>, child: Pi
     // Direct child (orphaned PG): SIGSTOP is uncatchable, unlike SIGTSTP which
     // an interactive bash ignores, so it forces the stopped state immediately.
     signal_pty_foreground_group(pty, child, Signal::SIGSTOP);
+    let stopped_mediated = crate::tool_sandbox::stop_active_children_in_pgroup(child);
 
     loop {
         match waitpid(child, Some(WaitPidFlag::WUNTRACED)) {
@@ -2468,13 +2756,19 @@ fn handle_pty_suspension(pty: Option<&mut crate::pty_proxy::PtyProxy>, child: Pi
                 break;
             }
             Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => {
+                crate::tool_sandbox::resume_mediated_children(&stopped_mediated);
                 return;
             }
             Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => return,
+            Err(_) => {
+                crate::tool_sandbox::resume_mediated_children(&stopped_mediated);
+                return;
+            }
             _ => {}
         }
     }
+
+    pty.capture_lifecycle(crate::terminal_capture::events::Lifecycle::Suspended);
 
     // Save raw settings for restore-on-resume, and preserve the
     // cooked settings for later detach (restore_terminal consumes them).
@@ -2506,10 +2800,13 @@ fn handle_pty_suspension(pty: Option<&mut crate::pty_proxy::PtyProxy>, child: Pi
     // Restore cooked settings so detach works correctly later.
     pty.saved_termios = cooked_termios;
 
+    pty.capture_lifecycle(crate::terminal_capture::events::Lifecycle::Resumed);
+
     // Re-enter the alternate screen the child was using before resuming it.
     pty.reenter_screen_for_resume();
 
     signal_pty_foreground_group(pty, child, Signal::SIGCONT);
+    crate::tool_sandbox::resume_mediated_children(&stopped_mediated);
 
     // SIGSTOP doesn't give the child a chance to clean up its terminal state.
     // When resumed, TUI apps (opencode, vim, htop) don't know they need to
@@ -2602,7 +2899,7 @@ fn run_supervisor_loop(
     url_listener: Option<&SupervisorListener>,
     killed_by_timeout: &mut bool,
 ) -> Result<(WaitStatus, Vec<DenialRecord>, Vec<UrlDenialRecord>)> {
-    // Start the macOS tool-sandbox background listener thread (no-op if tool-sandbox not active).
+    // Start the macOS command-mediation listener thread (no-op when mediation is inactive).
     #[cfg(target_os = "macos")]
     if let Some(tool_sandbox_runtime) = config.tool_sandbox_runtime
         && let Err(e) = tool_sandbox_runtime.handle_listener(
@@ -2611,7 +2908,7 @@ fn run_supervisor_loop(
             config.audit_recorder.clone(),
         )
     {
-        debug!("tool-sandbox handle_listener error: {e}");
+        debug!("command-mediation handle_listener error: {e}");
     }
     let mut sock_fd = sock.as_raw_fd();
     let listener_fd = url_listener.map_or(-1, |l| l.as_raw_fd());
@@ -2621,8 +2918,12 @@ fn run_supervisor_loop(
         seen_request_ids: HashSet::new(),
     };
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // The PTY after its relay stopped: no longer relayed, but a required
+    // recording must stay healthy for as long as the child runs.
+    let mut stopped_pty: Option<&mut crate::pty_proxy::PtyProxy> = None;
 
     loop {
+        apply_platform_stop(config, child, pty.as_deref().or(stopped_pty.as_deref()));
         let (pty_master, pty_client, pty_attach, pty_resize) =
             pty.as_ref().map_or((-1, -1, -1, -1), |p| p.poll_fds());
         let mut pfds = [
@@ -2709,14 +3010,18 @@ fn run_supervisor_loop(
                     pfds[4].revents,
                     "supervisor loop",
                 )
+                && let Some(p) = pty.take()
             {
-                break;
+                stop_pty_relay(p);
+                stopped_pty = Some(p);
             }
         } else if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
+                // Keep supervising: waitpid below ends the loop when the
+                // child exits.
                 warn!("poll() error in supervisor loop: {}", err);
-                break;
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
 
@@ -2732,7 +3037,10 @@ fn run_supervisor_loop(
             pause_requested,
             in_band_detach_requested,
         );
+        handle_pty_signal_relay(pty.as_deref_mut());
         handle_pty_suspension(pty.as_deref_mut(), child);
+        handle_pty_capture(pty.as_deref_mut().or(stopped_pty.as_deref_mut()), child);
+        service_off_thread_prompts(pty.as_deref_mut());
 
         match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {
@@ -2773,9 +3081,6 @@ fn run_supervisor_loop(
             }
         }
     }
-
-    let status = wait_for_child(child)?;
-    Ok((status, denials.fs, denials.url))
 }
 
 /// Result of the Linux supervisor loop: child wait status plus the filesystem,
@@ -2791,29 +3096,56 @@ type SupervisorLoopResult = (
 /// Reap descendants that reparented onto this supervisor (a child-subreaper),
 /// so short-lived detached processes don't linger as zombies for the session.
 ///
-/// `waitpid(-1, WNOHANG)` returns only terminated children, so a live child is
-/// never consumed. If the primary `child` is reaped here, its status is
-/// returned rather than dropped.
+/// Each terminated child is first observed with `WNOWAIT` and only then reaped
+/// by pid. Children registered in [`crate::owned_children`] belong to another
+/// supervisor thread that waits on them itself, so they are left alone;
+/// consuming their status here would make that thread's wait fail with
+/// `ECHILD`. If the primary `child` is reaped here, its status is returned
+/// rather than dropped.
 #[cfg(target_os = "linux")]
 fn reap_reparented_orphans(child: Pid) -> Option<WaitStatus> {
+    // Held for the whole drain so a concurrent spawn cannot produce a child
+    // that is terminated but not yet registered.
+    let owned = crate::owned_children::lock();
     loop {
-        match waitpid(Some(Pid::from_raw(-1)), Some(WaitPidFlag::WNOHANG)) {
-            Ok(status @ (WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _))) => {
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+        let pid = match waitid(Id::All, flags) {
+            Ok(WaitStatus::Exited(pid, _) | WaitStatus::Signaled(pid, _, _)) => pid,
+            // Nothing reapable now; no WSTOPPED/WCONTINUED, so ignore stop/continue.
+            Ok(_) => return None,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(nix::errno::Errno::ECHILD) => return None,
+            Err(e) => {
+                debug!("waitid(P_ALL) during orphan reap failed: {}", e);
+                return None;
+            }
+        };
+        // `waitid(P_ALL)` keeps reporting the same terminated child until it
+        // is reaped, so stop draining and let its owner collect it. Remaining
+        // orphans are reaped on a later supervisor loop iteration.
+        if pid != child && u32::try_from(pid.as_raw()).is_ok_and(|raw| owned.contains(&raw)) {
+            return None;
+        }
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(status @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
                 if pid == child {
                     return Some(status);
                 }
                 debug!("Reaped reparented orphan {}", pid);
             }
-            // Nothing reapable now; no WUNTRACED/WCONTINUED, so ignore stop/continue.
             Ok(_) => return None,
             Err(nix::errno::Errno::EINTR) => continue,
-            Err(nix::errno::Errno::ECHILD) => return None,
             Err(e) => {
-                debug!("waitpid(-1) during orphan reap failed: {}", e);
+                debug!("waitpid({}) during orphan reap failed: {}", pid, e);
                 return None;
             }
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn reap_credential_orphans_for_test() {
+    let _ = reap_reparented_orphans(Pid::from_raw(i32::MAX));
 }
 
 /// Supervisor IPC event loop for capability expansion (Linux).
@@ -2844,10 +3176,76 @@ fn run_supervisor_loop(
     seccomp_fd: Option<&OwnedFd>,
     proxy_seccomp_fd: Option<&OwnedFd>,
     initial_caps: &[supervisor_linux::InitialCapability],
+    trust_interceptor: Option<crate::trust_intercept::TrustInterceptor>,
+    pty: Option<&mut crate::pty_proxy::PtyProxy>,
+    url_listener: Option<&SupervisorListener>,
+    killed_by_timeout: &mut bool,
+) -> Result<SupervisorLoopResult> {
+    let mut network_throttle =
+        supervisor_linux::NetworkDenialThrottle::new(config.network_denial_audit);
+    // Without a wake socket, file-open approvals are decided on this thread
+    // as before: slower for the sandbox, but no decision is lost.
+    let mut approvals = config
+        .concurrent_approval_backend
+        .as_ref()
+        .filter(|_| seccomp_fd.is_some() || proxy_seccomp_fd.is_some())
+        .and_then(|backend| {
+            match supervisor_linux::ConcurrentApprovals::new(Arc::clone(backend)) {
+                Ok(approvals) => Some(approvals),
+                Err(e) => {
+                    warn!("Deciding file-open approvals serially: {}", e);
+                    None
+                }
+            }
+        });
+    let mut result = run_supervisor_loop_inner(
+        child,
+        sock,
+        config,
+        startup_timeout,
+        seccomp_fd,
+        proxy_seccomp_fd,
+        initial_caps,
+        trust_interceptor,
+        pty,
+        url_listener,
+        killed_by_timeout,
+        &mut network_throttle,
+        approvals.as_mut(),
+    );
+    // Decisions that arrived after the last loop iteration are still recorded
+    // and audited; any still pending are denied and audited as abandoned.
+    if let Some(approvals) = approvals.as_mut() {
+        let mut late_denials = Vec::new();
+        approvals.complete_ready(config, &mut late_denials);
+        approvals.abandon_pending(config);
+        if let Ok((_, denials, _, _)) = result.as_mut() {
+            denials.extend(late_denials);
+        }
+    }
+    // The loop has several exits (orphan reaping, startup timeout, errors), so
+    // report denials that were enforced but not individually recorded here,
+    // where every exit passes, rather than at any one of them.
+    supervisor_linux::flush_suppressed_network_denials(config, &mut network_throttle);
+    result
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn run_supervisor_loop_inner(
+    child: Pid,
+    sock: &mut SupervisorSocket,
+    config: &SupervisorConfig<'_>,
+    startup_timeout: Option<StartupTimeoutConfig<'_>>,
+    seccomp_fd: Option<&OwnedFd>,
+    proxy_seccomp_fd: Option<&OwnedFd>,
+    initial_caps: &[supervisor_linux::InitialCapability],
     mut trust_interceptor: Option<crate::trust_intercept::TrustInterceptor>,
     mut pty: Option<&mut crate::pty_proxy::PtyProxy>,
     url_listener: Option<&SupervisorListener>,
     killed_by_timeout: &mut bool,
+    network_throttle: &mut supervisor_linux::NetworkDenialThrottle,
+    mut approvals: Option<&mut supervisor_linux::ConcurrentApprovals>,
 ) -> Result<SupervisorLoopResult> {
     struct LoopTimer {
         start: Instant,
@@ -2863,7 +3261,7 @@ fn run_supervisor_loop(
                     .map(|d| format!("{d:?}"))
                     .unwrap_or_else(|| "n/a".to_string());
                 eprintln!(
-                    "[tool-sandbox-prof] supervisor_loop:total: {:?} ({} iterations, after_sock_close: {})",
+                    "[command-mediation-prof] supervisor_loop:total: {:?} ({} iterations, after_sock_close: {})",
                     self.start.elapsed(),
                     self.iterations,
                     after_sock_close
@@ -2885,6 +3283,7 @@ fn run_supervisor_loop(
     let tool_sandbox_url_listener_fd =
         tool_sandbox_runtime.and_then(|runtime| runtime.url_listener_fd());
     let mut rate_limiter = supervisor_linux::RateLimiter::new(10, 5);
+    let mut unix_socket_decisions = supervisor_linux::UnixSocketSessionDecisions::new();
     let mut denials = SupervisorDenials {
         fs: Vec::new(),
         url: Vec::new(),
@@ -2893,8 +3292,12 @@ fn run_supervisor_loop(
     let mut ipc_denials = Vec::new();
     let mut sock_fd_active = true;
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // The PTY after its relay stopped: no longer relayed, but a required
+    // recording must stay healthy for as long as the child runs.
+    let mut stopped_pty: Option<&mut crate::pty_proxy::PtyProxy> = None;
 
     loop {
+        apply_platform_stop(config, child, pty.as_deref().or(stopped_pty.as_deref()));
         loop_timer.iterations += 1;
         let mut pfds: Vec<libc::pollfd> = vec![libc::pollfd {
             fd: if sock_fd_active { sock_fd } else { -1 },
@@ -2946,6 +3349,14 @@ fn run_supervisor_loop(
             });
             idx
         });
+        // Only wakes poll(); finished decisions are applied below, every pass.
+        if let Some(approvals) = approvals.as_deref() {
+            pfds.push(libc::pollfd {
+                fd: approvals.wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let pty_base_idx = pfds.len();
         let (pty_master, pty_client, pty_attach, pty_resize) =
             pty.as_ref().map_or((-1, -1, -1, -1), |p| p.poll_fds());
@@ -2980,9 +3391,10 @@ fn run_supervisor_loop(
                         || listener_raw_fd.is_some()
                         || tool_sandbox_listener_fd.is_some()
                         || pty.is_some()
+                        || stopped_pty.is_some()
                     {
                         debug!(
-                            "Supervisor socket closed, continuing for seccomp/proxy/PTY/URL/tool-sandbox listener"
+                            "Supervisor socket closed, continuing for seccomp/proxy/PTY/URL/command-mediation listener"
                         );
                         sock_fd_active = false;
                         loop_timer.sock_inactive_at.get_or_insert(Instant::now());
@@ -3013,6 +3425,7 @@ fn run_supervisor_loop(
                                 && tool_sandbox_listener_fd.is_none()
                                 && listener_raw_fd.is_none()
                                 && pty.is_none()
+                                && stopped_pty.is_none()
                             {
                                 break;
                             }
@@ -3035,6 +3448,8 @@ fn run_supervisor_loop(
                             denials: &mut denials.fs,
                             trust_interceptor: trust_interceptor.as_mut(),
                             pty: pty.as_deref_mut(),
+                            unix_socket_decisions: &mut unix_socket_decisions,
+                            approvals: approvals.as_deref_mut(),
                         },
                     )
                 {
@@ -3044,11 +3459,20 @@ fn run_supervisor_loop(
                 if let Some(proxy_notify_idx) = proxy_notify_idx
                     && pfds[proxy_notify_idx].revents & libc::POLLIN != 0
                     && let Some(pfd) = proxy_notify_raw_fd
-                    && let Err(e) = supervisor_linux::handle_network_notification(
+                    && let Err(e) = supervisor_linux::handle_combined_notification(
                         pfd,
+                        child,
                         config,
-                        &mut rate_limiter,
-                        &mut denials.fs,
+                        initial_caps,
+                        supervisor_linux::SeccompNotificationState {
+                            rate_limiter: &mut rate_limiter,
+                            denials: &mut denials.fs,
+                            trust_interceptor: trust_interceptor.as_mut(),
+                            pty: pty.as_deref_mut(),
+                            unix_socket_decisions: &mut unix_socket_decisions,
+                            approvals: approvals.as_deref_mut(),
+                        },
+                        &mut *network_throttle,
                         &mut ipc_denials,
                     )
                 {
@@ -3072,7 +3496,7 @@ fn run_supervisor_loop(
                         config.audit_recorder.clone(),
                     )
                 {
-                    debug!("Error handling tool-sandbox shim request: {}", e);
+                    debug!("Error handling command-mediation shim request: {}", e);
                 }
 
                 if let (Some(tool_sandbox_url_idx), Some(runtime)) =
@@ -3084,7 +3508,7 @@ fn run_supervisor_loop(
                         config.audit_recorder.clone(),
                     )
                 {
-                    debug!("Error handling tool-sandbox URL request: {}", e);
+                    debug!("Error handling command-mediation URL request: {}", e);
                 }
 
                 if let Some(ref mut p) = pty
@@ -3096,18 +3520,27 @@ fn run_supervisor_loop(
                         pfds[pty_base_idx + 3].revents,
                         "supervisor loop",
                     )
+                    && let Some(p) = pty.take()
                 {
-                    break;
+                    stop_pty_relay(p);
+                    stopped_pty = Some(p);
                 }
             }
             std::cmp::Ordering::Less => {
                 let err = std::io::Error::last_os_error();
                 if err.kind() != std::io::ErrorKind::Interrupted {
+                    // Keep supervising: the child's opens, mediated commands
+                    // and IPC requests wait on this loop. waitpid below still
+                    // ends it when the child exits.
                     warn!("poll() error in supervisor loop: {}", err);
-                    break;
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
             std::cmp::Ordering::Equal => {}
+        }
+
+        if let Some(approvals) = approvals.as_deref_mut() {
+            approvals.complete_ready(config, &mut denials.fs);
         }
 
         let pause_requested = drain_pause_pipe();
@@ -3122,7 +3555,10 @@ fn run_supervisor_loop(
             pause_requested,
             in_band_detach_requested,
         );
+        handle_pty_signal_relay(pty.as_deref_mut());
         handle_pty_suspension(pty.as_deref_mut(), child);
+        handle_pty_capture(pty.as_deref_mut().or(stopped_pty.as_deref_mut()), child);
+        service_off_thread_prompts(pty.as_deref_mut());
 
         // Drain reparented orphans; if the primary child was among them,
         // surface its status directly.
@@ -3159,7 +3595,7 @@ fn run_supervisor_loop(
                 drain_pending_network_notifications(
                     proxy_notify_raw_fd,
                     config,
-                    &mut rate_limiter,
+                    &mut *network_throttle,
                     &mut denials.fs,
                     &mut ipc_denials,
                 );
@@ -3171,7 +3607,7 @@ fn run_supervisor_loop(
                 drain_pending_network_notifications(
                     proxy_notify_raw_fd,
                     config,
-                    &mut rate_limiter,
+                    &mut *network_throttle,
                     &mut denials.fs,
                     &mut ipc_denials,
                 );
@@ -3191,15 +3627,103 @@ fn run_supervisor_loop(
         }
     }
 
+    // Reached only when the supervisor socket closed and nothing else needs
+    // this loop. Answer any decision still pending first, or a process
+    // waiting on one would never return from its open.
+    if let Some(approvals) = approvals {
+        approvals.complete_ready(config, &mut denials.fs);
+        approvals.abandon_pending(config);
+    }
     let status = wait_for_child(child)?;
     Ok((status, denials.fs, ipc_denials, denials.url))
+}
+
+/// Stop relaying a PTY whose I/O has failed while the session continues.
+///
+/// The child may still run after closing its terminal, and its opens,
+/// mediated commands and IPC requests still need the supervisor loop, so the
+/// loop keeps going without the relay. Hand the terminal back as final
+/// teardown would, and end the relay's claim on it so prompts raised off the
+/// supervisor thread stop waiting for a pause that will never come.
+fn stop_pty_relay(pty: &mut crate::pty_proxy::PtyProxy) {
+    debug!("PTY relay stopped; supervising without it until the child exits");
+    pty.drain_master_output(timeouts::pty_drain_timeout());
+    pty.shutdown_attach_listener();
+    pty.release_terminal_for_prompt();
+    // A socket client (`nono attach`) survives the release above. Nothing
+    // reads its connection any more, so close it: the attach command then
+    // restores the user's terminal instead of waiting for the session to end.
+    if pty.has_client() {
+        pty.detach();
+    }
+    crate::relay_prompt_gate::release_relay();
+}
+
+/// Stops the mount mask watch when the session ends.
+#[cfg(target_os = "linux")]
+struct MountWatchGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MountWatchGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Run `watch` on its own thread until the guard drops. On a lost mask, or
+/// if the watch itself fails, every process in the sandbox is killed: the
+/// masks are a security boundary and are never silently given up.
+#[cfg(target_os = "linux")]
+fn spawn_mount_watch(mut watch: nono::MountMaskWatch) -> Result<MountWatchGuard> {
+    use std::sync::atomic::Ordering;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_stop = std::sync::Arc::clone(&stop);
+    let spawned = std::thread::Builder::new()
+        .name("nono-mount-watch".to_string())
+        .spawn(move || {
+            loop {
+                // Re-check on every wake-up, not only on a change event, so
+                // a missed event costs at most one interval.
+                let waited = watch.wait(500);
+                if thread_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let reason = match waited.and_then(|_| watch.removed_mask()) {
+                    Ok(None) => continue,
+                    Ok(Some(path)) => format!(
+                        "the host removed the mount mask over {} (the path was deleted, \
+                         replaced or unmounted)",
+                        path.display()
+                    ),
+                    Err(error) => format!("the mount mask watch failed: {error}"),
+                };
+                if thread_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let killed = watch.terminate_sandbox();
+                warn!("{reason}; sandbox terminated ({killed:?})");
+                eprintln!(
+                    "\n  [nono] {reason}. The sandbox was terminated so that host endpoint stays \
+                     unreachable."
+                );
+                return;
+            }
+        });
+    // Without the watch a host-side change could expose a masked socket, so
+    // the caller ends the session instead of running unwatched.
+    spawned.map_err(|error| {
+        NonoError::SandboxInit(format!("cannot start the mount mask watch: {error}"))
+    })?;
+    Ok(MountWatchGuard { stop })
 }
 
 #[cfg(target_os = "linux")]
 fn drain_pending_network_notifications(
     proxy_notify_raw_fd: Option<std::os::fd::RawFd>,
     config: &SupervisorConfig<'_>,
-    rate_limiter: &mut supervisor_linux::RateLimiter,
+    network_throttle: &mut supervisor_linux::NetworkDenialThrottle,
     denials: &mut Vec<DenialRecord>,
     ipc_denials: &mut Vec<nono::diagnostic::IpcDenialRecord>,
 ) {
@@ -3220,7 +3744,7 @@ fn drain_pending_network_notifications(
         if let Err(err) = supervisor_linux::handle_network_notification(
             fd,
             config,
-            rate_limiter,
+            network_throttle,
             denials,
             ipc_denials,
         ) {
@@ -3241,26 +3765,79 @@ struct SupervisorDenials {
     seen_request_ids: HashSet<String>,
 }
 
-/// Run an approval request with the PTY relay paused.
-///
-/// While a terminal client is attached to the PTY relay, the real terminal is
-/// in raw mode and relaying keystrokes to the child, so an interactive prompt
-/// would render garbled and never see the user's answer. Pause the relay
-/// (restoring cooked mode) for the duration of the request and re-enter relay
-/// mode afterwards. A no-op when no terminal-backed client is attached.
-fn request_approval_with_relay_paused(
+/// Keep the terminal relay alive while a blocking backend decides. Interactive
+/// backends still acquire the prompt gate; remote backends publish status.
+fn request_approval_with_relay(
     config: &SupervisorConfig<'_>,
     request: &nono::supervisor::ApprovalRequest,
-    mut pty: Option<&mut crate::pty_proxy::PtyProxy>,
+    child: Pid,
+    pty: Option<&mut crate::pty_proxy::PtyProxy>,
 ) -> Result<ApprovalDecision> {
-    let paused_for_prompt = pty
-        .as_mut()
-        .is_some_and(|proxy| proxy.pause_terminal_for_prompt());
-    let result = config.approval_backend.request_approval(request);
-    if paused_for_prompt && let Some(proxy) = pty.as_mut() {
-        proxy.resume_terminal_after_prompt();
+    let Some(pty) = pty else {
+        return config.approval_backend.request_approval(request);
+    };
+    let backend = config.approval_backend;
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("approval".into())
+            .spawn_scoped(scope, || backend.request_approval(request))
+            .map_err(|err| {
+                NonoError::SandboxInit(format!("cannot start approval worker: {err}"))
+            })?;
+        let mut relay_open = true;
+        while !worker.is_finished() {
+            let (master, client, attach, resize) = pty.poll_fds();
+            let mut fds =
+                [if relay_open { master } else { -1 }, client, attach, resize].map(|fd| {
+                    libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    }
+                });
+            // SAFETY: fds contains four initialized pollfd values, valid for
+            // this synchronous call; descriptors are borrowed from the relay.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 50) } > 0 {
+                relay_open = handle_pty_poll_events(
+                    pty,
+                    fds[0].revents,
+                    fds[1].revents,
+                    fds[2].revents,
+                    fds[3].revents,
+                    "approval wait",
+                );
+            }
+            let pause_requested = drain_pause_pipe();
+            if pause_requested {
+                pty.sync_current_terminal_winsize();
+            }
+            let detach_requested = pty.take_detach_request();
+            handle_pty_detach_request(Some(pty), pause_requested, detach_requested);
+            handle_pty_signal_relay(Some(pty));
+            handle_pty_suspension(Some(pty), child);
+            handle_pty_capture(Some(pty), child);
+            service_off_thread_prompts(Some(pty));
+        }
+        pty.service_approval_view();
+        worker
+            .join()
+            .map_err(|_| NonoError::SandboxInit("approval worker failed; access denied".into()))?
+    })
+}
+
+/// Pause the PTY relay for terminal prompts raised off the supervisor thread.
+///
+/// Network and proxy endpoint approvals run on proxy worker threads that
+/// cannot reach the relay. They wait in [`crate::relay_prompt_gate`] until
+/// this supervisor-loop hook pauses the relay, and the relay resumes once the
+/// last of them finishes.
+fn service_off_thread_prompts(pty: Option<&mut crate::pty_proxy::PtyProxy>) {
+    if let Some(proxy) = pty {
+        crate::relay_prompt_gate::service_pending_prompts(|prompts| {
+            proxy.run_with_terminal_paused(prompts)
+        });
+        proxy.service_approval_view();
     }
-    result
 }
 
 /// Handle a single supervisor IPC message.
@@ -3323,6 +3900,9 @@ fn handle_supervisor_message(
             // Set by the trust interceptor branch when an instruction file is verified.
             let mut verified_digest: Option<String> = None;
 
+            // Track whether the approval backend decision was recorded, to avoid double-recording
+            let mut backend_decision_recorded = false;
+
             let decision = if let Some(protected_root) =
                 crate::protected_paths::overlapping_protected_root(
                     &request.path,
@@ -3349,6 +3929,24 @@ fn handle_supervisor_message(
                         request.path.display()
                     ),
                 }
+            } else if is_under_deny_path(&request.path, config.deny_paths)
+                || is_under_deny_path(&nono::try_canonicalize(&request.path), config.deny_paths)
+            {
+                debug!(
+                    "Supervisor: path {} is denied by policy; not sent for approval",
+                    request.path.display()
+                );
+                record_denial(
+                    &mut denials.fs,
+                    DenialRecord {
+                        path: request.path.clone(),
+                        access: request.access,
+                        reason: DenialReason::PolicyBlocked,
+                    },
+                );
+                ApprovalDecision::Denied {
+                    reason: format!("Path is denied by policy: {}", request.path.display()),
+                }
             } else if let Some(trust_result) = trust_interceptor
                 .as_mut()
                 .and_then(|ti| ti.check_path(&request.path))
@@ -3364,9 +3962,10 @@ fn handle_supervisor_message(
                         // Stash the verified digest for TOCTOU re-check at open time
                         verified_digest = Some(verified.digest);
                         // Instruction file verified — proceed to approval backend
-                        match request_approval_with_relay_paused(
+                        let backend_decision = match request_approval_with_relay(
                             config,
                             &nono::supervisor::ApprovalRequest::from(request.clone()),
+                            child,
                             pty.as_deref_mut(),
                         ) {
                             Ok(d) => {
@@ -3396,7 +3995,17 @@ fn handle_supervisor_message(
                                     reason: format!("Approval backend error: {e}"),
                                 }
                             }
-                        }
+                        };
+                        // Record the approval backend decision immediately, so it's captured in audit
+                        // even if file operations fail afterward.
+                        record_capability_audit(
+                            config,
+                            nono::supervisor::ApprovalRequest::from(request.clone()),
+                            decision_started,
+                            backend_decision.clone(),
+                        )?;
+                        backend_decision_recorded = true;
+                        backend_decision
                     }
                     Err(reason) => {
                         // Instruction file failed trust verification — auto-deny
@@ -3420,9 +4029,10 @@ fn handle_supervisor_message(
                 }
             } else {
                 // 3. Delegate to approval backend (non-instruction files)
-                match request_approval_with_relay_paused(
+                let backend_decision = match request_approval_with_relay(
                     config,
                     &nono::supervisor::ApprovalRequest::from(request.clone()),
+                    child,
                     pty,
                 ) {
                     Ok(d) => {
@@ -3452,7 +4062,17 @@ fn handle_supervisor_message(
                             reason: format!("Approval backend error: {e}"),
                         }
                     }
-                }
+                };
+                // Record the approval backend decision immediately, so it's captured in audit
+                // even if file operations fail afterward.
+                record_capability_audit(
+                    config,
+                    nono::supervisor::ApprovalRequest::from(request.clone()),
+                    decision_started,
+                    backend_decision.clone(),
+                )?;
+                backend_decision_recorded = true;
+                backend_decision
             };
 
             // 3. If granted, open the path and send fd before the response
@@ -3461,6 +4081,7 @@ fn handle_supervisor_message(
                     &request.path,
                     &request.access,
                     config.protected_roots,
+                    config.deny_paths,
                     verified_digest.as_deref(),
                     Some(ProcfsAccessContext::new(child.as_raw() as u32, None)),
                 ) {
@@ -3474,12 +4095,7 @@ fn handle_supervisor_message(
                                 },
                             };
                             sock.send_response(&response)?;
-                            record_capability_audit(
-                                config,
-                                nono::supervisor::ApprovalRequest::from(request),
-                                decision_started,
-                                response_decision(&response),
-                            )?;
+                            // File operation failure is recorded, but the backend approval was already recorded above
                             return Ok(());
                         }
                     }
@@ -3492,12 +4108,7 @@ fn handle_supervisor_message(
                             },
                         };
                         sock.send_response(&response)?;
-                        record_capability_audit(
-                            config,
-                            nono::supervisor::ApprovalRequest::from(request),
-                            decision_started,
-                            response_decision(&response),
-                        )?;
+                        // File operation failure is recorded, but the backend approval was already recorded above
                         return Ok(());
                     }
                 }
@@ -3509,12 +4120,15 @@ fn handle_supervisor_message(
                 decision,
             };
             sock.send_response(&response)?;
-            record_capability_audit(
-                config,
-                nono::supervisor::ApprovalRequest::from(request),
-                decision_started,
-                response_decision(&response),
-            )?;
+            // Only record audit if we haven't already recorded the approved decision above
+            if !backend_decision_recorded {
+                record_capability_audit(
+                    config,
+                    nono::supervisor::ApprovalRequest::from(request),
+                    decision_started,
+                    response_decision(&response),
+                )?;
+            }
         }
         SupervisorMessage::OpenUrl(url_request) => {
             let request_id = url_request.request_id.clone();
@@ -3574,6 +4188,22 @@ fn handle_url_listener_connection(
         }
     };
 
+    let peer_pid = match crate::session_auth::authenticate(
+        sock.as_raw_fd(),
+        config.session_socket_auth,
+        |pid| {
+            config
+                .tool_sandbox_runtime
+                .is_some_and(|runtime| runtime.owns_orphan(pid))
+        },
+    ) {
+        Ok(pid) => pid,
+        Err(err) => {
+            warn!("Rejected URL listener connection: {err}");
+            return;
+        }
+    };
+
     let msg = match sock.recv_message() {
         Ok(m) => m,
         Err(e) => {
@@ -3583,7 +4213,9 @@ fn handle_url_listener_connection(
     };
 
     match msg {
-        SupervisorMessage::OpenUrl(url_request) => {
+        SupervisorMessage::OpenUrl(mut url_request) => {
+            url_request.child_pid = peer_pid;
+            url_request.session_id = config.session_id.to_string();
             let request_id = url_request.request_id.clone();
             let (success, error, push_denial) =
                 match validate_and_open_url(&url_request.url, config) {
@@ -3751,7 +4383,7 @@ fn validate_and_open_url(
     config: &SupervisorConfig<'_>,
 ) -> std::result::Result<(), UrlDenial> {
     validate_url(url, config)?;
-    crate::url_open::open_url_in_browser(url)
+    crate::url_open::open_url_in_browser(url, config.caps)
         .map_err(|msg| UrlDenial::BrowserLaunchFailed { message: msg })
 }
 
@@ -3760,7 +4392,7 @@ fn validate_and_open_url(
 /// Returns `Ok(())` if the URL passes all checks. Does not open the browser.
 ///
 /// This implementation must stay in sync with [`crate::url_open::validate_url`],
-/// which is the shared implementation used by the tool-sandbox runtime.
+/// which is the shared implementation used by the command-mediation runtime.
 /// TODO: Refactor `crate::url_open::validate_url` to return `UrlDenial` directly
 /// so this function can delegate without duplicating the logic.
 fn validate_url(url: &str, config: &SupervisorConfig<'_>) -> std::result::Result<(), UrlDenial> {
@@ -3778,7 +4410,7 @@ fn validate_url(url: &str, config: &SupervisorConfig<'_>) -> std::result::Result
     let host = parsed.host_str().unwrap_or("");
 
     // Check localhost first
-    let is_localhost = host == "localhost" || host == "127.0.0.1" || host == "::1";
+    let is_localhost = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
     if is_localhost {
         if scheme != "http" && scheme != "https" {
             return Err(UrlDenial::LocalhostBadScheme {
@@ -3809,43 +4441,6 @@ fn validate_url(url: &str, config: &SupervisorConfig<'_>) -> std::result::Result
 }
 
 /// Clear `FD_CLOEXEC` on a file descriptor so it survives `execve()`.
-/// Acquire a copy of file descriptor `child_fd` from process `child` using
-/// `pidfd_open` + `pidfd_getfd` (Linux 5.6+).
-///
-/// Used to receive the proxy seccomp notify fd: the child writes the fd
-/// number via `write()` (not `SCM_RIGHTS`, which would be intercepted by the
-/// AF_UNIX BPF filter), and the parent calls this to pull the fd across the
-/// process boundary without any filter involvement.
-#[cfg(target_os = "linux")]
-fn acquire_fd_from_child(
-    child: nix::unistd::Pid,
-    child_fd: std::os::unix::io::RawFd,
-) -> Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd as _;
-    let pidfd_raw =
-        unsafe { libc::syscall(libc::SYS_pidfd_open, child.as_raw() as libc::pid_t, 0_u32) };
-    if pidfd_raw < 0 {
-        return Err(NonoError::SandboxInit(format!(
-            "pidfd_open failed for child {}: {}",
-            child.as_raw(),
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: pidfd_open returned a fresh owned fd.
-    let pidfd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pidfd_raw as i32) };
-    let new_fd_raw =
-        unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), child_fd, 0_u32) };
-    if new_fd_raw < 0 {
-        return Err(NonoError::SandboxInit(format!(
-            "pidfd_getfd failed for child fd {}: {}",
-            child_fd,
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: pidfd_getfd returned a fresh owned fd duplicated from the child.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(new_fd_raw as i32) })
-}
-
 fn clear_close_on_exec(fd: i32) -> Result<()> {
     // SAFETY: `fcntl` is called with a valid fd owned by this process.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -4160,6 +4755,49 @@ fn validate_procfs_access(
     Ok(())
 }
 
+/// Whether `path` is at or beneath one of the session's deny paths. Deny rules
+/// win over approvals: a path they cover is never sent to an approval backend
+/// and never opened on a grant.
+fn is_under_deny_path(path: &Path, deny_paths: &[PathBuf]) -> bool {
+    deny_paths.iter().any(|deny| path.starts_with(deny))
+}
+
+/// Deny paths as configured plus their canonical forms, so a request through
+/// a symlink alias and a request for the symlink itself are both covered.
+pub(crate) fn supervisor_deny_paths(deny_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(deny_paths.len() * 2);
+    for deny in deny_paths {
+        paths.push(deny.clone());
+        if let Ok(canonical) = std::fs::canonicalize(deny)
+            && canonical != *deny
+        {
+            paths.push(canonical);
+        }
+    }
+    paths
+}
+
+/// Whether the procfs deny rules refuse `resolved_path` for this requester
+/// regardless of any grant: another process's `/proc/<pid>`, or one of the
+/// requester's own sensitive entries. An approval cannot change the outcome,
+/// so the supervisor denies these without asking the approval backend.
+///
+/// Both forms are checked, as [`open_path_for_access`] does: the resolved path
+/// keeps the provenance of procfs links such as `/proc/<pid>/cwd`, and the
+/// canonical path removes `..` and symlink aliases such as
+/// `/proc/<own-pid>/../<pid>/cmdline`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn procfs_access_never_grantable(
+    resolved_path: &Path,
+    canonical_path: &Path,
+    procfs_context: ProcfsAccessContext,
+) -> bool {
+    [resolved_path, canonical_path].into_iter().any(|path| {
+        validate_procfs_access(path, Some(procfs_context))
+            .is_err_and(|error| error.is_policy_blocked())
+    })
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 struct OpenPathError {
@@ -4230,6 +4868,7 @@ fn open_path_for_access(
     path: &Path,
     access: &nono::AccessMode,
     protected_roots: &[PathBuf],
+    deny_paths: &[PathBuf],
     trust_digest: Option<&str>,
     procfs_context: Option<ProcfsAccessContext>,
 ) -> std::result::Result<std::fs::File, OpenPathError> {
@@ -4250,6 +4889,9 @@ fn open_path_for_access(
             &e,
         )
     })?;
+    // `..` and symlink aliases can name another process's entry through the
+    // requester's own PID; validate what will actually be opened as well.
+    validate_procfs_access(&canonical, procfs_context)?;
 
     if let Some(protected_root) =
         crate::protected_paths::overlapping_protected_root(&canonical, false, protected_roots)
@@ -4259,6 +4901,19 @@ fn open_path_for_access(
             path.display(),
             canonical.display(),
             protected_root.display(),
+        )));
+    }
+
+    // Defense in depth: the approval paths refuse denied paths before asking,
+    // but a grant must never open one either.
+    if is_under_deny_path(path, deny_paths)
+        || is_under_deny_path(&resolved_path, deny_paths)
+        || is_under_deny_path(&canonical, deny_paths)
+    {
+        return Err(OpenPathError::policy_blocked(format!(
+            "Path {} resolves to {} which is denied by policy",
+            path.display(),
+            canonical.display(),
         )));
     }
 
@@ -4481,6 +5136,19 @@ mod tests {
     }
 
     #[test]
+    fn push_set_vars_keeps_empty_value() {
+        // Set-but-empty differs from unset: Claude Code's Keychain lookup
+        // depends on CLAUDE_SECURESTORAGE_CONFIG_DIR="" reaching the child.
+        let mut env_c = Vec::new();
+        let set_vars = vec![("CLAUDE_SECURESTORAGE_CONFIG_DIR".to_string(), String::new())];
+        push_set_vars(&mut env_c, &set_vars, &[]);
+        assert_eq!(
+            env_strings(&env_c),
+            vec!["CLAUDE_SECURESTORAGE_CONFIG_DIR="]
+        );
+    }
+
+    #[test]
     fn push_set_vars_overrides_inherited_host_var_without_duplicating() {
         // An inherited host var with the same key must be replaced, not duplicated.
         let mut env_c = vec![
@@ -4537,10 +5205,10 @@ mod tests {
     #[test]
     fn test_output_contains_tool_sandbox_policy_denial() {
         assert!(output_contains_tool_sandbox_policy_denial(
-            "nono: tool-sandbox denied git: Command 'git' is blocked: entrypoint missing\n"
+            "nono: command policy denied git: Command 'git' is blocked: entrypoint missing\n"
         ));
         assert!(output_contains_tool_sandbox_policy_denial(
-            "  nono: tool-sandbox denied ssh: Command 'ssh' is blocked: explicit_deny\n"
+            "  nono: command policy denied ssh: Command 'ssh' is blocked: explicit_deny\n"
         ));
         assert!(!output_contains_tool_sandbox_policy_denial(
             "git: fatal: could not read from remote repository\n"
@@ -4934,6 +5602,14 @@ mod tests {
     }
 
     #[test]
+    fn profile_save_failure_preserves_child_exit_code() {
+        let result = Err(NonoError::LearnError("unable to save profile".to_string()));
+
+        assert_eq!(preserve_child_exit_after_profile_save(result, 0), 0);
+        assert_eq!(preserve_child_exit_after_profile_save(Ok(()), 42), 42);
+    }
+
+    #[test]
     fn test_exec_strategy_variants() {
         assert_ne!(ExecStrategy::Direct, ExecStrategy::Supervised);
     }
@@ -5088,6 +5764,148 @@ mod tests {
     }
 
     #[test]
+    fn test_deny_paths_cover_the_path_and_its_descendants_only() {
+        let deny = vec![
+            PathBuf::from("/home/u/.zprofile"),
+            PathBuf::from("/home/u/.aws"),
+        ];
+        assert!(is_under_deny_path(Path::new("/home/u/.zprofile"), &deny));
+        assert!(is_under_deny_path(
+            Path::new("/home/u/.aws/credentials"),
+            &deny
+        ));
+        // Component-wise: a sibling sharing a prefix is not covered.
+        assert!(!is_under_deny_path(
+            Path::new("/home/u/.zprofile.bak"),
+            &deny
+        ));
+        assert!(!is_under_deny_path(Path::new("/home/u/.awsx"), &deny));
+        assert!(!is_under_deny_path(Path::new("/home/u/project"), &deny));
+    }
+
+    #[test]
+    fn test_granted_open_refuses_denied_paths_including_symlink_aliases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret = dir.path().join(".zprofile");
+        std::fs::write(&secret, "secret").expect("write secret");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&secret, &alias).expect("symlink");
+        let allowed = dir.path().join("allowed");
+        std::fs::write(&allowed, "ok").expect("write allowed");
+
+        let deny = supervisor_deny_paths(std::slice::from_ref(&secret));
+        let open = |path: &Path| {
+            open_path_for_access(path, &nono::AccessMode::Read, &[], &deny, None, None)
+        };
+
+        let direct = open(&secret).expect_err("denied path must not open");
+        assert!(direct.is_policy_blocked());
+        let via_alias = open(&alias).expect_err("alias of a denied path must not open");
+        assert!(via_alias.is_policy_blocked());
+        assert!(
+            open(&allowed).is_ok(),
+            "paths outside the deny set still open on a grant"
+        );
+    }
+
+    #[test]
+    fn test_procfs_access_never_grantable_for_foreign_or_sensitive_entries() {
+        let context = ProcfsAccessContext::new(4242, Some(4343));
+        // Another process: process enumeration reads like these can never be granted.
+        assert!(procfs_access_never_grantable(
+            Path::new("/proc/1015"),
+            Path::new("/proc/1015"),
+            context
+        ));
+        assert!(procfs_access_never_grantable(
+            Path::new("/proc/1/cmdline"),
+            Path::new("/proc/1/cmdline"),
+            context
+        ));
+        assert!(procfs_access_never_grantable(
+            Path::new("/proc/1/task/2/stat"),
+            Path::new("/proc/1/task/2/stat"),
+            context
+        ));
+        // The requester's own sensitive entries stay blocked too.
+        assert!(procfs_access_never_grantable(
+            Path::new("/proc/4242/fd/3"),
+            Path::new("/proc/4242/fd/3"),
+            context
+        ));
+        // Everything else still follows the normal grant and approval path.
+        assert!(!procfs_access_never_grantable(
+            Path::new("/proc/4242/status"),
+            Path::new("/proc/4242/status"),
+            context
+        ));
+        assert!(!procfs_access_never_grantable(
+            Path::new("/proc/cpuinfo"),
+            Path::new("/proc/cpuinfo"),
+            context
+        ));
+        assert!(!procfs_access_never_grantable(
+            Path::new("/proc"),
+            Path::new("/proc"),
+            context
+        ));
+        assert!(!procfs_access_never_grantable(
+            Path::new("/home/user/file"),
+            Path::new("/home/user/file"),
+            context
+        ));
+    }
+
+    #[test]
+    fn test_procfs_access_never_grantable_through_parent_traversal() {
+        let context = ProcfsAccessContext::new(4242, Some(4343));
+        // The raw form names the requester's own PID; canonicalization reveals
+        // another process's entry.
+        assert!(procfs_access_never_grantable(
+            Path::new("/proc/4242/../1/cmdline"),
+            Path::new("/proc/1/cmdline"),
+            context
+        ));
+        // A link that canonicalizes outside /proc keeps its raw-form block.
+        assert!(procfs_access_never_grantable(
+            Path::new("/proc/1/cwd"),
+            Path::new("/home/user"),
+            context
+        ));
+        // Traversal that lands back on the requester's own entry is still allowed.
+        assert!(!procfs_access_never_grantable(
+            Path::new("/proc/4242/../4242/status"),
+            Path::new("/proc/4242/status"),
+            context
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_open_path_for_access_blocks_parent_traversal_to_foreign_proc_entry() {
+        let own_pid = std::process::id();
+        let context = ProcfsAccessContext::new(own_pid, None);
+        let traversal = PathBuf::from(format!("/proc/{own_pid}/../1/cmdline"));
+        let error = open_path_for_access(
+            &traversal,
+            &nono::AccessMode::Read,
+            &[],
+            &[],
+            None,
+            Some(context),
+        )
+        .expect_err("a foreign procfs entry must not open through traversal");
+        assert!(error.is_policy_blocked());
+
+        // The requester's own entries still open.
+        let own = PathBuf::from(format!("/proc/{own_pid}/status"));
+        assert!(
+            open_path_for_access(&own, &nono::AccessMode::Read, &[], &[], None, Some(context))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn test_validate_procfs_access_blocks_child_proc_fd_path() {
         let result = validate_procfs_access(
             Path::new("/proc/4242/fd/3"),
@@ -5188,15 +6006,21 @@ mod tests {
 
         let backend = DenyAll;
         let sup_cfg = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test-session",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5205,6 +6029,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5315,15 +6141,21 @@ mod tests {
         // ProxyOnly mode with proxy_port set, but seccomp_proxy_fallback is false
         // (simulating V4+ where Landlock handles networking).
         let sup_cfg = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test-proxy-v4",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5332,6 +6164,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5403,21 +6237,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_validate_url_allowed_origin() {
-        let backend = TestDenyBackend;
-        let origins = vec!["https://claude.ai".to_string()];
-        let config = SupervisorConfig {
+    fn url_test_config<'a>(
+        caps: &'a CapabilitySet,
+        redaction_policy: &'a nono::ScrubPolicy,
+    ) -> SupervisorConfig<'a> {
+        SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
-            approval_backend: &backend,
+            deny_paths: &[],
+            approval_backend: &TestDenyBackend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
-            open_url_origins: &origins,
+            caps,
+            open_url_origins: &[],
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
-            redaction_policy: &nono::ScrubPolicy::secure_default(),
+            proxy_handle: None,
+            redaction_policy,
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
             proxy_port: 0,
@@ -5425,6 +6265,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5436,6 +6278,84 @@ mod tests {
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             tool_sandbox_runtime: None,
+        }
+    }
+
+    #[test]
+    fn default_url_listener_uses_server_identity_for_audit() {
+        use crate::audit_integrity::{AUDIT_EVENTS_FILENAME, AuditEventPayload, AuditRecorder};
+
+        let dir = tempfile::Builder::new()
+            .prefix("url-audit-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let path = dir.path().join("s");
+        let listener = SupervisorListener::bind(&path).expect("bind listener");
+        let recorder = Arc::new(Mutex::new(
+            AuditRecorder::new(dir.path().to_path_buf()).expect("audit recorder"),
+        ));
+        let caps = CapabilitySet::default();
+        let redactions = nono::ScrubPolicy::secure_default();
+        let config = SupervisorConfig {
+            audit_recorder: Some(recorder),
+            ..url_test_config(&caps, &redactions)
+        };
+        assert!(!config.session_socket_auth);
+
+        for supplied_session in ["", "forged-session"] {
+            let mut client = SupervisorSocket::connect(&path).expect("connect");
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("read timeout");
+            client
+                .send_message(&SupervisorMessage::OpenUrl(
+                    nono::supervisor::UrlOpenRequest {
+                        request_id: format!("url-{supplied_session}"),
+                        url: "https://denied.example/".to_string(),
+                        child_pid: u32::MAX,
+                        session_id: supplied_session.to_string(),
+                    },
+                ))
+                .expect("send request");
+
+            // Deny the URL before invoking a browser, while exercising the real
+            // default-mode listener and its audit attribution.
+            handle_url_listener_connection(&listener, &config, &mut Vec::new());
+            assert!(matches!(
+                client.recv_response().expect("URL policy response"),
+                SupervisorResponse::UrlOpened { success: false, .. }
+            ));
+        }
+
+        let mut recorded = 0;
+        crate::audit_event_reader::for_each_event_record(
+            &dir.path().join(AUDIT_EVENTS_FILENAME),
+            false,
+            |record| {
+                let AuditEventPayload::UrlOpen {
+                    request, success, ..
+                } = record.event
+                else {
+                    panic!("expected URL audit event");
+                };
+                assert!(!success);
+                assert_eq!(request.child_pid, std::process::id());
+                assert_eq!(request.session_id, config.session_id);
+                recorded += 1;
+            },
+        )
+        .expect("read audit records");
+        assert_eq!(recorded, 2);
+    }
+
+    #[test]
+    fn test_validate_url_allowed_origin() {
+        let origins = vec!["https://claude.ai".to_string()];
+        let caps = CapabilitySet::default();
+        let redactions = nono::ScrubPolicy::secure_default();
+        let config = SupervisorConfig {
+            open_url_origins: &origins,
+            ..url_test_config(&caps, &redactions)
         };
 
         // Allowed origin: validation passes
@@ -5454,15 +6374,21 @@ mod tests {
     fn test_validate_url_blocks_non_https() {
         let backend = TestDenyBackend;
         let config = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5471,6 +6397,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5507,15 +6435,21 @@ mod tests {
         let backend = TestDenyBackend;
         let origins = vec!["https://claude.ai".to_string()];
         let config = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &origins,
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5524,6 +6458,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5576,15 +6512,21 @@ mod tests {
     fn test_validate_url_localhost() {
         let backend = TestDenyBackend;
         let config_allow = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: true,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5593,6 +6535,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5606,15 +6550,21 @@ mod tests {
             tool_sandbox_runtime: None,
         };
         let config_deny = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5623,6 +6573,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5655,15 +6607,21 @@ mod tests {
     fn test_validate_url_max_length() {
         let backend = TestDenyBackend;
         let config = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5672,6 +6630,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5809,15 +6769,21 @@ mod tests {
 
         let backend = TestBackend;
         let config = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: true,
             #[cfg(target_os = "linux")]
@@ -5826,6 +6792,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5867,15 +6835,21 @@ mod tests {
         let backend = TestDenyBackend;
         let origins = vec!["https://idp.example.com".to_string()];
         let config = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &origins,
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5884,6 +6858,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5914,15 +6890,21 @@ mod tests {
     fn test_validate_url_ipv6_localhost() {
         let backend = TestDenyBackend;
         let config = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: true,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5931,6 +6913,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -5944,29 +6928,12 @@ mod tests {
             tool_sandbox_runtime: None,
         };
 
-        // The url crate's host_str() returns "::1" without brackets for IPv6.
-        // Verify that the validate_url function recognizes IPv6 loopback.
-        let parsed = url::Url::parse("http://[::1]:8080/callback").expect("parse URL");
-        let host = parsed.host_str().unwrap_or("");
-
-        // If the url crate returns brackets, the is_localhost check won't match.
-        // Adapt the assertion based on actual crate behavior.
-        if host == "::1" {
-            let result = validate_url("http://[::1]:8080/callback", &config);
-            assert!(
-                result.is_ok(),
-                "IPv6 localhost should be allowed when allow_localhost is true: {result:?}"
-            );
-        } else {
-            // url crate returns bracketed form — IPv6 localhost is currently not
-            // recognized. This is a known gap: the code at line ~2865 only checks
-            // for "::1" without brackets.
-            let result = validate_url("http://[::1]:8080/callback", &config);
-            assert!(
-                result.is_err(),
-                "IPv6 localhost not yet supported (brackets in host_str)"
-            );
-        }
+        // url::Url::host_str() returns IPv6 hosts with brackets.
+        let result = validate_url("http://[::1]:8080/callback", &config);
+        assert!(
+            result.is_ok(),
+            "IPv6 localhost should be allowed when allow_localhost is true: {result:?}"
+        );
 
         // 127.0.0.1 always works regardless
         let result = validate_url("http://127.0.0.1:8080/callback", &config);
@@ -5980,15 +6947,21 @@ mod tests {
     fn test_validate_url_rejects_data_scheme() {
         let backend = TestDenyBackend;
         let config = SupervisorConfig {
+            session_socket_auth: false,
             protected_roots: &[],
+            deny_paths: &[],
             approval_backend: &backend,
+            concurrent_approval_backend: None,
             session_id: "test",
+            remote_control: None,
             attach_initial_client: false,
             detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
             open_url_origins: &[],
             open_url_allow_localhost: false,
             audit_recorder: None,
             network_audit_events: None,
+            proxy_handle: None,
             redaction_policy: &nono::ScrubPolicy::secure_default(),
             allow_launch_services_active: false,
             #[cfg(target_os = "linux")]
@@ -5997,6 +6970,8 @@ mod tests {
             proxy_bind_ports: Vec::new(),
             #[cfg(target_os = "linux")]
             proxy_bind_port_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
             #[cfg(target_os = "linux")]
             unix_socket_allowlist: &[],
             #[cfg(target_os = "linux")]
@@ -6012,5 +6987,116 @@ mod tests {
 
         let result = validate_url("data:text/html,<script>alert(1)</script>", &config);
         assert!(result.is_err(), "data: URLs must be rejected");
+    }
+}
+
+/// These tests call the wildcard orphan reaper, which would steal children
+/// from tests running concurrently in the same process. Each one re-runs
+/// itself alone in a fresh test process.
+#[cfg(all(test, target_os = "linux"))]
+mod orphan_reap_tests {
+    use super::*;
+
+    const ISOLATED_ENV: &str = "NONO_ORPHAN_REAP_TEST";
+
+    fn isolated(name: &str, test: impl FnOnce()) {
+        if std::env::var(ISOLATED_ENV).ok().as_deref() == Some(name) {
+            test();
+            return;
+        }
+        let executable = std::env::current_exe().expect("test executable");
+        let status = Command::new(executable)
+            .args([
+                "--exact",
+                &format!("exec_strategy::orphan_reap_tests::{name}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ISOLATED_ENV, name)
+            .status()
+            .expect("run isolated test");
+        assert!(status.success(), "isolated {name}: {status}");
+    }
+
+    /// Block until `pid` has terminated, without reaping it.
+    fn wait_until_terminated(pid: u32) {
+        let pid = Pid::from_raw(i32::try_from(pid).expect("pid fits i32"));
+        waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT)
+            .expect("observe child exit");
+    }
+
+    fn not_a_child() -> Pid {
+        Pid::from_raw(i32::MAX)
+    }
+
+    #[test]
+    fn reaper_leaves_owned_children_to_their_owner() {
+        isolated("reaper_leaves_owned_children_to_their_owner", || {
+            let mut owned = crate::owned_children::spawn(Command::new("sh").args(["-c", "exit 3"]))
+                .expect("spawn owned child");
+            wait_until_terminated(owned.id());
+
+            assert!(reap_reparented_orphans(not_a_child()).is_none());
+
+            let status = owned.wait().expect("owner still reaps its child");
+            assert_eq!(status.code(), Some(3));
+        });
+    }
+
+    #[test]
+    // The reaper under test collects this child; it must not be waited on here.
+    #[allow(clippy::zombie_processes)]
+    fn reaper_collects_unowned_orphans() {
+        isolated("reaper_collects_unowned_orphans", || {
+            let orphan = Command::new("true").spawn().expect("spawn unowned child");
+            let pid = Pid::from_raw(i32::try_from(orphan.id()).expect("pid fits i32"));
+            wait_until_terminated(orphan.id());
+
+            assert!(reap_reparented_orphans(not_a_child()).is_none());
+
+            assert_eq!(
+                waitpid(pid, Some(WaitPidFlag::WNOHANG)),
+                Err(nix::errno::Errno::ECHILD),
+                "unowned zombie must be reaped"
+            );
+        });
+    }
+
+    #[test]
+    // The reaper under test collects this child; it must not be waited on here.
+    #[allow(clippy::zombie_processes)]
+    fn reaper_returns_primary_child_status() {
+        isolated("reaper_returns_primary_child_status", || {
+            let primary = Command::new("sh")
+                .args(["-c", "exit 7"])
+                .spawn()
+                .expect("spawn primary child");
+            let pid = Pid::from_raw(i32::try_from(primary.id()).expect("pid fits i32"));
+            wait_until_terminated(primary.id());
+
+            assert_eq!(
+                reap_reparented_orphans(pid),
+                Some(WaitStatus::Exited(pid, 7))
+            );
+        });
+    }
+
+    #[test]
+    fn reaper_returns_primary_child_status_even_if_it_is_registered() {
+        isolated(
+            "reaper_returns_primary_child_status_even_if_it_is_registered",
+            || {
+                let primary =
+                    crate::owned_children::spawn(Command::new("sh").args(["-c", "exit 5"]))
+                        .expect("spawn primary child");
+                let pid = Pid::from_raw(i32::try_from(primary.id()).expect("pid fits i32"));
+                wait_until_terminated(primary.id());
+
+                assert_eq!(
+                    reap_reparented_orphans(pid),
+                    Some(WaitStatus::Exited(pid, 5))
+                );
+            },
+        );
     }
 }

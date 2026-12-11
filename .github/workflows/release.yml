@@ -34,12 +34,12 @@ jobs:
 
           # macOS x86_64 (Intel)
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-26-intel
             artifact: nono
 
           # macOS aarch64 (Apple Silicon)
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-26
             artifact: nono
 
           # Linux aarch64 (ARM64)
@@ -97,7 +97,7 @@ jobs:
           needed="$(objdump -p "$bin" | awk '/NEEDED/ {print $2}')"
           echo "NEEDED libraries for $bin:"
           echo "$needed"
-          if echo "$needed" | grep -qi '^libdbus'; then
+          if grep -qi '^libdbus' <<< "$needed"; then
             echo "::error::$bin links libdbus — the release binary is not portable"
             exit 1
           fi
@@ -237,7 +237,7 @@ jobs:
           fi
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nono-${{ matrix.target }}
           path: artifact_staging
@@ -252,7 +252,7 @@ jobs:
       contents: read
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
@@ -277,7 +277,7 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
 
       - name: Download all artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
@@ -291,7 +291,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           draft: false
@@ -301,6 +301,140 @@ jobs:
             artifacts/*.deb
             artifacts/*.rpm
             artifacts/SHA256SUMS.txt
+
+  update-nix-hashes:
+    name: Update Nix prebuilt hashes
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Prefetch hashes and update flake.nix
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          python3 <<'PYEOF'
+          import json, os, re, subprocess, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          version = tag.lstrip("v")
+          print(f"Updating prebuilt hashes for {tag} (version {version})")
+
+          # Fetch the release to get asset names + SHA256SUMS.txt for cross-check
+          token = os.environ["GH_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+          with urllib.request.urlopen(req) as r:
+              release = json.load(r)
+
+          # Map Nix system -> release tarball target substring
+          asset_map = {
+              "x86_64-linux":    "x86_64-unknown-linux-gnu",
+              "aarch64-linux":   "aarch64-unknown-linux-gnu",
+              "aarch64-darwin":  "aarch64-apple-darwin",
+          }
+
+          asset_names = {a["name"] for a in release["assets"]}
+
+          # Parse SHA256SUMS.txt for cross-check (catches corrupted/replaced artifacts)
+          sha256sums_url = next(
+              (a["browser_download_url"] for a in release["assets"]
+               if a["name"] == "SHA256SUMS.txt"), None)
+          if not sha256sums_url:
+              raise SystemExit(f"SHA256SUMS.txt is missing from release {tag}")
+          expected_hashes = {}
+          with urllib.request.urlopen(sha256sums_url) as r:
+              for line in r.read().decode().splitlines():
+                  parts = line.split(None, 1)
+                  if len(parts) == 2:
+                      expected_hashes[parts[1].strip()] = "sha256:" + parts[0]
+
+          src = open("flake.nix").read()
+          hashes_start = src.find("prebuiltHashes = {")
+          if hashes_start == -1:
+              raise SystemExit("could not find prebuiltHashes block in flake.nix")
+          hashes_end = src.find("};", hashes_start)
+          if hashes_end == -1:
+              raise SystemExit("could not find end of prebuiltHashes block in flake.nix")
+          before_hashes = src[:hashes_start]
+          hashes_src = src[hashes_start:hashes_end]
+          after_hashes = src[hashes_end:]
+          for sys_, sub in asset_map.items():
+              # Find the tarball asset for this platform
+              match = next(
+                  (n for n in asset_names if sub in n and n.endswith(".tar.gz")), None)
+              if not match:
+                  raise SystemExit(
+                      f"no asset matching '{sub}' in release {tag}; "
+                      f"have: {sorted(asset_names)}")
+              url = f"https://github.com/{repo}/releases/download/{tag}/{match}"
+
+              # Cross-check against SHA256SUMS.txt before pinning
+              expected = expected_hashes.get(match)
+              if not expected:
+                  raise SystemExit(
+                      f"SHA256SUMS.txt has no checksum for '{match}' in release {tag}")
+              cmd = [
+                  "nix", "store", "prefetch-file", "--json", "--hash-type", "sha256",
+              ]
+              cmd += ["--expected-hash", expected]
+              cmd += [url]
+              out = json.loads(subprocess.check_output(cmd))
+              sri = out["hash"]
+              print(f"  {sys_}: {match} -> {sri}")
+
+              # Update the prebuiltHashes entry for this system
+              pat = re.compile(r'("' + re.escape(sys_) + r'" = ")([^"]*)(")')
+              hashes_src, n = pat.subn(
+                  lambda m, s=sri: m.group(1) + s + m.group(3), hashes_src, count=1)
+              if n != 1:
+                  raise SystemExit(
+                      f"could not find prebuiltHashes entry for {sys_} in flake.nix")
+
+          src = before_hashes + hashes_src + after_hashes
+          open("flake.nix", "w").write(src)
+          print(f"Updated prebuiltHashes for {version}: {list(asset_map)}")
+          PYEOF
+
+      - name: Verify prebuilt package
+        run: |
+          nix build .#prebuilt --print-build-logs
+          nix run .#prebuilt -- --version
+
+      - name: Open PR
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          commit-message: "chore(nix): update prebuilt hashes for ${{ env.RELEASE_TAG }}"
+          title: "chore(nix): update prebuilt hashes for ${{ env.RELEASE_TAG }}"
+          branch: chore/nix-hashes-${{ env.RELEASE_TAG }}
+          body: |
+            Auto-generated by the release workflow after publishing ${{ env.RELEASE_TAG }}.
+
+            Prefetches the per-platform SHA-256 hashes for the new release tarballs
+            and updates `prebuiltHashes` in `flake.nix`. The hashes are cross-checked
+            against `SHA256SUMS.txt` before pinning.
+
+            Note: PRs opened by `GITHUB_TOKEN` do not trigger downstream CI runs.
+            Review the diff before merging — it should be a hash refresh only.
+          labels: nix
 
   publish-crates:
     name: Publish to crates.io
@@ -319,7 +453,7 @@ jobs:
       - name: Publish nono (core library)
         run: |
           VERSION="${RELEASE_TAG#v}"
-          if cargo search nono --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+          if cargo search nono --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
             echo "nono $VERSION already published, skipping"
           else
             cargo publish -p nono --allow-dirty --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -332,14 +466,14 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           echo "Waiting for nono $VERSION to appear on crates.io..."
           for i in $(seq 1 30); do
-            if cargo search nono --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+            if cargo search nono --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
               echo "Found nono $VERSION on crates.io"
               break
             fi
             echo "Attempt $i: not yet indexed, retrying in 10s..."
             sleep 10
           done
-          if cargo search nono-proxy --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+          if cargo search nono-proxy --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
             echo "nono-proxy $VERSION already published, skipping"
           else
             cargo publish -p nono-proxy --allow-dirty --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -352,14 +486,14 @@ jobs:
           VERSION="${RELEASE_TAG#v}"
           echo "Waiting for nono-proxy $VERSION to appear on crates.io..."
           for i in $(seq 1 30); do
-            if cargo search nono-proxy --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+            if cargo search nono-proxy --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
               echo "Found nono-proxy $VERSION on crates.io"
               break
             fi
             echo "Attempt $i: not yet indexed, retrying in 10s..."
             sleep 10
           done
-          if cargo search nono-cli --limit 1 2>/dev/null | grep -q "\"$VERSION\""; then
+          if cargo search nono-cli --limit 1 2>/dev/null | grep "\"$VERSION\"" >/dev/null; then
             echo "nono-cli $VERSION already published, skipping"
           else
             cargo publish -p nono-cli --allow-dirty --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -377,8 +511,6 @@ jobs:
       matrix:
         repo:
           - nolabs-ai/nono-py
-          - nolabs-ai/nono-ts
-          - nolabs-ai/nono-go
           - nolabs-ai/nono-docs
     steps:
       - name: Dispatch to ${{ matrix.repo }}

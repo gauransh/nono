@@ -11,8 +11,9 @@ use crate::audit;
 use crate::config::ExternalProxyConfig;
 use crate::error::{ProxyError, Result};
 use crate::filter::ProxyFilter;
+use crate::line_reader;
 use crate::token;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tracing::debug;
 use zeroize::Zeroizing;
@@ -42,6 +43,7 @@ pub async fn connect_via_proxy(
             proxy_addr, e
         ))
     })?;
+    crate::upstream_socket::set_liveness(&proxy_stream);
 
     let mut connect_req = format!(
         "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n",
@@ -61,15 +63,18 @@ pub async fn connect_via_proxy(
 
     let mut buf_reader = BufReader::new(&mut proxy_stream);
     let mut response_line = String::new();
-    buf_reader
-        .read_line(&mut response_line)
-        .await
-        .map_err(|e| {
-            ProxyError::ExternalProxy(format!(
-                "failed to read response from external proxy: {}",
-                e
-            ))
-        })?;
+    line_reader::read_line_limited_string(
+        &mut buf_reader,
+        &mut response_line,
+        line_reader::MAX_HEADER_LINE_SIZE,
+    )
+    .await
+    .map_err(|e| {
+        ProxyError::ExternalProxy(format!(
+            "failed to read response from external proxy: {}",
+            e
+        ))
+    })?;
 
     let status = parse_status_code(&response_line)?;
     if status != 200 {
@@ -82,7 +87,13 @@ pub async fn connect_via_proxy(
     // Drain headers up to the empty line.
     loop {
         let mut line = String::new();
-        buf_reader.read_line(&mut line).await.map_err(|e| {
+        line_reader::read_line_limited_string(
+            &mut buf_reader,
+            &mut line,
+            line_reader::MAX_HEADER_LINE_SIZE,
+        )
+        .await
+        .map_err(|e| {
             ProxyError::ExternalProxy(format!("failed to drain proxy response headers: {}", e))
         })?;
         if line.trim().is_empty() {
@@ -186,8 +197,29 @@ pub async fn handle_external_proxy(
     let (host, port) = parse_connect_target(first_line)?;
     debug!("External proxy CONNECT to {}:{}", host, port);
 
-    // Validate session token (skipped when auth is disabled)
-    enforce_proxy_auth(require_auth, remaining_header, session_token)?;
+    // Answer a failed token check with a 407 challenge (RFC 9110 section
+    // 15.5.8) so reactive clients can retry with credentials.
+    if let Err(e) = enforce_proxy_auth(require_auth, remaining_header, session_token) {
+        debug!(
+            "External proxy CONNECT to {}:{} failed proxy auth: {}",
+            host, port, e
+        );
+        audit::log_denied(
+            audit_log,
+            audit::ProxyMode::External,
+            &audit::EventContext {
+                auth_mechanism: Some(nono::undo::NetworkAuditAuthMechanism::ProxyAuthorization),
+                auth_outcome: Some(nono::undo::NetworkAuditAuthOutcome::Failed),
+                denial_category: Some(nono::undo::NetworkAuditDenialCategory::AuthenticationFailed),
+                ..audit::EventContext::default()
+            },
+            &host,
+            port,
+            "proxy auth missing or invalid",
+        );
+        crate::connect::write_proxy_auth_challenge(stream).await?;
+        return Ok(());
+    }
 
     // Check cloud metadata deny list.
     // Cloud metadata endpoints are always blocked even through enterprise proxies.

@@ -147,6 +147,7 @@ mod tests {
             audit_event_count: 2,
             audit_integrity: None,
             audit_attestation: None,
+            command_policy_summary: None,
         }
     }
 
@@ -251,6 +252,8 @@ mod tests {
                 denial_category: None,
                 endpoint_policy_action: None,
                 endpoint_policy_rule: None,
+                endpoint_operation: None,
+                endpoint_protocol: None,
                 approval_backend: None,
                 credential_capture_action: None,
                 credential_capture_name: None,
@@ -282,6 +285,7 @@ mod tests {
                 merkle_root: ContentHash::from_bytes([3; 32]),
             }),
             audit_attestation: None,
+            command_policy_summary: None,
         };
         let base_digest = compute_session_digest(&base).unwrap();
 

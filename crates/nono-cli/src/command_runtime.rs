@@ -3,15 +3,16 @@ use crate::exec_strategy;
 use crate::execution_runtime::execute_sandboxed;
 use crate::launch_runtime::{
     ExecutionFlags, LaunchPlan, SessionLaunchOptions, load_configured_detach_sequence,
-    load_configured_redaction_policy, prepare_run_launch_plan, resolve_requested_workdir,
+    prepare_run_launch_plan, profile_redaction_policy, resolve_requested_workdir,
     select_exec_strategy,
 };
 use crate::output;
 use crate::profile;
 use crate::proxy_runtime::prepare_proxy_launch_options;
 use crate::sandbox_prepare::{
-    prepare_sandbox, print_allow_gpu_warning, print_allow_launch_services_warning,
-    should_auto_enable_claude_launch_services, validate_proxy_conflicts,
+    has_proxy_intent, prepare_sandbox, print_allow_gpu_warning,
+    print_allow_launch_services_warning, should_auto_enable_claude_launch_services,
+    validate_proxy_conflicts,
 };
 use crate::theme;
 use nono::{CapabilitySet, NonoError, Result};
@@ -153,25 +154,43 @@ fn resolve_program_from_profile_or_cli(
 }
 
 pub(crate) fn run_sandbox(mut run_args: RunArgs, silent: bool) -> Result<()> {
+    crate::platform_policy::prepare_start(&mut run_args.sandbox, silent)?;
     let command = run_args.command.clone();
 
     // Load profile once and reuse for binary resolution and command_args.
-    let loaded_profile = match run_args.sandbox.profile.as_ref() {
-        Some(name) => Some((
+    let loaded_profile = match (
+        &run_args.sandbox.managed_profile,
+        run_args.sandbox.profile.as_ref(),
+    ) {
+        (Some(managed), _) => Some((managed.profile.meta.name.clone(), managed.profile.clone())),
+        (None, Some(name)) => Some((
             name.clone(),
             profile::load_profile_with_extends(name, &run_args.sandbox.extends)?,
         )),
-        None => None,
+        (None, None) => None,
     };
 
     // Resolve the program: profile `binary` takes precedence over CLI trailing command.
     let (program, mut cmd_args) = resolve_program_from_profile_or_cli(
         &command,
-        loaded_profile.as_ref().map(|(n, p)| (n.as_str(), p)),
+        loaded_profile.as_ref().map(|(name, profile)| {
+            let source = if run_args.sandbox.managed_profile.is_some() {
+                run_args
+                    .sandbox
+                    .profile
+                    .as_deref()
+                    .unwrap_or("<platform-policy>")
+            } else {
+                name.as_str()
+            };
+            (source, profile)
+        }),
         silent,
     )?;
 
-    if should_auto_enable_claude_launch_services(&run_args.sandbox, &program, &cmd_args) {
+    if !crate::platform_policy::enforced::active(&run_args.sandbox)
+        && should_auto_enable_claude_launch_services(&run_args.sandbox, &program, &cmd_args)
+    {
         warn!(
             "Auto-enabling --allow-launch-services for Claude Code because no refresh-capable local auth was detected"
         );
@@ -215,7 +234,10 @@ pub(crate) fn run_sandbox(mut run_args: RunArgs, silent: bool) -> Result<()> {
                 prepared.secrets.len()
             );
         }
-        let redaction_policy = load_configured_redaction_policy()?;
+        let redaction_policy = profile_redaction_policy(
+            &prepared.redaction_extra_env_vars,
+            &prepared.redaction_derived_env_vars,
+        )?;
         output::print_dry_run(&program, &cmd_args, &redaction_policy, silent);
         return Ok(());
     }
@@ -224,7 +246,8 @@ pub(crate) fn run_sandbox(mut run_args: RunArgs, silent: bool) -> Result<()> {
     execute_sandboxed(launch_plan)
 }
 
-pub(crate) fn run_shell(args: ShellArgs, silent: bool) -> Result<()> {
+pub(crate) fn run_shell(mut args: ShellArgs, silent: bool) -> Result<()> {
+    crate::platform_policy::prepare_start(&mut args.sandbox, silent)?;
     let shell_path = args
         .shell
         .or_else(|| {
@@ -245,7 +268,10 @@ pub(crate) fn run_shell(args: ShellArgs, silent: bool) -> Result<()> {
                 prepared.secrets.len()
             );
         }
-        let redaction_policy = load_configured_redaction_policy()?;
+        let redaction_policy = profile_redaction_policy(
+            &prepared.redaction_extra_env_vars,
+            &prepared.redaction_derived_env_vars,
+        )?;
         output::print_dry_run(shell_path.as_os_str(), &[], &redaction_policy, silent);
         return Ok(());
     }
@@ -283,16 +309,25 @@ pub(crate) fn run_shell(args: ShellArgs, silent: bool) -> Result<()> {
         false,
     );
 
+    let workdir = resolve_requested_workdir(args.sandbox.workdir.as_ref());
+    let session_recording = crate::terminal_capture::settings::resolve(
+        prepared.session_recording.as_ref(),
+        &args.recording,
+        &crate::launch_runtime::launch_dir()?,
+        &workdir,
+    )?;
     let flags = ExecutionFlags {
         strategy,
-        workdir: resolve_requested_workdir(args.sandbox.workdir.as_ref()),
+        workdir,
         no_diagnostics: true,
         startup_timeout_secs: args.startup_timeout_secs,
+        session_recording,
         network,
-        redaction_policy: load_configured_redaction_policy()?,
         session: SessionLaunchOptions {
+            policy: prepared.policy_session.clone(),
             session_id: Some(session_id),
             session_name: args.name,
+            profile_name: args.sandbox.profile.clone(),
             detach_sequence: load_configured_detach_sequence()?,
             ..SessionLaunchOptions::default()
         },
@@ -329,8 +364,38 @@ fn reject_resource_limits_under_wrap(caps: &CapabilitySet) -> Result<()> {
     Ok(())
 }
 
+/// Direct exec cannot host the network approval proxy. Refuse active approval
+/// policy instead of silently running with the profile's base network grants.
+fn reject_network_approvals_under_wrap(
+    args: &SandboxArgs,
+    backends: &std::collections::BTreeMap<String, crate::command_policy::ApprovalBackendConfig>,
+) -> Result<()> {
+    if !args.allow_net && !backends.is_empty() {
+        return Err(NonoError::ConfigParse(
+            "nono wrap does not support network.approval_backends because direct exec \
+             cannot run the network approval proxy. Use `nono run` instead."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Session options for `nono wrap`.
+///
+/// Wrap has no supervisor, so it starts no session; it only records the
+/// requested profile, as `nono run` does, so that launch output (such as the
+/// registry profile hint) knows a profile was given.
+fn wrap_session_options(args: &SandboxArgs) -> SessionLaunchOptions {
+    SessionLaunchOptions {
+        profile_name: args.profile.clone(),
+        ..SessionLaunchOptions::default()
+    }
+}
+
 pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
-    let args: SandboxArgs = wrap_args.sandbox.into();
+    let mut args: SandboxArgs = wrap_args.sandbox.into();
+    crate::platform_policy::prepare_start(&mut args, silent)?;
+    crate::platform_policy::enforced::reject_wrap(args.policy_session.as_ref())?;
     let command = wrap_args.command;
     let no_diagnostics = wrap_args.no_diagnostics;
 
@@ -340,26 +405,13 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
     let program = program.clone();
     let cmd_args = cmd_args.to_vec();
 
-    if args.dry_run {
-        let prepared = prepare_sandbox(&args, silent)?;
-        reject_resource_limits_under_wrap(&prepared.caps)?;
-        reject_run_only_sandbox_policy("wrap", &args, &prepared)?;
-        if !prepared.secrets.is_empty() && !silent {
-            eprintln!(
-                "  Would inject {} credential(s) as environment variables",
-                prepared.secrets.len()
-            );
-        }
-        let redaction_policy = load_configured_redaction_policy()?;
-        output::print_dry_run(&program, &cmd_args, &redaction_policy, silent);
-        return Ok(());
-    }
-
     let prepared = prepare_sandbox(&args, silent)?;
     reject_resource_limits_under_wrap(&prepared.caps)?;
+    reject_network_approvals_under_wrap(&args, &prepared.network_approval_backends)?;
     reject_run_only_sandbox_policy("wrap", &args, &prepared)?;
 
-    if prepared.upstream_proxy.is_some()
+    if has_proxy_intent(&args, &prepared)
+        || !prepared.deny_domain.is_empty()
         || matches!(
             prepared.caps.network_mode(),
             nono::NetworkMode::ProxyOnly { .. }
@@ -368,6 +420,15 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
         return Err(NonoError::ConfigParse(
             "nono wrap does not support proxy mode (activated by profile network settings). \
              Use `nono run` instead."
+                .to_string(),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    if !prepared.isolate.is_empty() {
+        return Err(NonoError::ConfigParse(
+            "nono wrap does not support linux.isolate because direct exec has no supervisor \
+             to create the namespaces or serve the proxy bridge. Use `nono run` instead."
                 .to_string(),
         ));
     }
@@ -390,6 +451,48 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
         ));
     }
 
+    if args.managed_profile.is_some()
+        && (prepared.capability_elevation
+            || prepared
+                .command_policies
+                .as_ref()
+                .is_some_and(crate::command_policy::CommandPoliciesConfig::is_active)
+            || prepared
+                .session_recording
+                .as_ref()
+                .is_some_and(profile::SessionRecordingConfig::is_enabled))
+    {
+        return Err(NonoError::ConfigParse(
+            "nono wrap cannot apply platform policy requiring runtime approvals, command policies or recording; use `nono run` instead.".into(),
+        ));
+    }
+
+    if args.dry_run {
+        if !prepared.secrets.is_empty() && !silent {
+            eprintln!(
+                "  Would inject {} credential(s) as environment variables",
+                prepared.secrets.len()
+            );
+        }
+        let redaction_policy = profile_redaction_policy(
+            &prepared.redaction_extra_env_vars,
+            &prepared.redaction_derived_env_vars,
+        )?;
+        output::print_dry_run(&program, &cmd_args, &redaction_policy, silent);
+        return Ok(());
+    }
+
+    if args
+        .policy_session
+        .as_ref()
+        .is_some_and(|policy| policy.management_mode == "advisory")
+        && !silent
+    {
+        output::print_warning(
+            "nono wrap has no supervisor and cannot deliver session audit evidence; use `nono run` for audited sessions.",
+        );
+    }
+
     if prepared.allow_launch_services_active {
         print_allow_launch_services_warning(silent);
     }
@@ -401,6 +504,7 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
         strategy: exec_strategy::ExecStrategy::Direct,
         workdir: resolve_requested_workdir(args.workdir.as_ref()),
         no_diagnostics,
+        session: wrap_session_options(&args),
         ..ExecutionFlags::from_prepared(&prepared, silent)?
     };
     execute_sandboxed(LaunchPlan {
@@ -415,13 +519,20 @@ pub(crate) fn run_wrap(wrap_args: WrapArgs, silent: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{reject_resource_limits_under_wrap, run_shell};
+    use super::{
+        reject_network_approvals_under_wrap, reject_resource_limits_under_wrap, run_shell,
+        wrap_session_options,
+    };
     use crate::cli::{SandboxArgs, ShellArgs};
     use nono::{CapabilitySet, ResourceLimits};
     use std::path::PathBuf;
 
     #[test]
     fn shell_dry_run_rejects_block_net_with_upstream_proxy() {
+        // Sandbox preparation reads HOME and profile dirs that other tests swap.
+        let _env_lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let args = ShellArgs {
             sandbox: SandboxArgs {
                 dry_run: true,
@@ -433,6 +544,7 @@ mod tests {
             shell: Some(PathBuf::from("/bin/sh")),
             name: None,
             startup_timeout_secs: None,
+            recording: Default::default(),
             help: None,
         };
 
@@ -444,6 +556,50 @@ mod tests {
             err.to_string().contains("--block-net") && err.to_string().contains("--upstream-proxy"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn wrap_session_records_requested_profile() {
+        // The registry profile hint is suppressed only when the session
+        // carries a profile name, so wrap must record `--profile` like run.
+        let args = SandboxArgs {
+            profile: Some("nolabs-ai/claude".to_string()),
+            ..SandboxArgs::default()
+        };
+        let session = wrap_session_options(&args);
+        assert_eq!(session.profile_name.as_deref(), Some("nolabs-ai/claude"));
+        assert!(session.session_id.is_none());
+        assert!(session.policy.is_none());
+
+        let session = wrap_session_options(&SandboxArgs::default());
+        assert!(session.profile_name.is_none());
+    }
+
+    #[test]
+    fn wrap_rejects_network_approvals_unless_explicitly_disabled() {
+        let backends = std::collections::BTreeMap::from([(
+            "terminal".to_string(),
+            serde_json::from_str(r#"{"type":"terminal"}"#).expect("terminal backend"),
+        )]);
+        let args = SandboxArgs::default();
+        let error = reject_network_approvals_under_wrap(&args, &backends)
+            .expect_err("wrap must not silently drop network approval policy");
+        assert!(error.to_string().contains("network.approval_backends"));
+        assert!(error.to_string().contains("nono run"));
+        assert!(reject_network_approvals_under_wrap(&args, &Default::default()).is_ok());
+
+        // Hard blocks conflict with configured approvals; they cannot make
+        // an otherwise unsupported approval policy valid under wrap.
+        let blocked = SandboxArgs {
+            block_net: true,
+            ..Default::default()
+        };
+        assert!(reject_network_approvals_under_wrap(&blocked, &backends).is_err());
+        let unrestricted = SandboxArgs {
+            allow_net: true,
+            ..Default::default()
+        };
+        assert!(reject_network_approvals_under_wrap(&unrestricted, &backends).is_ok());
     }
 
     #[test]

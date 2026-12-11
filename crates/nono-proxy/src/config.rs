@@ -3,7 +3,7 @@
 //! Defines the configuration for the proxy server, including allowed hosts,
 //! credential routes, and external proxy settings.
 
-use globset::Glob;
+use globset::GlobBuilder;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -116,6 +116,13 @@ pub struct ProxyConfig {
     #[serde(default, skip)]
     pub oauth_capture_store_path: Option<PathBuf>,
 
+    /// Host-only command store overrides.
+    #[serde(skip)]
+    pub oauth_capture_command_stores: std::collections::HashMap<
+        String,
+        std::sync::Arc<dyn crate::oauth_capture::OAuthTokenStoreBackend>,
+    >,
+
     /// External (enterprise) proxy URL for passthrough mode.
     /// When set, CONNECT requests are chained to this proxy.
     #[serde(default)]
@@ -200,6 +207,31 @@ pub struct ProxyConfig {
     /// keep-alive and the CONNECT intercept only advertises HTTP/1.1 ALPN.
     #[serde(default)]
     pub enable_h2: bool,
+
+    /// Collect in-memory network audit events for later drain.
+    ///
+    /// Defaults to `true`. Set `false` when the CLI user passed `--no-audit`
+    /// so the proxy does not allocate the 4096-event buffer or emit
+    /// buffer-full warnings. Network filtering, credential injection, and
+    /// fail-closed auth are independent of this flag.
+    #[serde(default = "default_enable_network_audit")]
+    pub enable_network_audit: bool,
+
+    /// The sandboxed session's write policy, when this proxy instance is
+    /// serving one. Used to strip sandbox-writable PATH entries before this
+    /// host-side, unsandboxed proxy resolves `op`/`bw`/`security` by bare
+    /// name to load a keystore-backed credential (see
+    /// [`nono::keystore::load_secret_by_ref`]). `None` for the standalone
+    /// `nono proxy` command, which has no sandboxed child.
+    #[serde(default, skip)]
+    pub outer_caps: Option<nono::CapabilitySet>,
+
+    /// Session secret registry (NEP-0010 §3.1). When set, the proxy registers
+    /// every credential value it loads, refreshes, or captures so the
+    /// supervisor can redact it from terminal recordings. `None` leaves
+    /// behaviour unchanged. Skipped during (de)serialisation.
+    #[serde(default, skip)]
+    pub secret_registry: Option<crate::secret_registry::SecretRegistry>,
 }
 
 /// Pre-generated CA key material for cross-session CA reuse.
@@ -250,6 +282,7 @@ impl Default for ProxyConfig {
             routes: Vec::new(),
             oauth_capture: Vec::new(),
             oauth_capture_store_path: None,
+            oauth_capture_command_stores: Default::default(),
             external_proxy: None,
             direct_connect_ports: Vec::new(),
             no_proxy: Vec::new(),
@@ -261,6 +294,9 @@ impl Default for ProxyConfig {
             ca_validity: None,
             leaf_validity: None,
             enable_h2: false,
+            enable_network_audit: default_enable_network_audit(),
+            outer_caps: None,
+            secret_registry: None,
         }
     }
 }
@@ -272,6 +308,11 @@ pub fn default_intercept_ca_env_vars() -> Vec<String> {
         "NODE_EXTRA_CA_CERTS",
         "CURL_CA_BUNDLE",
         "GIT_SSL_CAINFO",
+        // AWS CLI / botocore reads AWS_CA_BUNDLE with higher priority than
+        // SSL_CERT_FILE and REQUESTS_CA_BUNDLE. Without this, a session-inherited
+        // AWS_CA_BUNDLE (e.g. a corporate Prisma bundle) overrides the intercept
+        // CA and breaks TLS to the intercept proxy with "UnknownCA".
+        "AWS_CA_BUNDLE",
     ]
     .into_iter()
     .map(str::to_string)
@@ -307,10 +348,20 @@ pub struct OAuthTokenEndpointConfig {
     /// Request body encoding for token refresh/exchange requests.
     #[serde(default)]
     pub request_body: OAuthTokenRequestBodyFormat,
+    /// Response body encoding for token endpoint replies. `Auto` selects JSON
+    /// or form encoding from the response's `Content-Type` header; a body
+    /// whose content type matches neither, or contradicts an explicit
+    /// `Json`/`Form` setting, is rejected rather than guessed at.
+    #[serde(default)]
+    pub response_body: OAuthTokenRequestBodyFormat,
     /// JSON request fields where phantom tokens must be resolved before
     /// forwarding token refresh/exchange requests upstream.
     #[serde(default)]
     pub request_nonce_fields: Vec<String>,
+    /// Other exact paths on this token host forwarded without capture or
+    /// credential handling. Responses are still checked for token material.
+    #[serde(default)]
+    pub passthrough_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +369,12 @@ pub struct OAuthTokenResponseFieldConfig {
     pub path: String,
     #[serde(default)]
     pub kind: OAuthTokenResponseFieldKind,
+    /// Literal template for the visible phantom, `{}` standing in for the random
+    /// body (e.g. `"sk-ant-oat01-{}"`), so a client that classifies a credential by
+    /// sniffing a token prefix still recognises it. The whole templated span is
+    /// replaced on egress, so no template literal reaches upstream. `opaque` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +396,10 @@ pub enum OAuthTokenRequestBodyFormat {
 
 fn default_bind_addr() -> IpAddr {
     IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+}
+
+fn default_enable_network_audit() -> bool {
+    true
 }
 
 fn default_require_auth() -> bool {
@@ -694,6 +755,14 @@ fn normalise_no_proxy_host(host: &str) -> String {
     lower.parse::<IpAddr>().map_or(lower, |ip| ip.to_string())
 }
 
+/// Prefix marking a synthetic endpoint-authorization route created by the CLI
+/// (`partition_allow_domain`) for an `allow_domain` entry with `endpoints`.
+/// The route gates requests to the domain's endpoints and carries no
+/// credential. Shared between the creation site (`nono-cli`) and the match
+/// site (`credential_env_vars` in `server.rs`) so renaming one cannot
+/// silently reintroduce the vars this prefix suppresses (see #2286).
+pub const ENDPOINT_ROUTE_PREFIX: &str = "_ep_";
+
 /// Configuration for a reverse proxy credential route.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteConfig {
@@ -707,6 +776,11 @@ pub struct RouteConfig {
     /// Keystore account name to load the credential from.
     /// If `None`, no credential is injected.
     pub credential_key: Option<String>,
+
+    /// Broker credential names this route redeems from a caller-presented phantom.
+    /// Non-empty forces `requires_intercept`; not honored with `aws_auth`/`spiffe`.
+    #[serde(default)]
+    pub redeem_phantoms: Vec<String>,
 
     /// Injection mode (default: "header")
     #[serde(default)]
@@ -761,6 +835,14 @@ pub struct RouteConfig {
     /// otherwise produce a nonsensical env var name.
     #[serde(default)]
     pub env_var: Option<String>,
+
+    /// Template for the phantom token placed in `env_var`, with `{}` replaced by
+    /// the session token (e.g. `ghp_{}`), for clients that reject tokens lacking a
+    /// known prefix. When set, the route accepts only the rendered value, not the
+    /// bare token. A compatibility shim, not a per-route secret. Independent of
+    /// `credential_format`, which shapes the outbound real credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phantom_format: Option<String>,
 
     /// Optional L7 endpoint rules for method+path filtering.
     ///
@@ -957,6 +1039,91 @@ pub struct ProxyInjectConfig {
     pub query_param_name: Option<String>,
 }
 
+/// URL path glob of an endpoint rule, normalized on construction.
+///
+/// Request paths are matched after [`normalize_path`], which strips the
+/// trailing slash, so a pattern such as `/3322/` could never match a request
+/// for `/3322/` (normalized to `/3322`): allow rules silently failed and deny
+/// or approve rules never fired. Every constructor (including
+/// deserialization) therefore strips trailing slashes, keeping the root `/`.
+/// The normalized pattern matches exactly what the slash-less form matches,
+/// so this never broadens a grant. Nothing else is rewritten because the
+/// value is a glob, not a request path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct EndpointPath(String);
+
+impl EndpointPath {
+    /// Build a normalized endpoint path pattern.
+    #[must_use]
+    pub fn new(pattern: impl Into<String>) -> Self {
+        let mut pattern = pattern.into();
+        let trimmed_len = pattern.trim_end_matches('/').len();
+        if trimmed_len == 0 && !pattern.is_empty() {
+            pattern.truncate(1);
+        } else {
+            pattern.truncate(trimmed_len);
+        }
+        Self(pattern)
+    }
+
+    /// The normalized pattern.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for EndpointPath {
+    fn from(pattern: String) -> Self {
+        Self::new(pattern)
+    }
+}
+
+impl From<&str> for EndpointPath {
+    fn from(pattern: &str) -> Self {
+        Self::new(pattern)
+    }
+}
+
+impl From<EndpointPath> for String {
+    fn from(path: EndpointPath) -> Self {
+        path.0
+    }
+}
+
+impl std::ops::Deref for EndpointPath {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for EndpointPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for EndpointPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<str> for EndpointPath {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for EndpointPath {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
 /// An HTTP method+path access rule for reverse proxy endpoint filtering.
 ///
 /// Used to restrict which API endpoints an agent can access through a
@@ -969,7 +1136,7 @@ pub struct EndpointRule {
     pub method: String,
     /// URL path pattern with glob segments.
     /// Example: "/api/v4/projects/*/merge_requests/**"
-    pub path: String,
+    pub path: EndpointPath,
 }
 
 /// L7 endpoint action used by route endpoint policies.
@@ -1008,13 +1175,17 @@ impl Default for EndpointPolicyDefault {
 #[serde(deny_unknown_fields)]
 pub struct EndpointPolicyRule {
     pub method: String,
-    pub path: String,
+    pub path: EndpointPath,
     #[serde(default)]
     pub backend: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// AWS operation-name globs (`aws_auth` routes only). `Unknown` is the
+    /// literal name used when the operation cannot be determined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operations: Option<Vec<String>>,
 }
 
 /// Explicit L7 endpoint policy for a route.
@@ -1031,6 +1202,50 @@ pub struct EndpointPolicyConfig {
     pub allow: Vec<EndpointPolicyRule>,
 }
 
+impl EndpointPolicyConfig {
+    /// The policy a legacy `endpoint_rules` allow-list stands for: allow the
+    /// listed rules and deny everything else, or allow everything when the
+    /// list is empty.
+    #[must_use]
+    pub fn from_legacy_rules(rules: &[EndpointRule]) -> Self {
+        let allow = rules
+            .iter()
+            .map(|rule| EndpointPolicyRule {
+                method: rule.method.clone(),
+                path: rule.path.clone(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+                operations: None,
+            })
+            .collect::<Vec<_>>();
+        let default = if allow.is_empty() {
+            EndpointPolicyDefault {
+                decision: EndpointPolicyDecision::Allow,
+                backend: None,
+                timeout_secs: None,
+            }
+        } else {
+            EndpointPolicyDefault::default()
+        };
+        Self {
+            default,
+            deny: Vec::new(),
+            approve: Vec::new(),
+            allow,
+        }
+    }
+
+    /// `true` when the policy does not require L7 visibility.
+    #[must_use]
+    pub fn allows_all_without_l7(&self) -> bool {
+        self.deny.is_empty()
+            && self.approve.is_empty()
+            && self.allow.is_empty()
+            && self.default.decision == EndpointPolicyDecision::Allow
+    }
+}
+
 /// Pre-compiled endpoint rules for the request hot path.
 ///
 /// Built once at proxy startup from `EndpointRule` definitions. Holds
@@ -1043,6 +1258,8 @@ pub struct CompiledEndpointRules {
 struct CompiledRule {
     method: String,
     matcher: globset::GlobMatcher,
+    /// The pattern is the catch-all `/**` (see [`is_catch_all_path`]).
+    catch_all: bool,
 }
 
 /// Compiled explicit endpoint policy for the request hot path.
@@ -1056,14 +1273,60 @@ pub struct CompiledEndpointPolicy {
 
 struct CompiledPolicyRule {
     method: String,
-    path: String,
+    path: EndpointPath,
     matcher: globset::GlobMatcher,
+    /// The pattern is the catch-all `/**` (see [`is_catch_all_path`]).
+    catch_all: bool,
     backend: Option<String>,
     reason: Option<String>,
     timeout_secs: Option<u64>,
+    operations: Option<globset::GlobSet>,
+    operations_src: Vec<String>,
+}
+
+impl CompiledPolicyRule {
+    fn label(&self) -> String {
+        format!("{} {}{}", self.method, self.path, self.operations_suffix())
+    }
+
+    fn operations_suffix(&self) -> String {
+        if self.operations_src.is_empty() {
+            String::new()
+        } else {
+            format!(" ops={}", self.operations_src.join(","))
+        }
+    }
+}
+
+/// Request attributes evaluated by [`CompiledEndpointPolicy::evaluate_request`].
+#[derive(Debug, Clone, Copy)]
+pub struct EndpointRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    /// Resolved AWS operation name. `None` is evaluated as `Unknown`.
+    pub operation: Option<&'a str>,
+}
+
+/// Operation name used when the AWS operation cannot be determined.
+pub const UNKNOWN_OPERATION: &str = "Unknown";
+
+/// `rule_label` of the denial for a path refused as ambiguous.
+pub const AMBIGUOUS_PATH_RULE_LABEL: &str = "endpoint_policy.ambiguous_path";
+
+/// Verdict of a legacy endpoint allow-list for one method and path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointRulesVerdict {
+    /// A rule allows the request, or no rules are defined.
+    Allowed,
+    /// No rule for the method matches the path.
+    NoRuleMatched,
+    /// A path-specific rule applies to the method and the path is ambiguous,
+    /// so it was refused before matching.
+    AmbiguousPath,
 }
 
 /// Result of evaluating a compiled endpoint policy.
+#[derive(Debug)]
 pub enum EndpointPolicyOutcome<'a> {
     Allow {
         rule_label: String,
@@ -1129,9 +1392,12 @@ impl CompiledUpgradeRules {
     /// `true` if `protocol`+`method`+`path` matches one of the compiled
     /// rules. `path` is normalized (query string stripped, percent-decoded,
     /// trailing slash removed) before comparison so callers can pass the raw
-    /// request path.
+    /// request path. Ambiguous paths (see [`path_is_ambiguous`]) never match.
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
+        if path_is_ambiguous(path) {
+            return false;
+        }
         let normalized = normalize_path(path);
         self.rules.iter().any(|r| r.path == normalized)
     }
@@ -1148,11 +1414,14 @@ impl CompiledEndpointRules {
     pub fn compile(rules: &[EndpointRule]) -> Result<Self, String> {
         let mut compiled = Vec::with_capacity(rules.len());
         for rule in rules {
-            let glob = Glob::new(&rule.path)
+            let glob = GlobBuilder::new(&rule.path)
+                .literal_separator(true)
+                .build()
                 .map_err(|e| format!("invalid endpoint path pattern '{}': {}", rule.path, e))?;
             compiled.push(CompiledRule {
                 method: rule.method.clone(),
                 matcher: glob.compile_matcher(),
+                catch_all: is_catch_all_path(&rule.path),
             });
         }
         Ok(Self { rules: compiled })
@@ -1165,16 +1434,42 @@ impl CompiledEndpointRules {
     }
 
     /// `true` if method+path matches a rule, or if no rules are defined.
+    /// Ambiguous paths (see [`path_is_ambiguous`]) never match, unless every
+    /// rule for `method` is the catch-all `/**`: the verdict is then the same
+    /// for every reading of the path, so there is no boundary to bypass.
     #[must_use]
     pub fn is_allowed(&self, method: &str, path: &str) -> bool {
+        self.check(method, path) == EndpointRulesVerdict::Allowed
+    }
+
+    /// Like [`Self::is_allowed`], but says why a request is refused.
+    #[must_use]
+    pub fn check(&self, method: &str, path: &str) -> EndpointRulesVerdict {
         if self.rules.is_empty() {
-            return true;
+            return EndpointRulesVerdict::Allowed;
+        }
+        let mut for_method = self
+            .rules
+            .iter()
+            .filter(|r| method_applies(&r.method, method))
+            .peekable();
+        if for_method.peek().is_none() {
+            return EndpointRulesVerdict::NoRuleMatched;
+        }
+        if for_method.all(|r| r.catch_all) {
+            return EndpointRulesVerdict::Allowed;
+        }
+        if path_is_ambiguous(path) {
+            return EndpointRulesVerdict::AmbiguousPath;
         }
         let normalized = normalize_path(path);
-        self.rules.iter().any(|r| {
-            (r.method == "*" || r.method.eq_ignore_ascii_case(method))
-                && r.matcher.is_match(&normalized)
-        })
+        if self.rules.iter().any(|r| {
+            method_applies(&r.method, method) && (r.catch_all || r.matcher.is_match(&normalized))
+        }) {
+            EndpointRulesVerdict::Allowed
+        } else {
+            EndpointRulesVerdict::NoRuleMatched
+        }
     }
 }
 
@@ -1189,35 +1484,12 @@ impl CompiledEndpointPolicy {
             return Self::compile_explicit(policy);
         }
 
-        let allow = legacy_rules
-            .iter()
-            .map(|rule| EndpointPolicyRule {
-                method: rule.method.clone(),
-                path: rule.path.clone(),
-                backend: None,
-                reason: None,
-                timeout_secs: None,
-            })
-            .collect::<Vec<_>>();
-        let default = if allow.is_empty() {
-            EndpointPolicyDefault {
-                decision: EndpointPolicyDecision::Allow,
-                backend: None,
-                timeout_secs: None,
-            }
-        } else {
-            EndpointPolicyDefault::default()
-        };
-        Self::compile_explicit(&EndpointPolicyConfig {
-            default,
-            deny: Vec::new(),
-            approve: Vec::new(),
-            allow,
-        })
-        .map(|mut compiled| {
-            compiled.explicit = false;
-            compiled
-        })
+        Self::compile_explicit(&EndpointPolicyConfig::from_legacy_rules(legacy_rules)).map(
+            |mut compiled| {
+                compiled.explicit = false;
+                compiled
+            },
+        )
     }
 
     fn compile_explicit(policy: &EndpointPolicyConfig) -> Result<Self, String> {
@@ -1246,26 +1518,122 @@ impl CompiledEndpointPolicy {
     }
 
     /// Evaluate method+path using deny, approve, allow, default precedence.
+    /// Ambiguous paths (see [`path_is_ambiguous`]) are denied whenever the
+    /// policy's outcome for the method can depend on the path.
     #[must_use]
     pub fn evaluate<'a>(&'a self, method: &str, path: &str) -> EndpointPolicyOutcome<'a> {
+        self.evaluate_request(&EndpointRequest {
+            method,
+            path,
+            operation: None,
+        })
+    }
+
+    /// `true` when any rule constrains the AWS operation name.
+    #[must_use]
+    pub fn has_operation_rules(&self) -> bool {
+        self.deny
+            .iter()
+            .chain(&self.approve)
+            .chain(&self.allow)
+            .any(|r| r.operations.is_some())
+    }
+
+    /// `true` when a deny or approve rule with `operations` matches the
+    /// `Unknown` operation for some method and path.
+    #[must_use]
+    pub fn restrictive_rule_matches_unknown(&self) -> bool {
+        self.deny.iter().chain(&self.approve).any(|r| {
+            r.operations
+                .as_ref()
+                .is_some_and(|set| set.is_match(UNKNOWN_OPERATION))
+        })
+    }
+
+    /// `true` when the default decision is allow.
+    #[must_use]
+    pub fn default_allows(&self) -> bool {
+        self.default.decision == EndpointPolicyDecision::Allow
+    }
+
+    /// `true` when the outcome for `method` is the same for every possible
+    /// path, so no reading of an ambiguous path can change it: every rule
+    /// that applies to the method is an unconditional catch-all `/**`, or no
+    /// rule applies and the default allows or denies. Rules with `operations`
+    /// and the `approve` default are excluded because their outcome or
+    /// approval scope can still depend on the request.
+    fn verdict_ignores_path(&self, method: &str) -> bool {
+        let mut any_rule = false;
+        for rule in self.deny.iter().chain(&self.approve).chain(&self.allow) {
+            if !method_applies(&rule.method, method) {
+                continue;
+            }
+            if !rule.catch_all || rule.operations.is_some() {
+                return false;
+            }
+            any_rule = true;
+        }
+        any_rule || self.default.decision != EndpointPolicyDecision::Approve
+    }
+
+    /// `true` when this policy refuses `path` for `method` as ambiguous: the
+    /// path is ambiguous and the policy's outcome for the method can depend
+    /// on how the path is read.
+    #[must_use]
+    pub fn refuses_ambiguous_path(&self, method: &str, path: &str) -> bool {
+        !self.allows_all_without_l7()
+            && path_is_ambiguous(path)
+            && !self.verdict_ignores_path(method)
+    }
+
+    /// The denial for a path refused as ambiguous.
+    #[must_use]
+    pub fn ambiguous_path_denial() -> EndpointPolicyOutcome<'static> {
+        EndpointPolicyOutcome::Deny {
+            reason: Some(
+                "request path contains segments an upstream may resolve differently \
+                 than the endpoint policy matcher (path parameters, encoded \
+                 separators, or double-encoding); refusing to forward",
+            ),
+            rule_label: AMBIGUOUS_PATH_RULE_LABEL.to_string(),
+        }
+    }
+
+    /// Evaluate a request using deny, approve, allow, default precedence.
+    #[must_use]
+    pub fn evaluate_request<'a>(&'a self, req: &EndpointRequest<'_>) -> EndpointPolicyOutcome<'a> {
+        let EndpointRequest {
+            method,
+            path,
+            operation,
+        } = *req;
+        let operation = operation.unwrap_or(UNKNOWN_OPERATION);
+        if self.refuses_ambiguous_path(method, path) {
+            return Self::ambiguous_path_denial();
+        }
         let normalized = normalize_path(path);
-        if let Some(rule) = first_policy_match(&self.deny, method, &normalized) {
+        if let Some(rule) = first_policy_match(&self.deny, method, &normalized, operation) {
             return EndpointPolicyOutcome::Deny {
                 reason: rule.reason.as_deref(),
-                rule_label: format!("endpoint_policy.deny[{} {}]", rule.method, rule.path),
+                rule_label: format!("endpoint_policy.deny[{}]", rule.label()),
             };
         }
-        if let Some(rule) = first_policy_match(&self.approve, method, &normalized) {
+        if let Some(rule) = first_policy_match(&self.approve, method, &normalized, operation) {
             return EndpointPolicyOutcome::Approve {
                 backend: rule.backend.as_deref(),
                 reason: rule.reason.as_deref(),
                 timeout_secs: rule.timeout_secs,
-                rule_label: format!("endpoint_policy.approve[{} {}]", rule.method, rule.path),
+                rule_label: format!(
+                    "endpoint_policy.approve[{} {}{}]",
+                    approval_scope_method(method),
+                    approval_scope_path(&rule.path, &normalized),
+                    rule.operations_suffix()
+                ),
             };
         }
-        if let Some(rule) = first_policy_match(&self.allow, method, &normalized) {
+        if let Some(rule) = first_policy_match(&self.allow, method, &normalized, operation) {
             return EndpointPolicyOutcome::Allow {
-                rule_label: format!("endpoint_policy.allow[{} {}]", rule.method, rule.path),
+                rule_label: format!("endpoint_policy.allow[{}]", rule.label()),
             };
         }
 
@@ -1277,11 +1645,17 @@ impl CompiledEndpointPolicy {
                 reason: None,
                 rule_label: "endpoint_policy.default".to_string(),
             },
+            // The default has no pattern to scope by, so an answer covers only
+            // the exact method and path that reached it.
             EndpointPolicyDecision::Approve => EndpointPolicyOutcome::Approve {
                 backend: self.default.backend.as_deref(),
                 reason: None,
                 timeout_secs: self.default.timeout_secs,
-                rule_label: "endpoint_policy.default".to_string(),
+                rule_label: format!(
+                    "endpoint_policy.default[{} {}]",
+                    approval_scope_method(method),
+                    escape_glob(&normalized)
+                ),
             },
         }
     }
@@ -1290,28 +1664,183 @@ impl CompiledEndpointPolicy {
 fn compile_policy_rules(rules: &[EndpointPolicyRule]) -> Result<Vec<CompiledPolicyRule>, String> {
     let mut compiled = Vec::with_capacity(rules.len());
     for rule in rules {
-        let glob = Glob::new(&rule.path)
+        let glob = GlobBuilder::new(&rule.path)
+            .literal_separator(true)
+            .build()
             .map_err(|e| format!("invalid endpoint path pattern '{}': {}", rule.path, e))?;
+        let (operations, operations_src) = match &rule.operations {
+            Some(ops) => (Some(compile_operation_globs(ops)?), ops.clone()),
+            None => (None, Vec::new()),
+        };
         compiled.push(CompiledPolicyRule {
             method: rule.method.clone(),
             path: rule.path.clone(),
             matcher: glob.compile_matcher(),
+            catch_all: is_catch_all_path(&rule.path),
             backend: rule.backend.clone(),
             reason: rule.reason.clone(),
             timeout_secs: rule.timeout_secs,
+            operations,
+            operations_src,
         });
     }
     Ok(compiled)
+}
+
+/// The request method as it appears in an approval scope. Scopes always name
+/// the request's method, never a rule's `*`, so a session answer for `GET`
+/// does not cover `POST`.
+fn approval_scope_method(method: &str) -> String {
+    method.to_ascii_uppercase()
+}
+
+/// The part of an `approve` rule that one session answer covers: the rule
+/// `pattern` with every wildcard segment before the first `**` replaced by the
+/// request segment it matched. The first `**` and everything after it stay as
+/// written, so `/*/*/**` on `/torvalds/linux/info/refs` yields
+/// `/torvalds/linux/**`.
+///
+/// The result is both the approval `rule_label` shown to the backend and the
+/// session-cache key, so it must never cover more than the rule matched. When
+/// the pattern segments cannot be aligned with the request segments (a brace
+/// spanning `/`, or any class, which may match `/`), the whole normalized
+/// request path is the scope.
+/// Filled-in values have glob metacharacters escaped so a request segment
+/// named `*` cannot read as a wildcard.
+fn approval_scope_path(pattern: &str, normalized_path: &str) -> String {
+    let mut request_segments = normalized_path.split('/').skip(1);
+    let mut scoped = Vec::new();
+    let mut pattern_segments = pattern.split('/');
+    if pattern_segments.next() != Some("") {
+        return escape_glob(normalized_path);
+    }
+    while let Some(segment) = pattern_segments.next() {
+        if segment == "**" {
+            scoped.push(segment.to_string());
+            scoped.extend(pattern_segments.map(str::to_string));
+            return format!("/{}", scoped.join("/"));
+        }
+        // A class can match `/` even with `literal_separator` (`[!x]`,
+        // `[.-0]`), so a segment holding one may span request segments.
+        if !segment_is_balanced(segment) || segment.contains('[') {
+            return escape_glob(normalized_path);
+        }
+        let Some(value) = request_segments.next() else {
+            return escape_glob(normalized_path);
+        };
+        if segment.contains(GLOB_METACHARACTERS) {
+            scoped.push(escape_glob(value));
+        } else {
+            scoped.push(segment.to_string());
+        }
+    }
+    format!("/{}", scoped.join("/"))
+}
+
+const GLOB_METACHARACTERS: [char; 7] = ['*', '?', '[', ']', '{', '}', '\\'];
+
+fn segment_is_balanced(segment: &str) -> bool {
+    let mut braces = 0usize;
+    let mut brackets = 0usize;
+    for ch in segment.chars() {
+        match ch {
+            '{' => braces = braces.saturating_add(1),
+            '}' => match braces.checked_sub(1) {
+                Some(depth) => braces = depth,
+                None => return false,
+            },
+            '[' => brackets = brackets.saturating_add(1),
+            ']' => match brackets.checked_sub(1) {
+                Some(depth) => brackets = depth,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    braces == 0 && brackets == 0
+}
+
+fn escape_glob(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if GLOB_METACHARACTERS.contains(&ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Validate and compile `operations` patterns: non-empty list of 1-256 byte
+/// patterns over `[A-Za-z0-9_*?]` (no classes, alternation or separators).
+pub fn compile_operation_globs(patterns: &[String]) -> Result<globset::GlobSet, String> {
+    if patterns.is_empty() {
+        return Err("endpoint policy 'operations' must not be empty".to_string());
+    }
+    let mut builder = globset::GlobSetBuilder::new();
+    for p in patterns {
+        validate_operation_pattern(p)?;
+        let glob = GlobBuilder::new(p)
+            .literal_separator(false)
+            .build()
+            .map_err(|e| format!("invalid operation pattern '{}': {}", p, e))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("invalid operations: {}", e))
+}
+
+/// `true` when the patterns are valid and match the `Unknown` operation.
+#[must_use]
+pub fn operations_match_unknown(patterns: &[String]) -> bool {
+    compile_operation_globs(patterns).is_ok_and(|set| set.is_match(UNKNOWN_OPERATION))
+}
+
+/// Check a single `operations` pattern against the allowed charset.
+pub fn validate_operation_pattern(p: &str) -> Result<(), String> {
+    if p.is_empty() || p.len() > 256 {
+        return Err(format!(
+            "operation pattern must be 1-256 bytes (got {} bytes)",
+            p.len()
+        ));
+    }
+    if !p
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'*' | b'?'))
+    {
+        return Err(format!(
+            "operation pattern '{}' may only contain [A-Za-z0-9_*?]",
+            p
+        ));
+    }
+    Ok(())
+}
+
+/// `true` if a rule written for `rule_method` applies to a request `method`.
+fn method_applies(rule_method: &str, method: &str) -> bool {
+    rule_method == "*" || rule_method.eq_ignore_ascii_case(method)
+}
+
+/// `true` for the catch-all pattern `/**`, which matches every request path.
+/// Such a rule is matched without consulting the glob, so its verdict cannot
+/// depend on how a path is decoded or normalized.
+fn is_catch_all_path(pattern: &EndpointPath) -> bool {
+    pattern.as_str() == "/**"
 }
 
 fn first_policy_match<'a>(
     rules: &'a [CompiledPolicyRule],
     method: &str,
     normalized_path: &str,
+    operation: &str,
 ) -> Option<&'a CompiledPolicyRule> {
     rules.iter().find(|r| {
-        (r.method == "*" || r.method.eq_ignore_ascii_case(method))
-            && r.matcher.is_match(normalized_path)
+        method_applies(&r.method, method)
+            && (r.catch_all || r.matcher.is_match(normalized_path))
+            && r.operations
+                .as_ref()
+                .is_none_or(|set| set.is_match(operation))
     })
 }
 
@@ -1348,7 +1877,9 @@ fn endpoint_allowed(rules: &[EndpointRule], method: &str, path: &str) -> bool {
     let normalized = normalize_path(path);
     rules.iter().any(|r| {
         (r.method == "*" || r.method.eq_ignore_ascii_case(method))
-            && Glob::new(&r.path)
+            && GlobBuilder::new(&r.path)
+                .literal_separator(true)
+                .build()
                 .ok()
                 .map(|g| g.compile_matcher())
                 .is_some_and(|m| m.is_match(&normalized))
@@ -1394,6 +1925,45 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
+/// `true` if an upstream could resolve `path` to a different resource than
+/// the form [`normalize_path`] produces for policy matching
+/// (GHSA-8r33-hr9m-69wh). The raw path is what gets forwarded, and no single
+/// normalization matches every upstream, so divergent paths are rejected
+/// rather than normalized: `;` (servlet path parameters turn `..;x` into a
+/// dot-segment), `\` (alternate separator), residual `%` after one decode
+/// (double-decoding upstreams), raw `%2e`/`%2f` (segment-boundary
+/// disagreement), and control characters (NUL truncation). The query string
+/// is exempt, and literal `.`/`..` segments are resolved consistently by
+/// both sides.
+fn path_is_ambiguous(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") {
+        return true;
+    }
+    let binary = urlencoding::decode_binary(path.as_bytes());
+    let decoded = String::from_utf8_lossy(&binary);
+    decoded
+        .chars()
+        .any(|c| c == ';' || c == '\\' || c == '%' || c.is_control())
+}
+
+/// Why an endpoint allow-list refused a request, for denial logs.
+/// `ambiguous_path` is the matcher's own verdict (a denial labelled
+/// [`AMBIGUOUS_PATH_RULE_LABEL`] or [`EndpointRulesVerdict::AmbiguousPath`]),
+/// not a property of the path alone: a method no rule names is "no rule
+/// matched" whatever the path.
+#[must_use]
+pub fn endpoint_rules_denial_cause(ambiguous_path: bool) -> &'static str {
+    if ambiguous_path {
+        "ambiguous path (encoded separator or dot, path parameter, backslash, \
+         double-encoding, or control character) is only allowed where every rule \
+         for the method is /**"
+    } else {
+        "no rule matched"
+    }
+}
+
 fn default_inject_header() -> String {
     "Authorization".to_string()
 }
@@ -1413,6 +1983,33 @@ pub fn resolved_credential_format(inject_header: &str, credential_format: Option
             }
         }
     }
+}
+
+/// RFC 7230 `token`: whether `name` is a valid HTTP header field name.
+/// Shared predicate for every header-name validation across the workspace.
+#[must_use]
+pub fn is_http_header_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
 }
 
 /// Configuration for an external (enterprise) proxy.
@@ -1470,9 +2067,52 @@ pub struct OAuth2Config {
     /// Mutually exclusive with `client_id`/`client_secret`.
     #[serde(default)]
     pub client_assertion: Option<ClientAssertionConfig>,
-    /// Extra parameters merged into the token exchange POST body verbatim.
+    /// Extra parameters appended to the token exchange POST body. Keys that
+    /// the grant itself sets are rejected; see [`validate_oauth2_extra_params`].
     #[serde(default)]
     pub extra_params: std::collections::HashMap<String, String>,
+}
+
+/// Token request parameters set by nono's grants, matched case-insensitively.
+const RESERVED_OAUTH2_PARAMS: &[&str] = &[
+    "grant_type",
+    "client_id",
+    "client_secret",
+    "scope",
+    "client_assertion",
+    "client_assertion_type",
+    "assertion",
+];
+
+/// Validate `OAuth2Config::extra_params`, shared by the profile loader and the
+/// proxy route builder so the rules cannot drift.
+///
+/// Rejects empty keys and keys nono already sends: RFC 6749 §3.2 forbids
+/// repeating a request parameter, and a repeated `grant_type` or credential
+/// parameter could make the server read a different value than nono intends.
+///
+/// # Errors
+///
+/// Returns a message describing the first invalid key.
+pub fn validate_oauth2_extra_params(
+    params: &std::collections::HashMap<String, String>,
+) -> std::result::Result<(), String> {
+    let mut keys: Vec<&String> = params.keys().collect();
+    keys.sort();
+    for key in keys {
+        if key.is_empty() {
+            return Err("auth.extra_params keys cannot be empty".to_string());
+        }
+        if RESERVED_OAUTH2_PARAMS
+            .iter()
+            .any(|reserved| key.eq_ignore_ascii_case(reserved))
+        {
+            return Err(format!(
+                "auth.extra_params cannot set '{key}': nono sets it for the token request"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1487,6 +2127,50 @@ pub enum ClientAssertionConfig {
     },
 }
 
+/// Validate an `aws_auth.profiles` map.
+///
+/// Shared by every config surface that accepts `aws_auth` so the rules cannot
+/// drift. Requires at least one entry; each key must look like an AWS access
+/// key ID (16-128 uppercase letters or digits) so it can match the `Credential=`
+/// scope of a SigV4 header; each value follows the `profile` rules (non-empty,
+/// no whitespace); and no profile may appear twice.
+///
+/// # Errors
+///
+/// Returns a message describing the first invalid entry.
+pub fn validate_aws_auth_profiles(
+    profiles: &std::collections::BTreeMap<String, String>,
+) -> std::result::Result<(), String> {
+    if profiles.is_empty() {
+        return Err(
+            "aws_auth.profiles must map at least one placeholder access key ID \
+                    to a profile; omit the field to sign with a single profile"
+                .to_string(),
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (access_key_id, profile) in profiles {
+        if !crate::aws::sign::is_access_key_id(access_key_id) {
+            return Err(format!(
+                "aws_auth.profiles key '{access_key_id}' is not a valid access key ID \
+                 (16-128 uppercase letters or digits)"
+            ));
+        }
+        if profile.is_empty() || profile.contains(char::is_whitespace) {
+            return Err(format!(
+                "aws_auth.profiles entry '{access_key_id}' must map to a non-empty \
+                 profile name with no whitespace"
+            ));
+        }
+        if !seen.insert(profile.as_str()) {
+            return Err(format!(
+                "aws_auth.profiles maps more than one access key ID to profile '{profile}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// AWS SigV4 signing configuration for a credential route.
 ///
 /// When present on a route, the proxy will sign outbound requests using AWS
@@ -1495,7 +2179,7 @@ pub enum ClientAssertionConfig {
 /// the upstream URL.
 ///
 /// Mutually exclusive with `credential_key` and `oauth2`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct AwsAuthConfig {
     /// AWS profile name to use for credentials.
@@ -1505,10 +2189,22 @@ pub struct AwsAuthConfig {
     #[serde(default)]
     pub profile: Option<String>,
 
+    /// Operator-approved signing profiles, keyed by placeholder access key ID.
+    ///
+    /// When set, each request picks its signing profile by the access key ID
+    /// in the `Credential=` scope of its own `Authorization` header: the child
+    /// holds one placeholder key per allowed profile, and the proxy signs with
+    /// the mapped host profile. A request whose key ID is missing or unlisted
+    /// is rejected with 403. Mutually exclusive with `profile`.
+    #[serde(default)]
+    pub profiles: Option<std::collections::BTreeMap<String, String>>,
+
     /// Explicit SigV4 signing region (e.g., `"us-east-1"`).
     /// If omitted, auto-detected from the upstream URL.
     /// Must be non-empty and lowercase if provided (SigV4 credential scope
     /// requires lowercase region codes).
+    /// Must be omitted when the upstream is `https://{service}.*.amazonaws.com`;
+    /// the region is then taken from each request's host.
     #[serde(default)]
     pub region: Option<String>,
 
@@ -1524,6 +2220,33 @@ pub struct AwsAuthConfig {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_http_header_token_char_alphanumeric() {
+        assert!(is_http_header_token("aZ09"));
+    }
+
+    #[test]
+    fn test_http_header_token_char_special_chars() {
+        // valid special chars in header token names: !#$%&'*+-.^_`|~
+        for c in "!#$%&'*+-.^_`|~".chars() {
+            assert!(
+                is_http_header_token(&c.to_string()),
+                "Expected '{c}' to be a valid tchar"
+            );
+        }
+    }
+
+    #[test]
+    fn test_http_header_token_char_rejects_invalid() {
+        // Control chars, space, colon, parentheses should be rejected
+        assert!(!is_http_header_token("a b"));
+        assert!(!is_http_header_token("a:b"));
+        assert!(!is_http_header_token("a(b"));
+        assert!(!is_http_header_token("a)b"));
+        assert!(!is_http_header_token("a\rb"));
+        assert!(!is_http_header_token("a\nb"));
+    }
 
     #[test]
     fn test_default_config() {
@@ -1647,6 +2370,13 @@ mod tests {
         let deserialized: ProxyConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.allowed_hosts, vec!["api.openai.com"]);
         assert_eq!(deserialized.no_proxy, vec!["redis"]);
+        assert!(deserialized.enable_network_audit);
+    }
+
+    #[test]
+    fn test_enable_network_audit_defaults_true_when_absent() {
+        let config: ProxyConfig = serde_json::from_str(r#"{"allowed_hosts":[]}"#).unwrap();
+        assert!(config.enable_network_audit);
     }
 
     #[test]
@@ -1694,7 +2424,7 @@ mod tests {
     fn test_endpoint_rule_exact_path() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/v1/chat/completions".to_string(),
+            path: "/v1/chat/completions".into(),
         };
         assert!(check(&rule, "GET", "/v1/chat/completions"));
         assert!(!check(&rule, "GET", "/v1/chat"));
@@ -1705,7 +2435,7 @@ mod tests {
     fn test_endpoint_rule_method_case_insensitive() {
         let rule = EndpointRule {
             method: "get".to_string(),
-            path: "/api".to_string(),
+            path: "/api".into(),
         };
         assert!(check(&rule, "GET", "/api"));
         assert!(check(&rule, "Get", "/api"));
@@ -1715,7 +2445,7 @@ mod tests {
     fn test_endpoint_rule_method_wildcard() {
         let rule = EndpointRule {
             method: "*".to_string(),
-            path: "/api/resource".to_string(),
+            path: "/api/resource".into(),
         };
         assert!(check(&rule, "GET", "/api/resource"));
         assert!(check(&rule, "DELETE", "/api/resource"));
@@ -1726,7 +2456,7 @@ mod tests {
     fn test_endpoint_rule_method_mismatch() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/resource".to_string(),
+            path: "/api/resource".into(),
         };
         assert!(!check(&rule, "POST", "/api/resource"));
         assert!(!check(&rule, "DELETE", "/api/resource"));
@@ -1736,7 +2466,7 @@ mod tests {
     fn test_endpoint_rule_single_wildcard() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/v4/projects/*/merge_requests".to_string(),
+            path: "/api/v4/projects/*/merge_requests".into(),
         };
         assert!(check(&rule, "GET", "/api/v4/projects/123/merge_requests"));
         assert!(check(
@@ -1747,11 +2477,42 @@ mod tests {
         assert!(!check(&rule, "GET", "/api/v4/projects/merge_requests"));
     }
 
+    // Regression test for https://github.com/nolabs-ai/nono/issues/1824:
+    // `*` must not cross a `/` segment boundary the way `**` does.
+    #[test]
+    fn test_endpoint_rule_single_wildcard_rejects_multi_segment() {
+        let rule = EndpointRule {
+            method: "GET".to_string(),
+            path: "/api/v4/projects/*/merge_requests".into(),
+        };
+        assert!(!check(
+            &rule,
+            "GET",
+            "/api/v4/projects/123/456/merge_requests"
+        ));
+
+        let one_star = EndpointRule {
+            method: "*".to_string(),
+            path: "/repos/*".into(),
+        };
+        assert!(check(&one_star, "GET", "/repos/one"));
+        assert!(!check(&one_star, "GET", "/repos/one/two"));
+        assert!(!check(&one_star, "GET", "/repos/a/b/c/d"));
+
+        let two_star = EndpointRule {
+            method: "*".to_string(),
+            path: "/repos/**".into(),
+        };
+        assert!(check(&two_star, "GET", "/repos/one"));
+        assert!(check(&two_star, "GET", "/repos/one/two"));
+        assert!(check(&two_star, "GET", "/repos/a/b/c/d"));
+    }
+
     #[test]
     fn test_endpoint_rule_double_wildcard() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/v4/projects/**".to_string(),
+            path: "/api/v4/projects/**".into(),
         };
         assert!(check(&rule, "GET", "/api/v4/projects/123"));
         assert!(check(&rule, "GET", "/api/v4/projects/123/merge_requests"));
@@ -1763,7 +2524,7 @@ mod tests {
     fn test_endpoint_rule_double_wildcard_middle() {
         let rule = EndpointRule {
             method: "*".to_string(),
-            path: "/api/**/notes".to_string(),
+            path: "/api/**/notes".into(),
         };
         assert!(check(&rule, "GET", "/api/notes"));
         assert!(check(&rule, "POST", "/api/projects/123/notes"));
@@ -1775,7 +2536,7 @@ mod tests {
     fn test_endpoint_rule_strips_query_string() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/data".to_string(),
+            path: "/api/data".into(),
         };
         assert!(check(&rule, "GET", "/api/data?page=1&limit=10"));
     }
@@ -1784,7 +2545,7 @@ mod tests {
     fn test_endpoint_rule_trailing_slash_normalized() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/data".to_string(),
+            path: "/api/data".into(),
         };
         assert!(check(&rule, "GET", "/api/data/"));
         assert!(check(&rule, "GET", "/api/data"));
@@ -1794,7 +2555,7 @@ mod tests {
     fn test_endpoint_rule_double_slash_normalized() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/data".to_string(),
+            path: "/api/data".into(),
         };
         assert!(check(&rule, "GET", "/api//data"));
     }
@@ -1803,7 +2564,7 @@ mod tests {
     fn test_endpoint_rule_root_path() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/".to_string(),
+            path: "/".into(),
         };
         assert!(check(&rule, "GET", "/"));
         assert!(!check(&rule, "GET", "/anything"));
@@ -1814,11 +2575,11 @@ mod tests {
         let rules = vec![
             EndpointRule {
                 method: "GET".to_string(),
-                path: "/repos/*/issues".to_string(),
+                path: "/repos/*/issues".into(),
             },
             EndpointRule {
                 method: "POST".to_string(),
-                path: "/repos/*/issues/*/comments".to_string(),
+                path: "/repos/*/issues/*/comments".into(),
             },
         ];
         let compiled = CompiledEndpointRules::compile(&rules).unwrap();
@@ -1838,7 +2599,7 @@ mod tests {
     fn test_compiled_endpoint_rules_invalid_pattern_rejected() {
         let rules = vec![EndpointRule {
             method: "GET".to_string(),
-            path: "/api/[invalid".to_string(),
+            path: "/api/[invalid".into(),
         }];
         assert!(CompiledEndpointRules::compile(&rules).is_err());
     }
@@ -1847,7 +2608,7 @@ mod tests {
     fn test_compiled_endpoint_policy_preserves_legacy_allow_list() {
         let rules = vec![EndpointRule {
             method: "GET".to_string(),
-            path: "/v1/tasks/**".to_string(),
+            path: "/v1/tasks/**".into(),
         }];
         let policy = CompiledEndpointPolicy::compile(None, &rules).unwrap();
 
@@ -1871,24 +2632,27 @@ mod tests {
             },
             deny: vec![EndpointPolicyRule {
                 method: "POST".to_string(),
-                path: "/v1/tasks/*/comments".to_string(),
+                path: "/v1/tasks/*/comments".into(),
                 backend: None,
                 reason: Some("blocked".to_string()),
                 timeout_secs: None,
+                operations: None,
             }],
             approve: vec![EndpointPolicyRule {
                 method: "POST".to_string(),
-                path: "/v1/tasks/*/comments".to_string(),
+                path: "/v1/tasks/*/comments".into(),
                 backend: Some("terminal".to_string()),
                 reason: None,
                 timeout_secs: Some(5),
+                operations: None,
             }],
             allow: vec![EndpointPolicyRule {
                 method: "POST".to_string(),
-                path: "/v1/tasks/*/comments".to_string(),
+                path: "/v1/tasks/*/comments".into(),
                 backend: None,
                 reason: None,
                 timeout_secs: None,
+                operations: None,
             }],
         };
         let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
@@ -1902,15 +2666,389 @@ mod tests {
         ));
     }
 
+    // Regression test for https://github.com/nolabs-ai/nono/issues/1824:
+    // policy-config paths (allow/deny/approve) must honor the same
+    // one-segment `*` semantics as legacy EndpointRule.
+    #[test]
+    fn test_compiled_endpoint_policy_single_wildcard_rejects_multi_segment() {
+        let policy = EndpointPolicyConfig {
+            allow: vec![EndpointPolicyRule {
+                method: "GET".to_string(),
+                path: "/repos/*".into(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+                operations: None,
+            }],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+
+        assert!(matches!(
+            compiled.evaluate("GET", "/repos/one"),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+        assert!(matches!(
+            compiled.evaluate("GET", "/repos/one/two"),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+        assert!(matches!(
+            compiled.evaluate("GET", "/repos/a/b/c/d"),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn path_is_ambiguous_flags_upstream_divergent_paths() {
+        // GHSA-8r33-hr9m-69wh: servlet stacks strip `;...` path parameters,
+        // turning `..;x` into a dot-segment the policy matcher never saw.
+        assert!(path_is_ambiguous(
+            "/v1/public/..;jsessionid=1/secrets/token"
+        ));
+        assert!(path_is_ambiguous("/a/b;v=1/c"));
+        // Encoded dots and slashes: upstream may route on the encoded form.
+        assert!(path_is_ambiguous("/a/%2e%2e/b"));
+        assert!(path_is_ambiguous("/a/%2E%2E/b"));
+        assert!(path_is_ambiguous("/a%2fb"));
+        // Double-encoding: a double-decoding upstream sees `..`.
+        assert!(path_is_ambiguous("/a/%252e%252e/b"));
+        assert!(path_is_ambiguous("/a/%253b/b"));
+        // Alternate separators and truncation.
+        assert!(path_is_ambiguous("/a/b\\c"));
+        assert!(path_is_ambiguous("/a/%5c/b"));
+        assert!(path_is_ambiguous("/a/%00/b"));
+    }
+
+    #[test]
+    fn path_is_ambiguous_allows_normal_paths() {
+        assert!(!path_is_ambiguous("/v1/chat/completions"));
+        // Benign percent-encoding decodes cleanly in one pass.
+        assert!(!path_is_ambiguous("/repos/myrepo/%69ssues"));
+        assert!(!path_is_ambiguous("/a/x%20y/b"));
+        // Plain dot-segments resolve identically on both sides.
+        assert!(!path_is_ambiguous("/a/../b"));
+        // `;` and `%` in the query string are legitimate and never affect
+        // upstream path routing.
+        assert!(!path_is_ambiguous("/v1/tasks?filter=a;b&x=%2e"));
+    }
+
+    // Regression test for GHSA-8r33-hr9m-69wh: the policy matched a
+    // normalized path while the raw path was forwarded, so a `..;param`
+    // segment (opaque to the normalizer, a dot-segment to servlet
+    // upstreams) escaped a deny rule. Ambiguous paths must be denied
+    // outright, not normalized.
+    #[test]
+    fn test_endpoint_policy_denies_path_parameter_traversal() {
+        let policy = EndpointPolicyConfig {
+            default: EndpointPolicyDefault {
+                decision: EndpointPolicyDecision::Allow,
+                backend: None,
+                timeout_secs: None,
+            },
+            deny: vec![EndpointPolicyRule {
+                method: "*".to_string(),
+                path: "/v1/secrets/**".into(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+                operations: None,
+            }],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+
+        // Control: the deny rule itself works, and clean paths still pass.
+        assert!(matches!(
+            compiled.evaluate("GET", "/v1/secrets/token"),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+        assert!(matches!(
+            compiled.evaluate("GET", "/v1/public/info"),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+
+        // The advisory PoC path and its encoded relatives.
+        for exploit in [
+            "/v1/public/..;jsessionid=1/secrets/token",
+            "/v1/public/%2e%2e/secrets/token",
+            "/v1/public/%252e%252e/secrets/token",
+            "/v1/public%2f../secrets/token",
+        ] {
+            match compiled.evaluate("GET", exploit) {
+                EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                    assert_eq!(rule_label, "endpoint_policy.ambiguous_path");
+                }
+                other => panic!("expected Deny for {exploit}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_endpoint_policy_without_l7_rules_ignores_ambiguity() {
+        // A route with no endpoint constraints has no path boundary to
+        // bypass; raw pass-through behavior is preserved for upstream APIs
+        // that legitimately use path parameters.
+        let compiled = CompiledEndpointPolicy::compile(None, &[]).unwrap();
+        assert!(compiled.allows_all_without_l7());
+        assert!(matches!(
+            compiled.evaluate("GET", "/a/..;x/b"),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn test_endpoint_rules_reject_ambiguous_paths() {
+        let rules = vec![EndpointRule {
+            method: "GET".to_string(),
+            path: "/repos/**".into(),
+        }];
+        let compiled = CompiledEndpointRules::compile(&rules).unwrap();
+        assert!(compiled.is_allowed("GET", "/repos/myrepo/issues"));
+        assert!(!compiled.is_allowed("GET", "/repos/..;x/admin"));
+        assert!(!compiled.is_allowed("GET", "/repos/%252e%252e/admin"));
+
+        // Empty rules remain allow-all (no boundary to bypass).
+        let empty = CompiledEndpointRules::compile(&[]).unwrap();
+        assert!(empty.is_allowed("GET", "/repos/..;x/admin"));
+    }
+
+    fn policy_rule(method: &str, path: &str) -> EndpointPolicyRule {
+        EndpointPolicyRule {
+            method: method.to_string(),
+            path: path.into(),
+            backend: None,
+            reason: None,
+            timeout_secs: None,
+            operations: None,
+        }
+    }
+
+    // Paths that `path_is_ambiguous` flags, one per ambiguity class.
+    const AMBIGUOUS_PATHS: [&str; 7] = [
+        "/@mozilla%2ffirefox-devtools-mcp",
+        "/api/v4/projects/group%2Fproject",
+        "/a/%2e%2e/b",
+        "/a/%252e%252e/b",
+        "/a/..;x/b",
+        "/a/%5c/b",
+        "/a/%0a%00/b",
+    ];
+
+    // #1956: a method whose only rule is `/**` has no path boundary, so
+    // encoded separators (npm scoped packages, GitLab project IDs) pass.
+    #[test]
+    fn test_catch_all_method_admits_ambiguous_paths() {
+        let rules = vec![
+            EndpointRule {
+                method: "GET".to_string(),
+                path: "/**".into(),
+            },
+            EndpointRule {
+                method: "POST".to_string(),
+                path: "/**/git-upload-pack".into(),
+            },
+        ];
+        let policy = CompiledEndpointPolicy::compile(None, &rules).unwrap();
+        let legacy = CompiledEndpointRules::compile(&rules).unwrap();
+
+        for path in AMBIGUOUS_PATHS {
+            assert!(
+                matches!(
+                    policy.evaluate("get", path),
+                    EndpointPolicyOutcome::Allow { .. }
+                ),
+                "GET {path} must be allowed by GET /**"
+            );
+            assert!(legacy.is_allowed("GET", path), "GET {path}");
+
+            // POST has a path-specific rule: the ambiguity check still applies.
+            let post = format!("{path}/git-upload-pack");
+            match policy.evaluate("POST", &post) {
+                EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                    assert_eq!(rule_label, "endpoint_policy.ambiguous_path");
+                }
+                other => panic!("expected Deny for POST {post}, got {other:?}"),
+            }
+            assert!(!legacy.is_allowed("POST", &post), "POST {post}");
+
+            // No rule names DELETE: default deny, whatever the path.
+            assert!(matches!(
+                policy.evaluate("DELETE", path),
+                EndpointPolicyOutcome::Deny { .. }
+            ));
+            assert!(!legacy.is_allowed("DELETE", path), "DELETE {path}");
+        }
+
+        // The root and clean paths are unaffected.
+        assert!(legacy.is_allowed("GET", "/"));
+        assert!(legacy.is_allowed("GET", "/a/b"));
+        assert!(legacy.is_allowed("POST", "/org/repo/git-upload-pack"));
+        assert!(!legacy.is_allowed("POST", "/org/repo/other"));
+    }
+
+    // The exemption must not apply as soon as any rule for the method could
+    // decide differently for two readings of the path.
+    #[test]
+    fn test_catch_all_exemption_requires_path_independent_verdict() {
+        let expect_ambiguous = |policy: &EndpointPolicyConfig, method: &str| {
+            let compiled = CompiledEndpointPolicy::compile(Some(policy), &[]).unwrap();
+            for path in AMBIGUOUS_PATHS {
+                match compiled.evaluate(method, path) {
+                    EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                        assert_eq!(rule_label, "endpoint_policy.ambiguous_path", "{path}");
+                    }
+                    other => panic!("expected Deny for {method} {path}, got {other:?}"),
+                }
+            }
+        };
+
+        // A path-specific deny beside the catch-all allow (same or `*` method).
+        for deny_method in ["GET", "*"] {
+            expect_ambiguous(
+                &EndpointPolicyConfig {
+                    deny: vec![policy_rule(deny_method, "/v1/secrets/**")],
+                    allow: vec![policy_rule("GET", "/**")],
+                    ..EndpointPolicyConfig::default()
+                },
+                "GET",
+            );
+        }
+
+        // A second, path-specific allow rule for the method.
+        expect_ambiguous(
+            &EndpointPolicyConfig {
+                approve: vec![policy_rule("GET", "/admin/**")],
+                allow: vec![policy_rule("*", "/**")],
+                ..EndpointPolicyConfig::default()
+            },
+            "GET",
+        );
+
+        // A catch-all rule constrained by operations.
+        let mut with_ops = policy_rule("GET", "/**");
+        with_ops.operations = Some(vec!["Get*".to_string()]);
+        expect_ambiguous(
+            &EndpointPolicyConfig {
+                allow: vec![with_ops],
+                ..EndpointPolicyConfig::default()
+            },
+            "GET",
+        );
+
+        // No rule for the method and an `approve` default, whose approval
+        // scope names the path.
+        expect_ambiguous(
+            &EndpointPolicyConfig {
+                default: EndpointPolicyDefault {
+                    decision: EndpointPolicyDecision::Approve,
+                    backend: None,
+                    timeout_secs: None,
+                },
+                allow: vec![policy_rule("POST", "/**")],
+                ..EndpointPolicyConfig::default()
+            },
+            "GET",
+        );
+    }
+
+    // A catch-all deny or approve keeps its verdict for ambiguous paths; it
+    // never falls through to an allowing default.
+    #[test]
+    fn test_catch_all_deny_and_approve_hold_for_ambiguous_paths() {
+        let allow_default = EndpointPolicyDefault {
+            decision: EndpointPolicyDecision::Allow,
+            backend: None,
+            timeout_secs: None,
+        };
+        let deny = CompiledEndpointPolicy::compile(
+            Some(&EndpointPolicyConfig {
+                default: allow_default.clone(),
+                deny: vec![policy_rule("POST", "/**")],
+                ..EndpointPolicyConfig::default()
+            }),
+            &[],
+        )
+        .unwrap();
+        let approve = CompiledEndpointPolicy::compile(
+            Some(&EndpointPolicyConfig {
+                default: allow_default,
+                approve: vec![policy_rule("POST", "/**")],
+                ..EndpointPolicyConfig::default()
+            }),
+            &[],
+        )
+        .unwrap();
+        for path in AMBIGUOUS_PATHS.into_iter().chain(["/", "/a/b"]) {
+            assert!(
+                matches!(
+                    deny.evaluate("POST", path),
+                    EndpointPolicyOutcome::Deny { .. }
+                ),
+                "POST {path}"
+            );
+            match approve.evaluate("POST", path) {
+                EndpointPolicyOutcome::Approve { rule_label, .. } => {
+                    assert_eq!(rule_label, "endpoint_policy.approve[POST /**]", "{path}");
+                }
+                other => panic!("expected Approve for POST {path}, got {other:?}"),
+            }
+            // GET has no rule and the default allows: path-independent.
+            assert!(matches!(
+                deny.evaluate("GET", path),
+                EndpointPolicyOutcome::Allow { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn test_endpoint_rules_denial_cause_names_ambiguity() {
+        assert_eq!(endpoint_rules_denial_cause(false), "no rule matched");
+        assert!(endpoint_rules_denial_cause(true).starts_with("ambiguous path"));
+
+        // The matcher blames ambiguity only when it was the cause: a method
+        // no rule names is "no rule matched" even for an ambiguous path.
+        let rules = vec![EndpointRule {
+            method: "GET".to_string(),
+            path: "/repos/**".into(),
+        }];
+        let legacy = CompiledEndpointRules::compile(&rules).unwrap();
+        assert_eq!(
+            legacy.check("GET", "/repos%2fx"),
+            EndpointRulesVerdict::AmbiguousPath
+        );
+        assert_eq!(
+            legacy.check("POST", "/repos%2fx"),
+            EndpointRulesVerdict::NoRuleMatched
+        );
+        assert_eq!(
+            legacy.check("GET", "/other"),
+            EndpointRulesVerdict::NoRuleMatched
+        );
+        let policy = CompiledEndpointPolicy::compile(None, &rules).unwrap();
+        match policy.evaluate("GET", "/repos%2fx") {
+            EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                assert_eq!(rule_label, AMBIGUOUS_PATH_RULE_LABEL);
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+        match policy.evaluate("POST", "/repos%2fx") {
+            EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                assert_eq!(rule_label, "endpoint_policy.default");
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_compiled_endpoint_policy_approve_route_carries_backend() {
         let policy = EndpointPolicyConfig {
             approve: vec![EndpointPolicyRule {
                 method: "GET".to_string(),
-                path: "/v1/secrets/**".to_string(),
+                path: "/v1/secrets/**".into(),
                 backend: Some("terminal".to_string()),
                 reason: Some("sensitive endpoint".to_string()),
                 timeout_secs: Some(10),
+                operations: None,
             }],
             ..EndpointPolicyConfig::default()
         };
@@ -1927,16 +3065,213 @@ mod tests {
         ));
     }
 
+    fn op_rule(method: &str, path: &str, ops: &[&str]) -> EndpointPolicyRule {
+        EndpointPolicyRule {
+            method: method.to_string(),
+            path: path.into(),
+            backend: None,
+            reason: None,
+            timeout_secs: None,
+            operations: Some(ops.iter().map(|s| s.to_string()).collect()),
+        }
+    }
+
+    fn eval_op<'a>(
+        policy: &'a CompiledEndpointPolicy,
+        operation: Option<&str>,
+    ) -> EndpointPolicyOutcome<'a> {
+        policy.evaluate_request(&EndpointRequest {
+            method: "POST",
+            path: "/",
+            operation,
+        })
+    }
+
+    #[test]
+    fn test_operations_rule_requires_method_path_and_operation() {
+        let policy = EndpointPolicyConfig {
+            allow: vec![op_rule("POST", "/", &["Describe*", "GetParameter"])],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+        assert!(matches!(
+            eval_op(&compiled, Some("DescribeInstances")),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+        assert!(matches!(
+            eval_op(&compiled, Some("GetParameter")),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+        assert!(matches!(
+            eval_op(&compiled, Some("TerminateInstances")),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+        // Method and path must still match.
+        assert!(matches!(
+            compiled.evaluate_request(&EndpointRequest {
+                method: "GET",
+                path: "/",
+                operation: Some("DescribeInstances"),
+            }),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn test_operations_match_is_case_sensitive() {
+        let policy = EndpointPolicyConfig {
+            allow: vec![op_rule("POST", "/", &["Describe*"])],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+        assert!(matches!(
+            eval_op(&compiled, Some("describeinstances")),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn test_operations_unknown_is_matchable() {
+        let allow_only = EndpointPolicyConfig {
+            allow: vec![op_rule("POST", "/", &["Describe*"])],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&allow_only), &[]).unwrap();
+        assert!(matches!(
+            eval_op(&compiled, None),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+        assert!(matches!(
+            eval_op(&compiled, Some("Unknown")),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+
+        let star = EndpointPolicyConfig {
+            allow: vec![op_rule("POST", "/", &["*"])],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&star), &[]).unwrap();
+        assert!(matches!(
+            eval_op(&compiled, None),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn test_operations_precedence_and_labels() {
+        let policy = EndpointPolicyConfig {
+            default: EndpointPolicyDefault {
+                decision: EndpointPolicyDecision::Allow,
+                backend: None,
+                timeout_secs: None,
+            },
+            deny: vec![op_rule("POST", "/", &["Delete*", "Put*"])],
+            allow: vec![op_rule("POST", "/", &["*"])],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+        match eval_op(&compiled, Some("DeleteParameter")) {
+            EndpointPolicyOutcome::Deny { rule_label, .. } => {
+                assert_eq!(rule_label, "endpoint_policy.deny[POST / ops=Delete*,Put*]");
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+        assert!(matches!(
+            eval_op(&compiled, Some("GetParameter")),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+        assert!(compiled.has_operation_rules());
+        assert!(!compiled.restrictive_rule_matches_unknown());
+    }
+
+    #[test]
+    fn test_restrictive_rule_matches_unknown_detection() {
+        for (ops, expected) in [
+            (vec!["Unknown"], true),
+            (vec!["*"], true),
+            (vec!["U*"], true),
+            (vec!["Delete*"], false),
+        ] {
+            let policy = EndpointPolicyConfig {
+                deny: vec![op_rule("POST", "/", &ops)],
+                ..EndpointPolicyConfig::default()
+            };
+            let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+            assert_eq!(
+                compiled.restrictive_rule_matches_unknown(),
+                expected,
+                "{ops:?}"
+            );
+        }
+        // Allow rules never count as restricting `Unknown`.
+        let policy = EndpointPolicyConfig {
+            allow: vec![op_rule("POST", "/", &["*"])],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+        assert!(!compiled.restrictive_rule_matches_unknown());
+    }
+
+    #[test]
+    fn test_operations_rules_without_operations_unchanged() {
+        let policy = EndpointPolicyConfig {
+            allow: vec![EndpointPolicyRule {
+                method: "POST".to_string(),
+                path: "/".into(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+                operations: None,
+            }],
+            ..EndpointPolicyConfig::default()
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+        assert!(!compiled.has_operation_rules());
+        assert!(matches!(
+            eval_op(&compiled, Some("Anything")),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+        assert!(matches!(
+            compiled.evaluate("POST", "/"),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn test_operations_compile_rejects_invalid_patterns() {
+        for ops in [
+            vec![],
+            vec![""],
+            vec!["Get[A]"],
+            vec!["a.b"],
+            vec!["a/b"],
+            vec!["{A,B}"],
+            vec!["Gét"],
+            vec!["a b"],
+        ] {
+            let policy = EndpointPolicyConfig {
+                allow: vec![op_rule("POST", "/", &ops)],
+                ..EndpointPolicyConfig::default()
+            };
+            assert!(
+                CompiledEndpointPolicy::compile(Some(&policy), &[]).is_err(),
+                "{ops:?} should be rejected"
+            );
+        }
+        let too_long = "a".repeat(257);
+        assert!(compile_operation_globs(&[too_long]).is_err());
+    }
+
     #[test]
     fn test_endpoint_allowed_multiple_rules() {
         let rules = vec![
             EndpointRule {
                 method: "GET".to_string(),
-                path: "/repos/*/issues".to_string(),
+                path: "/repos/*/issues".into(),
             },
             EndpointRule {
                 method: "POST".to_string(),
-                path: "/repos/*/issues/*/comments".to_string(),
+                path: "/repos/*/issues/*/comments".into(),
             },
         ];
         assert!(endpoint_allowed(&rules, "GET", "/repos/myrepo/issues"));
@@ -1984,7 +3319,7 @@ mod tests {
         // e.g., /api/v4/%70rojects should match a rule for /api/v4/projects/*
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/v4/projects/*/issues".to_string(),
+            path: "/api/v4/projects/*/issues".into(),
         };
         assert!(check(&rule, "GET", "/api/v4/%70rojects/123/issues"));
         assert!(check(&rule, "GET", "/api/v4/pro%6Aects/123/issues"));
@@ -1994,7 +3329,7 @@ mod tests {
     fn test_endpoint_rule_percent_encoded_full_segment() {
         let rule = EndpointRule {
             method: "POST".to_string(),
-            path: "/api/data".to_string(),
+            path: "/api/data".into(),
         };
         // %64%61%74%61 = "data"
         assert!(check(&rule, "POST", "/api/%64%61%74%61"));
@@ -2004,7 +3339,7 @@ mod tests {
     fn test_compiled_endpoint_rules_percent_encoded() {
         let rules = vec![EndpointRule {
             method: "GET".to_string(),
-            path: "/repos/*/issues".to_string(),
+            path: "/repos/*/issues".into(),
         }];
         let compiled = CompiledEndpointRules::compile(&rules).unwrap();
         // %69ssues = "issues"
@@ -2019,7 +3354,7 @@ mod tests {
         // invalid bytes with U+FFFD, so the path won't match real segments.
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/projects".to_string(),
+            path: "/api/projects".into(),
         };
         // %FF is not valid UTF-8 — must not match "/api/projects"
         assert!(!check(&rule, "GET", "/api/%FFprojects"));
@@ -2029,7 +3364,7 @@ mod tests {
     fn test_endpoint_rule_serde_roundtrip() {
         let rule = EndpointRule {
             method: "GET".to_string(),
-            path: "/api/*/data".to_string(),
+            path: "/api/*/data".into(),
         };
         let json = serde_json::to_string(&rule).unwrap();
         let deserialized: EndpointRule = serde_json::from_str(&json).unwrap();
@@ -2159,6 +3494,7 @@ mod tests {
     fn test_aws_auth_config_all_fields_roundtrip() {
         let original = AwsAuthConfig {
             profile: Some("my-aws-profile".to_string()),
+            profiles: None,
             region: Some("us-east-1".to_string()),
             service: Some("bedrock".to_string()),
         };
@@ -2167,6 +3503,116 @@ mod tests {
         assert_eq!(deserialized.profile.as_deref(), Some("my-aws-profile"));
         assert_eq!(deserialized.region.as_deref(), Some("us-east-1"));
         assert_eq!(deserialized.service.as_deref(), Some("bedrock"));
+    }
+
+    #[test]
+    fn test_aws_auth_config_profiles_deserializes() {
+        let json = r#"{"profiles": {"NONOPROFILE0DEVRO01": "dev-ro", "NONOPROFILE0STGRO01": "staging-ro"}}"#;
+        let aws: AwsAuthConfig = serde_json::from_str(json).unwrap();
+        assert!(aws.profile.is_none());
+        let profiles = aws.profiles.unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(
+            profiles.get("NONOPROFILE0DEVRO01").map(String::as_str),
+            Some("dev-ro")
+        );
+        assert_eq!(
+            profiles.get("NONOPROFILE0STGRO01").map(String::as_str),
+            Some("staging-ro")
+        );
+    }
+
+    fn profiles_of(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_aws_auth_profiles_validation_accepts_well_formed_map() {
+        let profiles = profiles_of(&[
+            ("NONOPROFILE0DEVRO01", "dev-ro"),
+            ("NONOPROFILE0STGRO01", "staging-ro"),
+        ]);
+        assert_eq!(validate_aws_auth_profiles(&profiles), Ok(()));
+    }
+
+    #[test]
+    fn test_aws_auth_profiles_validation_rejects_empty_map() {
+        let err = validate_aws_auth_profiles(&profiles_of(&[])).unwrap_err();
+        assert!(err.contains("at least one"), "{err}");
+    }
+
+    #[test]
+    fn test_aws_auth_profiles_validation_rejects_malformed_access_key_id() {
+        for key in ["short", "nonoprofile0devro01", "NONO-PROFILE-DEVRO01", ""] {
+            let err = validate_aws_auth_profiles(&profiles_of(&[(key, "dev-ro")])).unwrap_err();
+            assert!(err.contains("access key ID"), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_aws_auth_profiles_validation_rejects_bad_profile_name() {
+        for profile in ["", "dev ro"] {
+            let err = validate_aws_auth_profiles(&profiles_of(&[("NONOPROFILE0DEVRO01", profile)]))
+                .unwrap_err();
+            assert!(err.contains("profile"), "{profile:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_aws_auth_profiles_validation_rejects_duplicate_profile() {
+        let err = validate_aws_auth_profiles(&profiles_of(&[
+            ("NONOPROFILE0DEVRO01", "dev-ro"),
+            ("NONOPROFILE0DEVRO02", "dev-ro"),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("dev-ro"), "{err}");
+    }
+
+    fn extra_params_of(keys: &[&str]) -> std::collections::HashMap<String, String> {
+        keys.iter()
+            .map(|k| (k.to_string(), "v".to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_oauth2_extra_params_validation_accepts_extension_params() {
+        assert_eq!(
+            validate_oauth2_extra_params(&extra_params_of(&["audience", "organization"])),
+            Ok(())
+        );
+        assert_eq!(validate_oauth2_extra_params(&extra_params_of(&[])), Ok(()));
+    }
+
+    #[test]
+    fn test_oauth2_extra_params_validation_rejects_reserved_keys() {
+        for key in [
+            "grant_type",
+            "client_id",
+            "client_secret",
+            "scope",
+            "client_assertion",
+            "client_assertion_type",
+            "assertion",
+            "Grant_Type",
+        ] {
+            let err = validate_oauth2_extra_params(&extra_params_of(&[key])).unwrap_err();
+            assert!(err.contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_oauth2_extra_params_validation_rejects_empty_key() {
+        let err = validate_oauth2_extra_params(&extra_params_of(&[""])).unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn test_aws_auth_config_profiles_absent_is_none() {
+        let aws: AwsAuthConfig = serde_json::from_str(r#"{"profile": "dev"}"#).unwrap();
+        assert!(aws.profiles.is_none());
     }
 
     #[test]
@@ -2296,6 +3742,74 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_path_strips_trailing_slash() {
+        assert_eq!(EndpointPath::new("/3322/"), "/3322");
+        assert_eq!(EndpointPath::new("/3322"), "/3322");
+        assert_eq!(EndpointPath::new("/api/**/"), "/api/**");
+        assert_eq!(EndpointPath::new("/a//"), "/a");
+        assert_eq!(EndpointPath::new("/"), "/");
+        assert_eq!(EndpointPath::new("//"), "/");
+        assert_eq!(EndpointPath::new(""), "");
+    }
+
+    #[test]
+    fn endpoint_path_is_normalized_when_deserialized() {
+        let rule: EndpointRule =
+            serde_json::from_str(r#"{"method":"GET","path":"/3322/"}"#).unwrap();
+        assert_eq!(rule.path, "/3322");
+        let policy_rule: EndpointPolicyRule =
+            serde_json::from_str(r#"{"method":"GET","path":"/admin/"}"#).unwrap();
+        assert_eq!(policy_rule.path, "/admin");
+    }
+
+    #[test]
+    fn endpoint_rules_with_trailing_slash_match_request() {
+        let compiled = CompiledEndpointRules::compile(&[EndpointRule {
+            method: "GET".to_string(),
+            path: "/3322/".into(),
+        }])
+        .unwrap();
+        assert!(compiled.is_allowed("GET", "/3322/"));
+        assert!(compiled.is_allowed("GET", "/3322"));
+        assert!(!compiled.is_allowed("GET", "/3322/extra"));
+        assert!(!compiled.is_allowed("GET", "/3323/"));
+    }
+
+    #[test]
+    fn endpoint_policy_deny_with_trailing_slash_fires() {
+        let policy = EndpointPolicyConfig {
+            default: EndpointPolicyDefault {
+                decision: EndpointPolicyDecision::Allow,
+                backend: None,
+                timeout_secs: None,
+            },
+            deny: vec![EndpointPolicyRule {
+                method: "*".to_string(),
+                path: "/admin/".into(),
+                backend: None,
+                reason: None,
+                timeout_secs: None,
+                operations: None,
+            }],
+            approve: Vec::new(),
+            allow: Vec::new(),
+        };
+        let compiled = CompiledEndpointPolicy::compile(Some(&policy), &[]).unwrap();
+        assert!(matches!(
+            compiled.evaluate("GET", "/admin/"),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+        assert!(matches!(
+            compiled.evaluate("GET", "/admin"),
+            EndpointPolicyOutcome::Deny { .. }
+        ));
+        assert!(matches!(
+            compiled.evaluate("GET", "/other"),
+            EndpointPolicyOutcome::Allow { .. }
+        ));
+    }
+
+    #[test]
     fn normalize_path_collapses_dot_segments() {
         assert_eq!(normalize_path("/a/../b"), "/b");
         assert_eq!(normalize_path("/a/./b"), "/a/b");
@@ -2317,5 +3831,125 @@ mod tests {
         .unwrap();
         assert!(compiled.matches("/backend-api/codex/../codex/responses"));
         assert!(!compiled.matches("/backend-api/codex/../other/responses"));
+    }
+
+    #[test]
+    fn websocket_rules_do_not_match_ambiguous_paths() {
+        let compiled = CompiledUpgradeRules::compile(&[WebSocketRuleConfig {
+            path: "/backend-api/codex/responses".to_string(),
+        }])
+        .unwrap();
+        // Would normalize to the allowed path, but an upstream may resolve
+        // the raw form elsewhere (GHSA-8r33-hr9m-69wh).
+        assert!(!compiled.matches("/backend-api/%2e%2e/backend-api/codex/responses"));
+        assert!(!compiled.matches("/backend-api/codex/responses;v=1"));
+    }
+
+    #[test]
+    fn approval_scope_fills_wildcards_before_the_first_double_star() {
+        let cases = [
+            ("/*/*/**", "/torvalds/linux/info/refs", "/torvalds/linux/**"),
+            (
+                "/*/*/**",
+                "/torvalds/linux/git-upload-pack",
+                "/torvalds/linux/**",
+            ),
+            ("/**", "/torvalds/linux/info/refs", "/**"),
+            (
+                "/repos/*/issues",
+                "/repos/acme/issues",
+                "/repos/acme/issues",
+            ),
+            ("/v*/items/**", "/v2/items/1", "/v2/items/**"),
+            ("/**/admin/*", "/a/admin/b", "/**/admin/*"),
+            ("/", "/", "/"),
+        ];
+        for (pattern, path, expected) in cases {
+            assert_eq!(
+                approval_scope_path(pattern, path),
+                expected,
+                "{pattern} on {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_scope_escapes_values_and_falls_back_to_the_full_path() {
+        assert_eq!(approval_scope_path("/*/**", "/*/x"), "/\\*/**");
+        // A brace spanning `/` cannot be aligned with request segments.
+        assert_eq!(approval_scope_path("/{a/b,c}/**", "/a/b/x"), "/a/b/x");
+        assert_eq!(approval_scope_path("relative/*", "/a/b"), "/a/b");
+        // A class can match `/`, so its segment cannot be aligned either.
+        assert_eq!(approval_scope_path("/a[!x]b/**", "/a/b/c/d"), "/a/b/c/d");
+    }
+
+    #[test]
+    fn default_approve_label_covers_the_exact_request_only() {
+        let policy = CompiledEndpointPolicy::compile(
+            Some(&EndpointPolicyConfig {
+                default: EndpointPolicyDefault {
+                    decision: EndpointPolicyDecision::Approve,
+                    backend: None,
+                    timeout_secs: None,
+                },
+                ..EndpointPolicyConfig::default()
+            }),
+            &[],
+        )
+        .unwrap();
+        let label = |method: &str, path: &str| match policy.evaluate(method, path) {
+            EndpointPolicyOutcome::Approve { rule_label, .. } => rule_label,
+            other => panic!("expected approve, got {other:?}"),
+        };
+        assert_eq!(
+            label("post", "/v1/comments?x=1"),
+            "endpoint_policy.default[POST /v1/comments]"
+        );
+        assert_ne!(
+            label("POST", "/v1/comments"),
+            label("DELETE", "/v1/comments")
+        );
+        assert_ne!(label("POST", "/v1/comments"), label("POST", "/v1/other"));
+        assert_eq!(label("GET", "/a*b"), "endpoint_policy.default[GET /a\\*b]");
+    }
+
+    #[test]
+    fn policy_config_shares_the_l7_predicate_and_legacy_conversion() {
+        assert!(EndpointPolicyConfig::from_legacy_rules(&[]).allows_all_without_l7());
+        let legacy = EndpointPolicyConfig::from_legacy_rules(&[EndpointRule {
+            method: "GET".to_string(),
+            path: "/a/**".into(),
+        }]);
+        assert!(!legacy.allows_all_without_l7());
+        assert_eq!(legacy.default.decision, EndpointPolicyDecision::Deny);
+        assert_eq!(legacy.allow.len(), 1);
+    }
+
+    #[test]
+    fn approve_rule_label_shows_the_scope() {
+        let policy = CompiledEndpointPolicy::compile(
+            Some(&EndpointPolicyConfig {
+                approve: vec![EndpointPolicyRule {
+                    method: "*".to_string(),
+                    path: "/*/*/**".into(),
+                    backend: None,
+                    reason: None,
+                    timeout_secs: None,
+                    operations: None,
+                }],
+                ..EndpointPolicyConfig::default()
+            }),
+            &[],
+        )
+        .unwrap();
+        match policy.evaluate("GET", "/torvalds/linux/info/refs?service=git-upload-pack") {
+            EndpointPolicyOutcome::Approve { rule_label, .. } => {
+                assert_eq!(
+                    rule_label,
+                    "endpoint_policy.approve[GET /torvalds/linux/**]"
+                );
+            }
+            other => panic!("expected approve, got {other:?}"),
+        }
     }
 }
